@@ -8,8 +8,10 @@ from collections.abc import Iterable, Mapping, Sequence
 
 from ..fields import DecisionCategoryFields, DecisionFields, EnsureDecisionCategoryFields, EnsureDecisionFields, MissionOptions, TargetedDecisionOptions
 from ..decisions import category_files
+from ..patching import top_level_assignments
 from ..paths import (
     require_script_id,
+    resolve_mod_output_path,
 )
 from ..syntax import parse, quote
 from ..textio import read_text
@@ -26,6 +28,7 @@ from ._shared import (
     _check_field_names,
     _typed_dict_keys,
     _check_fields,
+    _check_model_lists,
     _create_arguments,
     _join_script_parts,
     _set_fields,
@@ -44,6 +47,32 @@ def _decision_targets(value: object) -> list[str]:
             raise ValueError(f"Invalid decision target {item!r}; pass tags such as 'GER'")
         targets.append(text)
     return targets
+
+
+def _decision_chain_clear_flags(value: object) -> list[str]:
+    """Normalize a ``clear_flags`` step value to a list of non-empty flag names."""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        items: list[object] = [value]
+    elif isinstance(value, bytes) or not isinstance(value, Iterable):
+        raise TypeError(
+            "create_decision_chain(): clear_flags must be a flag name or sequence of flag names, "
+            f"got {type(value).__name__}"
+        )
+    else:
+        items = list(value)
+    flags: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise TypeError(
+                "create_decision_chain(): clear_flags entries must be strings, "
+                f"got {type(item).__name__}"
+            )
+        if not item.strip():
+            raise ValueError("create_decision_chain(): clear_flags entries cannot be empty")
+        flags.append(item)
+    return flags
 
 
 def _insert_in_file_order(category: DecisionCategory, decision: Decision) -> None:
@@ -88,6 +117,55 @@ _CHAIN_STEP_KEYS = frozenset(
 
 class DecisionsLayer(LocalisationLayer):
     """Decision and decision-category authoring."""
+
+    def _validate_decision_content_path(self, path: str | Path) -> Path:
+        """Resolve a decision-content path and refuse ``common/decisions/categories``."""
+        target = resolve_mod_output_path(self.mod_root, path)
+        categories_dir = self.mod_root / "common" / "decisions" / "categories"
+        if target == categories_dir or target.is_relative_to(categories_dir):
+            raise ValueError(
+                "Decision content path must be under common/decisions, "
+                "not its categories directory"
+            )
+        return target
+
+    def _category_in_original_files(self, category: DecisionCategory) -> bool:
+        """Whether any loaded original decisions file already holds a block for ``category``."""
+        for path in category_files(category):
+            original = self._original_files.get(path, "")
+            if original and any(
+                span.is_block and span.key == category.id
+                for span in top_level_assignments(original)
+            ):
+                return True
+        return False
+
+    def _prune_ephemeral_decision_category(self, category: DecisionCategory) -> None:
+        """Drop an empty unsaved decision block so create-then-delete cancels cleanly."""
+        if (
+            category.decisions
+            or category.touched
+            or category.raw_block
+            or self._category_in_original_files(category)
+        ):
+            return
+        pruned_files = category_files(category)
+        if category.definition_path is None:
+            self._decision_categories.pop(category.id, None)
+        else:
+            category.path = None
+            category.paths = []
+        self._dirty_decision_categories.discard(category.id)
+        for path in pruned_files:
+            if (
+                path not in self._original_files
+                and not path.exists()
+                and not any(
+                    path in category_files(other)
+                    for other in self._decision_categories.values()
+                )
+            ):
+                self._dirty_decision_files.discard(path)
 
     def _point_decision_category_at(self, category: DecisionCategory, target: Path) -> None:
         """Make ``target`` the file new decisions of ``category`` go to.
@@ -194,6 +272,11 @@ class DecisionsLayer(LocalisationLayer):
                 the mod.
         """
         category_id = require_script_id(category_id, label="decision category ID")
+        _check_model_lists(
+            "create_decision_category",
+            DecisionCategory,
+            {"icon": icon, "allowed": allowed, "visible": visible},
+        )
         existing = self._decision_categories.get(category_id)
         if existing is not None and not overwrite:
             raise AlreadyExistsError(
@@ -223,7 +306,7 @@ class DecisionsLayer(LocalisationLayer):
                     "cannot safely overwrite the whole category. Consolidate it first."
                 )
         target = (
-            self._output_path(path)
+            self._validate_decision_content_path(path)
             if path is not None
             else (
                 existing.path
@@ -232,7 +315,7 @@ class DecisionsLayer(LocalisationLayer):
             )
         )
         definition_target = (
-            self._output_path(category_path)
+            resolve_mod_output_path(self.mod_root, category_path)
             if category_path is not None
             else (
                 existing.definition_path
@@ -297,6 +380,7 @@ class DecisionsLayer(LocalisationLayer):
             kwargs,
             _create_arguments(self.create_decision_category, skip={"category_id"}),
         )
+        _check_model_lists("ensure_decision_category", DecisionCategory, kwargs)
         return self.create_decision_category(category_id, **kwargs)
 
     def update_decision_category(self, category_id: str, **fields: Unpack[DecisionCategoryFields]) -> DecisionCategory:
@@ -326,63 +410,208 @@ class DecisionsLayer(LocalisationLayer):
         old_definition_path = category.definition_path
         category_path = kwargs.pop("category_path", None)
         target = (
-            self._output_path(kwargs.pop("path"))
+            self._validate_decision_content_path(kwargs.pop("path"))
             if "path" in kwargs
             else None
         )
         # Work out the new definition file and check everything before the
         # category changes: a rejected call leaves it as it was.
-        definition_path = category.definition_path
-        if category_path is not None:
-            definition_path = self._output_path(category_path)
-        elif target is not None and definition_path is None:
-            definition_path = _decision_category_definition_path(
-                self.mod_root, target, self._shadows_inherited
-            )
+        explicit_definition_path = (
+            resolve_mod_output_path(self.mod_root, category_path)
+            if category_path is not None
+            else None
+        )
+        expected_categories_dir = self.mod_root / "common" / "decisions" / "categories"
         if (
-            definition_path is not None
-            and definition_path.parent != self.mod_root / "common" / "decisions" / "categories"
+            explicit_definition_path is not None
+            and explicit_definition_path.parent != expected_categories_dir
         ):
             raise ValueError(
                 "Decision category_path must point inside common/decisions/categories"
             )
-        category.definition_path = definition_path
-        if not category.touched and not category.definition_raw_block:
-            # The first edit of the mod's part of a category a lower layer
-            # defines: the definition written for it replaces theirs, so it
-            # starts from their whole block (priority, picture, map area and
-            # the other keys the model does not carry), not only from the
-            # fields it shows.
-            inherited = self._inherited_category_definition(category_id)
-            if inherited is not None and (inherited.icon, inherited.allowed, inherited.visible) == (
-                category.icon, category.allowed, category.visible
+        validated_decisions: list[tuple[Decision, str, Path | None]] | None = None
+        if "decisions" in kwargs:
+            new_decisions: list[Decision] = kwargs.pop("decisions")
+            validated_decisions = []
+            seen_ids: set[str] = set()
+            for decision in new_decisions:
+                decision_id = require_script_id(decision.id, label="decision ID")
+                if decision_id in seen_ids:
+                    raise AlreadyExistsError(
+                        f"Duplicate decision ID '{decision_id}' in category '{category_id}'.",
+                        kind="decision",
+                        id=decision_id,
+                    )
+                seen_ids.add(decision_id)
+                existing_decision = self._decisions.get(decision_id)
+                if existing_decision is not None and existing_decision.category != category_id:
+                    raise AlreadyExistsError(
+                        f"Decision '{decision_id}' already exists in category "
+                        f"'{existing_decision.category}'.",
+                        kind="decision",
+                        id=decision_id,
+                    )
+                if existing_decision is None:
+                    self._refuse_inherited("decision", decision_id)
+                resolved_decision_path = (
+                    self._validate_decision_content_path(decision.path)
+                    if decision.path is not None
+                    else None
+                )
+                validated_decisions.append((decision, decision_id, resolved_decision_path))
+        metadata_changed = any(
+            getattr(category, key) != value for key, value in kwargs.items()
+        )
+        current_files = category_files(category)
+        path_changed = target is not None and (
+            target != category.path or target not in current_files
+        )
+        category_path_changed = explicit_definition_path is not None and (
+            explicit_definition_path != old_definition_path
+            or (
+                not category.touched
+                and old_definition_path not in self._original_files
+            )
+        )
+        decisions_changed = False
+        if validated_decisions is not None:
+            new_list = [decision for decision, _, _ in validated_decisions]
+            expected_ids = {decision_id for _, decision_id, _ in validated_decisions}
+            registered_ids = {
+                did
+                for did, dec in self._decisions.items()
+                if dec.category == category_id
+            }
+            if (
+                new_list != category.decisions
+                or registered_ids != expected_ids
+                or any(
+                    decision.category != category_id
+                    or self._decisions.get(decision_id) is not decision
+                    for decision, decision_id, _ in validated_decisions
+                )
             ):
-                category.definition_raw_block = inherited.definition_raw_block
-        _set_fields(category, kwargs)
+                decisions_changed = True
+        if not (
+            metadata_changed
+            or path_changed
+            or category_path_changed
+            or decisions_changed
+        ):
+            return category
+        definition_changed = metadata_changed or path_changed or category_path_changed
+        definition_path = old_definition_path
+        if explicit_definition_path is not None:
+            definition_path = explicit_definition_path
+        elif definition_changed and definition_path is None:
+            decision_source = (
+                target
+                or category.path
+                or self.mod_root / "common" / "decisions" / "mod_decisions.txt"
+            )
+            definition_path = _decision_category_definition_path(
+                self.mod_root, decision_source, self._shadows_inherited
+            )
         if target is not None:
+            self._note_target(target)
+        if definition_changed and definition_path is not None:
+            self._note_target(definition_path)
+            category.definition_path = definition_path
+            if (
+                not category.touched or old_definition_path is None
+            ) and not category.definition_raw_block:
+                # The first edit of the mod's part of a category a lower layer
+                # defines: the definition written for it replaces theirs, so it
+                # starts from their whole block (priority, picture, map area and
+                # the other keys the model does not carry), not only from the
+                # fields it shows.
+                inherited = self._inherited_category_definition(category_id)
+                if inherited is not None and (inherited.icon, inherited.allowed, inherited.visible) == (
+                    category.icon, category.allowed, category.visible
+                ):
+                    category.definition_raw_block = inherited.definition_raw_block
+        if kwargs:
+            _set_fields(category, kwargs)
+        old_by_id = {decision.id: decision for decision in category.decisions}
+        old_decision_files = {
+            decision.path for decision in category.decisions if decision.path is not None
+        }
+        if target is not None and path_changed:
             self._point_decision_category_at(category, target)
-        category.touched = True
-        # The edit moves legacy inline presentation out of every file that
-        # holds a block of the category.
-        self._dirty_decision_files.update(category_files(category))
-        if old_definition_path is not None:
-            self._dirty_decision_category_files.add(old_definition_path)
-        if category.definition_path is not None:
-            self._dirty_decision_category_files.add(category.definition_path)
+        if validated_decisions is not None:
+            for did in [
+                key
+                for key, dec in self._decisions.items()
+                if dec.category == category_id
+            ]:
+                del self._decisions[did]
+            for old_decision in old_by_id.values():
+                self._decisions.pop(old_decision.id, None)
+            moved_to_new_file = target is not None and target not in current_files
+            default_decision_path: Path | None = None
+            if (
+                not moved_to_new_file
+                and category.path is None
+                and any(
+                    resolved_path is None
+                    for _, _, resolved_path in validated_decisions
+                )
+            ):
+                default_decision_path = self._output_path(
+                    Path("common") / "decisions" / "mod_decisions.txt"
+                )
+            category.decisions = []
+            for decision, decision_id, resolved_path in validated_decisions:
+                previous = old_by_id.get(decision_id)
+                decision.id = decision_id
+                decision.category = category_id
+                assigned_path = (
+                    target
+                    if moved_to_new_file
+                    else (resolved_path or category.path or default_decision_path)
+                )
+                if assigned_path is not None:
+                    self._note_target(assigned_path)
+                    decision.path = assigned_path
+                    if assigned_path not in category.paths:
+                        category.paths.append(assigned_path)
+                    if category.path is None:
+                        category.path = assigned_path
+                    self._dirty_decision_files.add(assigned_path)
+                if previous is None or previous != decision:
+                    decision.touched = True
+                _insert_in_file_order(category, decision)
+                self._decisions[decision_id] = decision
+            self._dirty_decision_files.update(old_decision_files)
+            self._dirty_decision_files.update(category_files(category))
+        if definition_changed:
+            category.touched = True
+            # The edit moves legacy inline presentation out of every file that
+            # holds a block of the category.
+            self._dirty_decision_files.update(category_files(category))
+            if old_definition_path is not None:
+                self._dirty_decision_category_files.add(old_definition_path)
+            if category.definition_path is not None:
+                self._dirty_decision_category_files.add(category.definition_path)
         self._dirty.add("decisions")
         self._dirty_decision_categories.add(category_id)
+        if not definition_changed:
+            self._prune_ephemeral_decision_category(category)
         return category
 
     def _require_new_decision_id(self, decision_id: str, *, overwrite: bool) -> str:
         """Return the checked ``decision_id``; raise when it exists and ``overwrite`` is false."""
         decision_id = require_script_id(decision_id, label="decision ID")
-        if decision_id in self._decisions and not overwrite:
-            raise AlreadyExistsError(
-                f"Decision '{decision_id}' already exists. "
-                "Use overwrite=True to replace it or update_decision() to patch it.",
-                kind="decision",
-                id=decision_id,
-            )
+        if decision_id in self._decisions:
+            if not overwrite:
+                raise AlreadyExistsError(
+                    f"Decision '{decision_id}' already exists. "
+                    "Use overwrite=True to replace it or update_decision() to patch it.",
+                    kind="decision",
+                    id=decision_id,
+                )
+        else:
+            self._refuse_inherited("decision", decision_id)
         return decision_id
 
     def create_decision(
@@ -459,17 +688,54 @@ class DecisionsLayer(LocalisationLayer):
         """
         category_id = require_script_id(category_id, label="decision category ID")
         decision_id = self._require_new_decision_id(decision_id, overwrite=overwrite)
+        _check_model_lists(
+            "create_decision",
+            Decision,
+            {
+                "icon": icon,
+                "available": available,
+                "visible": visible,
+                "complete_effect": complete_effect,
+                "remove_effect": remove_effect,
+                "ai_will_do": ai_will_do,
+                "activation": activation,
+                "timeout_effect": timeout_effect,
+                "cancel_trigger": cancel_trigger,
+                "cancel_effect": cancel_effect,
+                "target_trigger": target_trigger,
+                "targets": targets,
+                "target_array": target_array,
+                "target_root_trigger": target_root_trigger,
+                "on_map_mode": on_map_mode,
+                "allowed": allowed,
+                "war_with_on_remove": war_with_on_remove,
+                "custom_cost_trigger": custom_cost_trigger,
+                "custom_cost_text": custom_cost_text,
+                "modifier": modifier,
+                "remove_trigger": remove_trigger,
+                "highlight_states": highlight_states,
+            },
+        )
         existing = self._decisions.get(decision_id)
         # Check every value before the first change: a call that raises
         # leaves nothing staged.
         target_list = _decision_targets(targets)
+        explicit_target = (
+            self._validate_decision_content_path(path) if path is not None else None
+        )
         category = self._decision_categories.get(category_id)
         if category is None:
-            category = self._extend_inherited_decision_category(category_id, path)
-        elif path is not None:
-            self._point_decision_category_at(
-                category, self._output_path(path)
+            category = self._extend_inherited_decision_category(category_id, explicit_target)
+        elif explicit_target is not None:
+            self._note_target(explicit_target)
+            self._point_decision_category_at(category, explicit_target)
+        elif category.path is None:
+            default_target = self._output_path(
+                Path("common") / "decisions" / "mod_decisions.txt"
             )
+            category.path = default_target
+            if default_target not in category.paths:
+                category.paths.append(default_target)
         if existing is not None and existing.path is not None:
             # The file that held the replaced decision loses it.
             self._dirty_decision_files.add(existing.path)
@@ -480,6 +746,8 @@ class DecisionsLayer(LocalisationLayer):
                     candidate for candidate in old_category.decisions if candidate.id != decision_id
                 ]
                 self._dirty_decision_categories.add(old_category.id)
+                if old_category.id != category_id:
+                    self._prune_ephemeral_decision_category(old_category)
         decision = Decision(
             id=decision_id,
             category=category_id,
@@ -595,6 +863,13 @@ class DecisionsLayer(LocalisationLayer):
         ``validate()`` checks it.
         """
 
+        target = (
+            self._validate_decision_content_path(path)
+            if path is not None
+            else resolve_mod_output_path(
+                self.mod_root, Path("common") / "decisions" / "mod_decisions.txt"
+            )
+        )
         inherited = self._inherited_decision_category_ids()
         if self.hoi4_install is not None and inherited and category_id not in inherited:
             raise not_found(
@@ -604,7 +879,7 @@ class DecisionsLayer(LocalisationLayer):
                 plural="decision categories",
                 hint="Create it with create_decision_category() first.",
             )
-        target = self._output_path(path or Path("common") / "decisions" / "mod_decisions.txt")
+        self._note_target(target)
         category = DecisionCategory(id=category_id, path=target)
         self._inherit_category_presentation(category)
         self._decision_categories[category_id] = category
@@ -640,6 +915,7 @@ class DecisionsLayer(LocalisationLayer):
             kwargs,
             _create_arguments(self.create_decision, skip={"category_id", "decision_id"}),
         )
+        _check_model_lists("ensure_decision", Decision, kwargs)
         return self.create_decision(category_id, decision_id, **kwargs)
 
     def update_decision(self, decision_id: str, **fields: Unpack[DecisionFields]) -> Decision:
@@ -692,6 +968,7 @@ class DecisionsLayer(LocalisationLayer):
             self._dirty_decision_categories.add(category.id)
             if category.path is not None:
                 self._dirty_decision_files.add(category.path)
+            self._prune_ephemeral_decision_category(category)
         self._dirty.add("decisions")
 
     def create_decision_chain(
@@ -742,9 +1019,21 @@ class DecisionsLayer(LocalisationLayer):
         """
         if not steps:
             raise ValueError("create_decision_chain() requires at least one step")
+        if icon is None:
+            raise TypeError(
+                "create_decision_chain(): icon cannot be None. Pass an empty value of the "
+                "field's own type to clear it."
+            )
+        if category_icon is None:
+            raise TypeError(
+                "create_decision_chain(): category_icon cannot be None. Pass an empty value of the "
+                "field's own type to clear it."
+            )
 
         # Work out and check every step before the first change, so a call
         # that raises leaves nothing staged.
+        if path is not None:
+            self._validate_decision_content_path(path)
         planned: list[tuple[str, dict[str, Any], Mapping[str, Any]]] = []
         planned_ids: set[str] = set()
         previous_flag = ""
@@ -763,7 +1052,7 @@ class DecisionsLayer(LocalisationLayer):
                 )
             planned_ids.add(decision_id)
             existing = self.get_decision(decision_id, include_vanilla=False, default=None)
-            if existing is None and not overwrite:
+            if existing is None:
                 self._refuse_inherited("decision", decision_id)
             if existing is not None and not overwrite and existing.category != category_id:
                 raise ValueError(
@@ -795,8 +1084,8 @@ class DecisionsLayer(LocalisationLayer):
                 else "",
                 f"set_country_flag = {flag}",
             ]
-            clear_flags = step.get("clear_flags") or []
-            effect_parts.extend(f"clr_country_flag = {quote(str(item))}" for item in clear_flags)
+            clear_flags = _decision_chain_clear_flags(step.get("clear_flags"))
+            effect_parts.extend(f"clr_country_flag = {quote(item)}" for item in clear_flags)
             create_kwargs: dict[str, Any] = {
                 "icon": str(step.get("icon") or icon),
                 "cost": step.get("cost", 0),
@@ -942,7 +1231,25 @@ class DecisionsLayer(LocalisationLayer):
         _check_field_names(
             "create_targeted_decision", kwargs, _typed_dict_keys(TargetedDecisionOptions)
         )
-        if not (target_trigger.strip() or targets or target_array or state_target):
+        _check_model_lists(
+            "create_targeted_decision",
+            Decision,
+            {
+                **kwargs,
+                "target_trigger": target_trigger,
+                "targets": targets,
+                "target_array": target_array,
+                "target_root_trigger": target_root_trigger,
+                "on_map_mode": on_map_mode,
+            },
+        )
+        normalized_targets = _decision_targets(targets)
+        if not (
+            target_trigger.strip()
+            or normalized_targets
+            or target_array.strip()
+            or state_target
+        ):
             raise ValueError(
                 "A targeted decision needs target_trigger, targets, target_array, "
                 "or state_target=True"
@@ -951,7 +1258,7 @@ class DecisionsLayer(LocalisationLayer):
             category_id,
             decision_id,
             target_trigger=target_trigger,
-            targets=targets,
+            targets=normalized_targets,
             target_array=target_array,
             target_root_trigger=target_root_trigger,
             state_target=state_target,
@@ -999,6 +1306,18 @@ class DecisionsLayer(LocalisationLayer):
         # The decision is checked before the category changes, so a call
         # that raises leaves nothing staged.
         self._require_new_decision_id(decision_id, overwrite=overwrite)
+        if effect is None:
+            raise TypeError(
+                "create_recovery_decision(): effect cannot be None. Pass an empty value of the "
+                "field's own type to clear it."
+            )
+        _check_model_lists(
+            "create_recovery_decision",
+            Decision,
+            {"icon": icon, "visible": visible, "available": available},
+        )
+        if path is not None:
+            self._validate_decision_content_path(path)
         self._category_for_new_decisions(category_id, path=path)
         visible_body = visible or ("always = no" if hidden else "")
         decision = self.create_decision(

@@ -314,7 +314,7 @@ def load_decisions_file(path: Path, *, text: str | None = None) -> list[Decision
         category.icon = category.icon or metadata.get("icon", "")
         category.allowed = category.allowed or metadata.get("allowed", "")
         category.visible = category.visible or metadata.get("visible", "")
-        bodies.setdefault(category_id, []).append(category_body.strip())
+        bodies.setdefault(category_id, []).append(_dedent_body(category_body))
         for decision_span in _decision_spans(category_body):
             category.decisions.append(
                 _parse_decision(
@@ -402,7 +402,7 @@ def load_decision_categories_file(
                 allowed=metadata.get("allowed", ""),
                 visible=metadata.get("visible", ""),
                 definition_path=path,
-                definition_raw_block=body.strip(),
+                definition_raw_block=_dedent_body(body),
             )
         )
     return categories
@@ -413,7 +413,7 @@ def _parse_decision(decision_id: str, category_id: str, body: str, path: Path) -
         id=decision_id,
         category=category_id,
         path=path,
-        raw_block=body.strip(),
+        raw_block=_dedent_body(body),
         **_read_decision_fields(body),
     )
 
@@ -421,7 +421,10 @@ def _parse_decision(decision_id: str, category_id: str, body: str, path: Path) -
 def serialize_decision(decision: Decision) -> str:
     if decision.raw_block:
         body = _patch_decision_body(decision, decision.raw_block)
-        return f"\t{decision.id} = {{\n{_indent(body, 2)}\n\t}}"
+        indented = _indent(body, 2)
+        if indented:
+            return f"\t{decision.id} = {{\n{indented}\n\t}}"
+        return f"\t{decision.id} = {{\n\t}}"
     lines = [f"\t{decision.id} = {{"]
     for key in _RENDER_ORDER:
         kind = DECISION_FIELD_KINDS[key]
@@ -497,7 +500,10 @@ def serialize_decisions_file(categories: list[DecisionCategory], original: str =
 def _serialize_category(category: DecisionCategory) -> str:
     if category.raw_block:
         body = _patch_category_body(category, category.raw_block)
-        return f"{category.id} = {{\n{_indent(body, 1)}\n}}"
+        indented = _indent(body, 1)
+        if indented:
+            return f"{category.id} = {{\n{indented}\n}}"
+        return f"{category.id} = {{\n}}"
     parts = [f"{category.id} = {{"]
     for decision in category.decisions:
         parts.append(serialize_decision(decision))
@@ -613,7 +619,10 @@ def _serialize_category_definition(category: DecisionCategory) -> str:
         body = _patch_category_definition_body(
             category, category.definition_raw_block
         )
-        return f"{category.id} = {{\n{_indent(body, 1)}\n}}"
+        indented = _indent(body, 1)
+        if indented:
+            return f"{category.id} = {{\n{indented}\n}}"
+        return f"{category.id} = {{\n}}"
     parts = [f"{category.id} = {{"]
     if category.icon:
         parts.append(f"\ticon = {quote(category.icon)}")
@@ -644,6 +653,24 @@ def _patch_category_definition_body(category: DecisionCategory, body: str) -> st
     return body
 
 
+def _dedent_body(body: str) -> str:
+    """Strip common source indentation so re-serializing keeps relative indents."""
+
+    if "\n" not in body:
+        return body.strip()
+    first, rest = body.split("\n", 1)
+    if first.strip():
+        dedented_rest = textwrap.dedent(rest).rstrip()
+        return f"{first.strip()}\n{dedented_rest}" if dedented_rest else first.strip()
+    return dedent_block_body(body)
+
+
 def _indent(text: str, count: int) -> str:
     prefix = "\t" * count
-    return "\n".join(prefix + line.rstrip() for line in text.strip().splitlines())
+    cleaned = textwrap.dedent(text).strip()
+    if not cleaned:
+        return ""
+    return "\n".join(
+        prefix + line.rstrip() if line.strip() else ""
+        for line in cleaned.splitlines()
+    )
