@@ -517,64 +517,132 @@ def _read_loc_from_cache(country: Country, cache: dict[str, dict[str, str]]) -> 
             country.adjective = val
 
 
+def _effective_roster_files(
+    tag: str, mod_root: ContentView, hoi4_install: ContentView | None
+) -> list[tuple[Path, str, list[tuple[str, Block]], bool]]:
+    """Return every effective per-tag character roster file across layers.
+
+    Each entry is ``(resolved_path, text, definitions, is_mod)``. Distinct
+    supported filenames (``<TAG>_characters.txt``, ``<TAG>.txt``,
+    ``<TAG>_mod_characters.txt``) are all loaded by HOI4 and do not hide one
+    another; only a mod file at the exact same relative path shadows an
+    inherited file.
+    """
+
+    relatives = (
+        f"common/characters/{tag}_characters.txt",
+        f"common/characters/{tag}.txt",
+        f"common/characters/{tag}_mod_characters.txt",
+    )
+    found: list[tuple[Path, str, list[tuple[str, Block]], bool]] = []
+    for relative in relatives:
+        path = mod_root.file(relative)
+        is_mod = path is not None
+        if path is None and hoi4_install is not None:
+            path = hoi4_install.file(relative)
+        if path is None:
+            continue
+        txt = read_text(path)
+        found.append((path.resolve(), txt, _character_definitions(txt), is_mod))
+    return found
+
+
 def _read_character(
     country: Country, mod_root: ContentView, hoi4_install: ContentView | None
 ) -> None:
-    _read_roster_file(country, mod_root, hoi4_install)
-    recruited = _read_recruited_character_ids(country.raw_history)
-    # The mod's characters of a tag whose roster file belongs to the game or
-    # a base mod live in a file of their own: a recruited leader in it is
-    # the country's leader.
-    extra = mod_root.file(f"common/characters/{country.tag}_mod_characters.txt")
-    if extra is not None:
-        extra_text = read_text(extra)
-        for character_id, body in _character_definitions(extra_text):
-            if character_id in recruited and _leader_role(body) is not None:
-                if country.character_path is None:
-                    country.character_path = extra.resolve()
-                    country.raw_character = extra_text
-                country.leader = _leader_from_character(country, character_id, body)
-                return
-    if not recruited:
-        return
-    resolved_in_roster = (
-        country.leader is not None
-        and bool(country.leader.character_id)
-        and bool(country.raw_character)
-        and _has_character(country.raw_character, country.leader.character_id)
-    )
-    if resolved_in_roster:
-        return
-    # A recruited leader may also live in a shared or custom character file
-    # outside <TAG>_characters.txt, <TAG>.txt and <TAG>_mod_characters.txt.
-    skipped = {
-        f"common/characters/{country.tag}_characters.txt",
-        f"common/characters/{country.tag}.txt",
-        f"common/characters/{country.tag}_mod_characters.txt",
-    }
+    roster_files = _effective_roster_files(country.tag, mod_root, hoi4_install)
+    prioritized_rosters = [
+        *(entry for entry in roster_files if entry[3]),
+        *(entry for entry in roster_files if not entry[3]),
+    ]
+    if prioritized_rosters:
+        default_path, default_text, _, _ = prioritized_rosters[0]
+        country.character_path = default_path
+        country.raw_character = default_text
+
+    by_id: dict[str, tuple[Block, Path, str]] = {}
+    ordered_roster_ids: list[str] = []
+    for file_path, file_text, definitions, _ in prioritized_rosters:
+        for character_id, body in definitions:
+            if character_id not in by_id:
+                by_id[character_id] = (body, file_path, file_text)
+                ordered_roster_ids.append(character_id)
+
+    all_recruited = _read_all_recruited_character_ids(country.raw_history)
     legacy = country.leader is not None and not country.leader.character_id
-    fallback_match: tuple[str, Block] | None = None
-    for base in (mod_root, hoi4_install):
-        if base is None:
-            continue
-        for relative, path in base.glob("common/characters", "*.txt").items():
-            if relative.as_posix() in skipped:
+
+    # 1. Recruited character (direct or conditional) in any effective per-tag
+    #    roster file that carries a country_leader role, in recruited order.
+    for character_id in all_recruited:
+        entry = by_id.get(character_id)
+        if entry is not None and _leader_role(entry[0]) is not None:
+            body, file_path, file_text = entry
+            country.character_path = file_path
+            country.raw_character = file_text
+            country.leader = _leader_from_character(country, character_id, body)
+            return
+
+    # 2. Recruited character with a country_leader role in a shared or custom
+    #    character file outside the per-tag roster names.
+    other_by_id: dict[str, Block] = {}
+    unresolved_recruited = [cid for cid in all_recruited if cid not in by_id]
+    if unresolved_recruited:
+        unresolved_set = set(unresolved_recruited)
+        skipped = {
+            f"common/characters/{country.tag}_characters.txt",
+            f"common/characters/{country.tag}.txt",
+            f"common/characters/{country.tag}_mod_characters.txt",
+        }
+        seen_relatives: set[str] = set(skipped)
+        for base in (mod_root, hoi4_install):
+            if base is None:
                 continue
-            txt = read_text(path)
-            if not any(character_id in txt for character_id in recruited):
-                continue
-            definitions = dict(_character_definitions(txt))
-            for character_id in recruited:
-                char_body = definitions.get(character_id)
-                if char_body is None:
+            for relative, path in base.glob("common/characters", "*.txt").items():
+                rel_key = relative.as_posix()
+                if rel_key in seen_relatives:
                     continue
-                if _leader_role(char_body) is not None:
-                    country.leader = _leader_from_character(country, character_id, char_body)
-                    return
-                if fallback_match is None and not legacy:
-                    fallback_match = (character_id, char_body)
-    if fallback_match is not None:
-        country.leader = _leader_from_character(country, fallback_match[0], fallback_match[1])
+                seen_relatives.add(rel_key)
+                txt = read_text(path)
+                if not any(character_id in txt for character_id in unresolved_recruited):
+                    continue
+                for character_id, char_body in _character_definitions(txt):
+                    if character_id in unresolved_set and character_id not in other_by_id:
+                        other_by_id[character_id] = char_body
+        for character_id in unresolved_recruited:
+            matched_body = other_by_id.get(character_id)
+            if matched_body is not None and _leader_role(matched_body) is not None:
+                country.leader = _leader_from_character(country, character_id, matched_body)
+                return
+
+    if legacy:
+        # An old-style create_country_leader block keeps precedence over
+        # unrecruited roster leaders and non-leader recruited characters.
+        return
+
+    # 3. No recruited character has a country_leader role: pick the first
+    #    country_leader character in the per-tag roster files.
+    for character_id in ordered_roster_ids:
+        body, file_path, file_text = by_id[character_id]
+        if _leader_role(body) is not None:
+            country.character_path = file_path
+            country.raw_character = file_text
+            country.leader = _leader_from_character(country, character_id, body)
+            return
+
+    # 4. Without any country_leader role anywhere, fall back to the first
+    #    recruited character defined in the roster or shared files.
+    for character_id in all_recruited:
+        entry = by_id.get(character_id)
+        if entry is not None:
+            body, file_path, file_text = entry
+            country.character_path = file_path
+            country.raw_character = file_text
+            country.leader = _leader_from_character(country, character_id, body)
+            return
+        matched_body = other_by_id.get(character_id)
+        if matched_body is not None:
+            country.leader = _leader_from_character(country, character_id, matched_body)
+            return
 
 
 def _leader_from_character(country: Country, selected_id: str, character_body: Block) -> Leader:
@@ -604,46 +672,6 @@ def _leader_from_character(country: Country, selected_id: str, character_body: B
         ideology=ideology,
         portrait_slug=portrait_slug,
     )
-
-
-def _read_roster_file(
-    country: Country, mod_root: ContentView, hoi4_install: ContentView | None
-) -> None:
-    for base in [mod_root, hoi4_install]:
-        if base is None:
-            continue
-        p = base.file(f"common/characters/{country.tag}_characters.txt")
-        if p is None:
-            p = base.file(f"common/characters/{country.tag}.txt")
-        if p is None:
-            continue
-        txt = read_text(p)
-        country.character_path = p.resolve()
-        country.raw_character = txt
-
-        definitions = _character_definitions(txt)
-        recruited = _read_recruited_character_ids(country.raw_history)
-        by_id = dict(definitions)
-        leader_ids = [
-            character_id
-            for character_id, body in definitions
-            if _leader_role(body) is not None
-        ]
-        selected_id = next((item for item in recruited if item in leader_ids), "")
-        legacy = country.leader is not None and not country.leader.character_id
-        if not selected_id and country.leader and country.leader.character_id in by_id:
-            selected_id = country.leader.character_id
-        if not selected_id and not legacy and leader_ids:
-            selected_id = leader_ids[0]
-        if not selected_id and not legacy:
-            # Without any leader role: the first recruited character stands
-            # in, unless an old-style leader block names the leader.
-            selected_id = next((item for item in recruited if item in by_id), "")
-        if not selected_id:
-            return
-
-        country.leader = _leader_from_character(country, selected_id, by_id[selected_id])
-        return
 
 
 def _read_assigned_ideas(history: str) -> list[str]:
@@ -704,6 +732,33 @@ def _read_recruited_character_ids(history: str) -> list[str]:
         if value and value not in character_ids:
             character_ids.append(value)
     return character_ids
+
+
+def _read_nested_recruited_character_ids(history: str) -> list[str]:
+    """Return character IDs recruited inside nested history blocks (``if``, dates, etc.)."""
+
+    character_ids: list[str] = []
+    for assignment, parents in _root(history).walk():
+        if not parents or assignment.op != "=":
+            continue
+        if any(parent.name == "limit" for parent in parents):
+            continue
+        value: str | None = None
+        if assignment.name == "recruit_character":
+            value = assignment.scalar
+        elif assignment.name == "set_country_leader" and type(assignment.value) is Block:
+            value = assignment.value.scalar("character")
+        if value and value not in character_ids:
+            character_ids.append(value)
+    return character_ids
+
+
+def _read_all_recruited_character_ids(history: str) -> list[str]:
+    """Return top-level recruited IDs followed by conditionally recruited IDs."""
+
+    direct = _read_recruited_character_ids(history)
+    nested = _read_nested_recruited_character_ids(history)
+    return list(dict.fromkeys([*direct, *nested]))
 
 
 def _character_definitions(text: str) -> list[tuple[str, Block]]:
@@ -1104,11 +1159,21 @@ def serialize_country_files(
 
     hist_path = country_history_target(mod_root, country, keep_history_path=keep_history_path)
     leader = country.leader
+    include_implicit_leader = (
+        leader is not None
+        and bool(leader.character_id)
+        and "recruited_characters" not in country.touched_fields
+        and not country.raw_history
+    )
     recruited_characters = list(
         dict.fromkeys(
             [
                 *(country.recruited_characters or []),
-                *([leader.character_id] if leader is not None and leader.character_id else []),
+                *(
+                    [leader.character_id]
+                    if include_implicit_leader and leader is not None
+                    else []
+                ),
             ]
         )
     )
@@ -1212,10 +1277,19 @@ def serialize_country_files(
                 pdx_string(country.oob) if country.oob else None,
             )
         if "*" in touched or "recruited_characters" in touched:
+            top_level_existing = set(_read_recruited_character_ids(history))
+            nested_only = (
+                set(_read_nested_recruited_character_ids(history)) - top_level_existing
+            )
+            top_level_recruited = [
+                character_id
+                for character_id in recruited_characters
+                if character_id not in nested_only
+            ]
             history = _patch_repeated_scalars(
                 history,
                 "recruit_character",
-                recruited_characters,
+                top_level_recruited,
             )
         if "*" in touched or "technologies" in touched:
             history = patch_country_technologies(
@@ -1273,7 +1347,7 @@ def serialize_country_files(
         if character:
             files[char_path] = character
         elif (
-            (not country.touched_fields or leader_touched)
+            (not country.touched_fields or "*" in country.touched_fields)
             and not _character_defined_elsewhere(mod_root, ld.character_id, exclude=char_path)
         ):
             files[char_path] = generated_character

@@ -26,6 +26,7 @@ from ..countries import (
 )
 from ..paths import (
     require_country_tag,
+    require_script_id,
     safe_file_stem,
 )
 from ..script import pdx_value
@@ -43,6 +44,10 @@ from ._shared import (
     _set_fields,
     _settable_fields,
 )
+
+
+class _InvalidCountryValueError(TypeError, ValueError):
+    """Wrong value type for a numeric country mapping (both TypeError and ValueError)."""
 
 
 def _check_country_values(method: str, values: Mapping[str, Any], *, allow_none: bool) -> None:
@@ -63,8 +68,8 @@ def _check_country_values(method: str, values: Mapping[str, Any], *, allow_none:
             )
         for key, entry_value in value.items():
             if isinstance(entry_value, bool) or not isinstance(entry_value, int):
-                raise ValueError(
-                    f"{method}(): {name} must map names to integers, "
+                raise _InvalidCountryValueError(
+                    f"{method}(): {name} must be a dict of names to whole numbers (int), "
                     f"got {type(entry_value).__name__} for {key!r}"
                 )
             require_entry(key, pdx_value(entry_value), f"the {singular} '{key}'")
@@ -430,6 +435,57 @@ class CountryAuthoringLayer(CharactersLayer):
             {f"leader_{key}": value for key, value in leader_kwargs.items()},
             leader_fields,
         )
+        custom_leader_id = ""
+        if "leader" in other_kwargs:
+            leader_arg = other_kwargs.pop("leader")
+            if leader_kwargs:
+                raise ValueError(
+                    "update_country(): pass either leader= or leader_* fields, not both"
+                )
+            if leader_arg is None:
+                raise ValueError(
+                    "update_country(): leader cannot be cleared with None; "
+                    "use delete_character() or remove_character_role() instead."
+                )
+            if not isinstance(leader_arg, Leader):
+                raise TypeError(
+                    "update_country(): leader must be a Leader object, "
+                    f"got {type(leader_arg).__name__}"
+                )
+            for attr in ("name", "character_id", "ideology", "portrait_slug"):
+                attr_val = getattr(leader_arg, attr)
+                if not isinstance(attr_val, str):
+                    raise TypeError(
+                        f"update_country(): leader.{attr} must be a string, "
+                        f"got {type(attr_val).__name__}"
+                    )
+            if leader_arg.character_id:
+                if country.leader is not None and country.leader.character_id:
+                    if leader_arg.character_id != country.leader.character_id:
+                        raise ValueError("Leader character IDs are immutable")
+                else:
+                    custom_leader_id = require_script_id(
+                        leader_arg.character_id, label="character ID"
+                    )
+                    if self.get_character(custom_leader_id, default=None) is not None:
+                        raise AlreadyExistsError(
+                            f"Character '{custom_leader_id}' already exists. "
+                            "Use overwrite=True only for deliberate replacement.",
+                            kind="character",
+                            id=custom_leader_id,
+                        )
+            leader_kwargs["name"] = leader_arg.name
+            if (
+                country.leader is None
+                or not country.leader.character_id
+                or leader_arg.ideology != country.leader.ideology
+            ):
+                leader_kwargs["ideology"] = leader_arg.ideology
+            if leader_arg.portrait_slug and (
+                country.leader is None
+                or leader_arg.portrait_slug != country.leader.portrait_slug
+            ):
+                leader_kwargs["portrait_slug"] = leader_arg.portrait_slug
         _check_country_values("update_country", other_kwargs, allow_none=False)
         leader_can_be_none = _nullable_fields(Leader) or frozenset()
         for key, value in leader_kwargs.items():
@@ -485,9 +541,16 @@ class CountryAuthoringLayer(CharactersLayer):
             recruit_leader = True
             if leader_kwargs:
                 if country.leader is None:
-                    slug = self._free_leader_slug(tag)
+                    if custom_leader_id:
+                        leader_id = custom_leader_id
+                        slug = leader_kwargs.get("portrait_slug") or leader_id.removeprefix(
+                            f"{tag}_"
+                        )
+                    else:
+                        slug = self._free_leader_slug(tag)
+                        leader_id = f"{tag}_{slug}"
                     country.leader = Leader(
-                        name="Leader", character_id=f"{tag}_{slug}", portrait_slug=slug
+                        name="Leader", character_id=leader_id, portrait_slug=slug
                     )
                 elif not country.leader.character_id:
                     # An old-style ``create_country_leader`` block becomes a
@@ -496,16 +559,23 @@ class CountryAuthoringLayer(CharactersLayer):
                     # character; a block under a condition is replaced by the
                     # recruitment in the same place.
                     self._materialize_country_history(country)
-                    slug = self._free_leader_slug(tag)
+                    if custom_leader_id:
+                        leader_id = custom_leader_id
+                        slug = leader_kwargs.get("portrait_slug") or leader_id.removeprefix(
+                            f"{tag}_"
+                        )
+                    else:
+                        slug = self._free_leader_slug(tag)
+                        leader_id = f"{tag}_{slug}"
                     old_name = country.leader.name
                     legacy = legacy_leader_details(country.raw_history, old_name)
                     recruit_leader = not legacy_leader_is_conditional(
                         country.raw_history, old_name
                     )
                     country.raw_history = remove_legacy_leader(
-                        country.raw_history, old_name, recruit=f"{tag}_{slug}"
+                        country.raw_history, old_name, recruit=leader_id
                     )
-                    country.leader.character_id = f"{tag}_{slug}"
+                    country.leader.character_id = leader_id
                     country.leader.portrait_slug = slug
                 _set_fields(country.leader, leader_kwargs, method="update_country")
                 leader_id = country.leader.character_id
@@ -591,7 +661,10 @@ class CountryAuthoringLayer(CharactersLayer):
                     )
             if leader_kwargs and country.leader is not None:
                 self._sync_leader_character_model(
-                    country, portrait="portrait_slug" in leader_kwargs
+                    country,
+                    name="name" in leader_kwargs,
+                    ideology="ideology" in leader_kwargs,
+                    portrait="portrait_slug" in leader_kwargs,
                 )
             self._note_country_files(country)
             self._dirty.add("countries")
@@ -628,37 +701,76 @@ class CountryAuthoringLayer(CharactersLayer):
             number += 1
         return f"leader_{number}"
 
-    def _sync_leader_character_model(self, country: Country, *, portrait: bool = True) -> None:
+    def _sync_leader_character_model(
+        self,
+        country: Country,
+        *,
+        name: bool = True,
+        ideology: bool = True,
+        portrait: bool = True,
+    ) -> None:
         leader = country.leader
-        if leader is None:
+        if leader is None or not leader.character_id:
             return
-        character = self._characters.get(leader.character_id)
+        character = self.get_character(leader.character_id, default=None)
         if character is None:
             return
-        self._materialize_character_override(character)
-        character.name = leader.name
         portrait_slug = (
             leader.portrait_slug
             or leader.character_id.removeprefix(country.tag + "_")
         )
-        character.touched_fields.add("name")
+        large = f"GFX_portrait_{country.tag}_{portrait_slug}"
+        civilian = next(
+            (
+                item
+                for item in character.portraits
+                if item.channel == "civilian" and item.large
+            ),
+            None,
+        ) or next(
+            (item for item in character.portraits if item.channel == "civilian"),
+            None,
+        )
+        roles = [
+            role
+            for role in character.roles
+            if isinstance(role, CountryLeaderRole)
+        ]
+        target_role: CountryLeaderRole | None = roles[0] if len(roles) == 1 else None
+        target_instance = None
+        if target_role is None and not roles:
+            instance_roles = [
+                (instance, role)
+                for instance in character.instances
+                for role in instance.roles
+                if isinstance(role, CountryLeaderRole)
+            ]
+            if len(instance_roles) == 1:
+                target_instance, target_role = instance_roles[0]
+
+        needs_name = name and character.name != leader.name
+        needs_portrait = (
+            portrait and (civilian is None or civilian.large != large)
+        ) or (not character.portraits and leader.character_id in self._characters)
+        needs_ideology = (
+            ideology
+            and target_role is not None
+            and target_role.ideology != leader.ideology
+        )
+        if not (needs_name or needs_portrait or needs_ideology):
+            return
+
+        self._materialize_character_override(character)
+        if character.path is not None:
+            self._note_target(character.path)
+        if needs_name:
+            character.name = leader.name
+            character.touched_fields.add("name")
         # The portraits follow a new portrait slug; a change of the name or
         # the ideology leaves the leader's pictures as they are. Updating the
         # civilian large portrait preserves any civilian small and military
         # portrait channels on the same character.
-        if portrait or not character.portraits:
-            large = f"GFX_portrait_{country.tag}_{portrait_slug}"
-            civilian = next(
-                (
-                    item
-                    for item in character.portraits
-                    if item.channel == "civilian" and item.large
-                ),
-                None,
-            ) or next(
-                (item for item in character.portraits if item.channel == "civilian"),
-                None,
-            )
+        if needs_portrait:
             if civilian is not None:
                 civilian.large = large
             else:
@@ -666,15 +778,14 @@ class CountryAuthoringLayer(CharactersLayer):
                     CharacterPortrait(channel="civilian", large=large)
                 )
             character.touched_fields.add("portraits")
-        roles = [
-            role
-            for role in character.roles
-            if isinstance(role, CountryLeaderRole)
-        ]
-        if len(roles) == 1:
-            roles[0].ideology = leader.ideology
-            roles[0].touched_fields.add("ideology")
-            character.touched_fields.add("roles")
+        if needs_ideology and target_role is not None:
+            target_role.ideology = leader.ideology
+            target_role.touched_fields.add("ideology")
+            if target_instance is not None:
+                target_instance.touched_fields.add("roles")
+                character.touched_fields.add("instances")
+            else:
+                character.touched_fields.add("roles")
         self._mark_character_dirty(character)
 
     def delete_country(self, tag: str) -> None:

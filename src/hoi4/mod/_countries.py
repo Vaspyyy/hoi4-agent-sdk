@@ -331,7 +331,8 @@ class CountriesLayer(CoreLayer):
                 relative = self._base_content.relative(source.resolve(strict=False)) or fallback
             target = self._output_path(relative)
             setattr(country, field_name, target)
-            self._original_files.setdefault(target, self._read_noted_text(target))
+            if target.exists():
+                self._original_files.setdefault(target, self._read_noted_text(target))
 
     def available_ruling_parties(self, *, include_vanilla: bool = True) -> tuple[str, ...]:
         """Return ideology groups available to this mod, including custom groups."""
