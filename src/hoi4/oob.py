@@ -551,17 +551,19 @@ def remove_oob_reference(
         required_dlc: tuple[str, ...],
         excluded_dlc: tuple[str, ...],
         date: str,
-    ) -> str:
+    ) -> tuple[str, tuple[tuple[str, ...], tuple[str, ...]] | None]:
         nonlocal changed
         found_required, found_excluded = _dlc_conditions(
-            _block_value(fragment, "limit")
+            _limit_block_value(fragment) or ""
         )
         positive_required = _merge_unique(required_dlc, found_required)
         positive_excluded = _merge_unique(excluded_dlc, found_excluded)
-        negative_required = _merge_unique(required_dlc, found_excluded)
-        negative_excluded = _merge_unique(excluded_dlc, found_required)
-        result = fragment
-        for span in reversed(top_level_assignments(fragment)):
+        branch_state: tuple[tuple[str, ...], tuple[str, ...]] | None = (
+            _merge_unique(required_dlc, found_excluded),
+            _merge_unique(excluded_dlc, found_required),
+        )
+        edits: list[tuple[AssignmentSpan, str | None]] = []
+        for span in top_level_assignments(fragment):
             key = span.key.lower()
             if key == "limit":
                 continue
@@ -573,16 +575,40 @@ def remove_oob_reference(
                     positive_excluded,
                     date,
                 ):
-                    result = replace_assignment(result, span, None)
-                    changed = True
+                    edits.append((span, None))
                 continue
             if span.body_start is None or span.body_end is None:
                 continue
             child = fragment[span.body_start : span.body_end]
-            if key == "else":
-                updated = rewrite(child, negative_required, negative_excluded, date)
+            if key == "else_if":
+                if branch_state is None:
+                    continue
+                updated, branch_state = rewrite_if(
+                    child,
+                    branch_state[0],
+                    branch_state[1],
+                    date,
+                )
+            elif key == "else":
+                if branch_state is None:
+                    continue
+                if _limit_block_value(child) is not None:
+                    updated, branch_state = rewrite_if(
+                        child,
+                        branch_state[0],
+                        branch_state[1],
+                        date,
+                    )
+                else:
+                    updated = rewrite(
+                        child,
+                        branch_state[0],
+                        branch_state[1],
+                        date,
+                    )
+                    branch_state = None
             elif key == "if":
-                updated = rewrite_if(
+                updated, _ = rewrite_if(
                     child,
                     positive_required,
                     positive_excluded,
@@ -596,8 +622,15 @@ def remove_oob_reference(
                     span.key if _DATE_KEY_RE.fullmatch(span.key) else date,
                 )
             if updated != child:
-                result = replace_assignment_body(result, span, updated)
-        return result
+                edits.append((span, updated))
+        result = fragment
+        for span, updated_body in reversed(edits):
+            if updated_body is None:
+                result = replace_assignment(result, span, None)
+                changed = True
+            else:
+                result = replace_assignment_body(result, span, updated_body)
+        return result, branch_state
 
     def rewrite(
         fragment: str,
@@ -606,9 +639,11 @@ def remove_oob_reference(
         date: str,
     ) -> str:
         nonlocal changed
-        result = fragment
-        for span in reversed(top_level_assignments(fragment)):
+        pending_else: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+        edits: list[tuple[AssignmentSpan, str | None]] = []
+        for span in top_level_assignments(fragment):
             if not span.is_block:
+                pending_else = None
                 if scalar_matches(
                     fragment,
                     span,
@@ -616,24 +651,48 @@ def remove_oob_reference(
                     excluded_dlc,
                     date,
                 ):
-                    result = replace_assignment(result, span, None)
-                    changed = True
+                    edits.append((span, None))
                 continue
             if span.body_start is None or span.body_end is None:
+                pending_else = None
                 continue
             child = fragment[span.body_start : span.body_end]
-            updated = (
-                rewrite_if(child, required_dlc, excluded_dlc, date)
-                if span.key.lower() == "if"
-                else rewrite(
+            key = span.key.lower()
+            if key == "if":
+                updated, pending_else = rewrite_if(
+                    child, required_dlc, excluded_dlc, date
+                )
+            elif key == "else_if" and pending_else is not None:
+                updated, pending_else = rewrite_if(
+                    child, pending_else[0], pending_else[1], date
+                )
+            elif key == "else" and pending_else is not None:
+                if _limit_block_value(child) is not None:
+                    updated, pending_else = rewrite_if(
+                        child, pending_else[0], pending_else[1], date
+                    )
+                else:
+                    updated = rewrite(
+                        child, pending_else[0], pending_else[1], date
+                    )
+                    pending_else = None
+            else:
+                pending_else = None
+                updated = rewrite(
                     child,
                     required_dlc,
                     excluded_dlc,
                     span.key if _DATE_KEY_RE.fullmatch(span.key) else date,
                 )
-            )
             if updated != child:
-                result = replace_assignment_body(result, span, updated)
+                edits.append((span, updated))
+        result = fragment
+        for span, updated_body in reversed(edits):
+            if updated_body is None:
+                result = replace_assignment(result, span, None)
+                changed = True
+            else:
+                result = replace_assignment_body(result, span, updated_body)
         return result
 
     return rewrite(history, (), (), ""), changed
@@ -2089,6 +2148,89 @@ def _dlc_conditions(body: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return _merge_unique((), required), _merge_unique((), excluded)
 
 
+def _limit_block_value(body: str) -> str | None:
+    for span in top_level_assignments(body):
+        if (
+            span.key.lower() == "limit"
+            and span.is_block
+            and span.body_start is not None
+            and span.body_end is not None
+        ):
+            return body[span.body_start : span.body_end]
+    return None
+
+
+def _conditioned_conditional_block(
+    child: str,
+    required_dlc: tuple[str, ...],
+    excluded_dlc: tuple[str, ...],
+    date: str,
+) -> tuple[
+    list[tuple[str, AssignmentSpan, tuple[str, ...], tuple[str, ...], str]],
+    tuple[tuple[str, ...], tuple[str, ...]] | None,
+]:
+    found_required, found_excluded = _dlc_conditions(
+        _limit_block_value(child) or ""
+    )
+    positive_required = _merge_unique(required_dlc, found_required)
+    positive_excluded = _merge_unique(excluded_dlc, found_excluded)
+    negative_required = _merge_unique(required_dlc, found_excluded)
+    negative_excluded = _merge_unique(excluded_dlc, found_required)
+
+    positive = child
+    branch_bodies: list[tuple[str, str]] = []
+    ignored = [
+        item
+        for item in top_level_assignments(child)
+        if item.key.lower() in {"limit", "else", "else_if"}
+    ]
+    for item in ignored:
+        key = item.key.lower()
+        if (
+            key in {"else", "else_if"}
+            and item.is_block
+            and item.body_start is not None
+            and item.body_end is not None
+        ):
+            branch_bodies.append((key, child[item.body_start : item.body_end]))
+    for item in reversed(ignored):
+        positive = replace_assignment(positive, item, None)
+
+    result = _conditioned_assignments(
+        positive,
+        positive_required,
+        positive_excluded,
+        date,
+    )
+    branch_state: tuple[tuple[str, ...], tuple[str, ...]] | None = (
+        negative_required,
+        negative_excluded,
+    )
+    for key, branch_body in branch_bodies:
+        if branch_state is None:
+            break
+        branch_required, branch_excluded = branch_state
+        if key == "else_if" or _limit_block_value(branch_body) is not None:
+            nested, branch_state = _conditioned_conditional_block(
+                branch_body,
+                branch_required,
+                branch_excluded,
+                date,
+            )
+            result.extend(nested)
+        else:
+            result.extend(
+                _conditioned_assignments(
+                    branch_body,
+                    branch_required,
+                    branch_excluded,
+                    date,
+                )
+            )
+            branch_state = None
+    return result, branch_state
+
+
 def _conditioned_assignments(
     body: str,
     required_dlc: tuple[str, ...] = (),
@@ -2102,65 +2244,62 @@ def _conditioned_assignments(
     result: list[
         tuple[str, AssignmentSpan, tuple[str, ...], tuple[str, ...], str]
     ] = []
+    pending_else: tuple[tuple[str, ...], tuple[str, ...]] | None = None
     for span in top_level_assignments(body):
         if not span.is_block or span.body_start is None or span.body_end is None:
+            pending_else = None
             result.append((body, span, required_dlc, excluded_dlc, date))
             continue
         child = body[span.body_start : span.body_end]
-        if span.key.lower() != "if":
-            result.append((body, span, required_dlc, excluded_dlc, date))
-            result.extend(
-                _conditioned_assignments(
-                    child,
-                    required_dlc,
-                    excluded_dlc,
-                    span.key if _DATE_KEY_RE.fullmatch(span.key) else date,
-                )
-            )
-            continue
-
-        found_required, found_excluded = _dlc_conditions(
-            _block_value(child, "limit")
-        )
-        positive_required = _merge_unique(required_dlc, found_required)
-        positive_excluded = _merge_unique(excluded_dlc, found_excluded)
-        negative_required = _merge_unique(required_dlc, found_excluded)
-        negative_excluded = _merge_unique(excluded_dlc, found_required)
-
-        positive = child
-        else_bodies: list[str] = []
-        ignored = [
-            item
-            for item in top_level_assignments(child)
-            if item.key.lower() in {"limit", "else"}
-        ]
-        for item in ignored:
-            if (
-                item.key.lower() == "else"
-                and item.is_block
-                and item.body_start is not None
-                and item.body_end is not None
-            ):
-                else_bodies.append(child[item.body_start : item.body_end])
-        for item in reversed(ignored):
-            positive = replace_assignment(positive, item, None)
-        result.extend(
-            _conditioned_assignments(
-                positive,
-                positive_required,
-                positive_excluded,
+        key = span.key.lower()
+        if key == "if":
+            nested, pending_else = _conditioned_conditional_block(
+                child,
+                required_dlc,
+                excluded_dlc,
                 date,
             )
-        )
-        for else_body in else_bodies:
-            result.extend(
-                _conditioned_assignments(
-                    else_body,
-                    negative_required,
-                    negative_excluded,
+            result.extend(nested)
+            continue
+        if key == "else_if" and pending_else is not None:
+            nested, pending_else = _conditioned_conditional_block(
+                child,
+                pending_else[0],
+                pending_else[1],
+                date,
+            )
+            result.extend(nested)
+            continue
+        if key == "else" and pending_else is not None:
+            if _limit_block_value(child) is not None:
+                nested, pending_else = _conditioned_conditional_block(
+                    child,
+                    pending_else[0],
+                    pending_else[1],
                     date,
                 )
+                result.extend(nested)
+            else:
+                result.extend(
+                    _conditioned_assignments(
+                        child,
+                        pending_else[0],
+                        pending_else[1],
+                        date,
+                    )
+                )
+                pending_else = None
+            continue
+        pending_else = None
+        result.append((body, span, required_dlc, excluded_dlc, date))
+        result.extend(
+            _conditioned_assignments(
+                child,
+                required_dlc,
+                excluded_dlc,
+                span.key if _DATE_KEY_RE.fullmatch(span.key) else date,
             )
+        )
     return result
 
 

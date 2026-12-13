@@ -2,7 +2,7 @@
 
 Covers GitHub issues:
 #102, #118, #122, #165, #172, #176, #189, #192, #193, #223, #248, #249,
-#263, #281, #293, #294, #303, #304, #322, #329, #370, #384, #399.
+#263, #281, #293, #294, #303, #304, #322, #329, #330, #370, #384, #399.
 """
 
 from __future__ import annotations
@@ -29,6 +29,8 @@ from hoi4.oob import (
     AirWing,
     conditional_history_effect,
     find_equipment_variants,
+    find_oob_references,
+    remove_oob_reference,
     serialize_oob,
 )
 
@@ -1221,3 +1223,95 @@ def test_issue_370_delete_oob_removes_every_identical_reference(tmp_path: Path) 
         for ref in reloaded._country_oob_references(reloaded.get_country("ABC"))
         if ref.name == "ABC_1936"
     ] == []
+
+
+# ── Issue #330: Nested else block limit DLC conditions in OOB/variant walkers ──
+
+
+def test_issue_330_nested_else_limit_adds_dlc_conditions_for_variants_and_oobs() -> None:
+    variant_history = """if = {
+    limit = { NOT = { has_dlc = "Man the Guns" } }
+    set_country_flag = legacy_navy
+    else = {
+        limit = { has_dlc = "By Blood Alone" }
+        create_equipment_variant = { name = "Split Class" type = destroyer_1 }
+    }
+}
+"""
+    variants = find_equipment_variants(variant_history)
+    assert len(variants) == 1
+    assert set(variants[0].required_dlc) == {"Man the Guns", "By Blood Alone"}
+    assert variants[0].excluded_dlc == ()
+
+    oob_history = """if = {
+    limit = { NOT = { has_dlc = "Man the Guns" } }
+    set_country_flag = legacy_navy
+    else = {
+        limit = { has_dlc = "By Blood Alone" }
+        set_naval_oob = "ABC_naval_bba"
+    }
+}
+"""
+    references = [
+        ref for ref in find_oob_references(oob_history) if ref.name == "ABC_naval_bba"
+    ]
+    assert len(references) == 1
+    assert set(references[0].required_dlc) == {"Man the Guns", "By Blood Alone"}
+    assert references[0].excluded_dlc == ()
+
+    updated, removed = remove_oob_reference(oob_history, references[0])
+    assert removed is True
+    assert find_oob_references(updated) == ()
+
+    plain_else_history = """if = {
+    limit = { NOT = { has_dlc = "Man the Guns" } }
+    set_country_flag = legacy_navy
+    else = {
+        create_equipment_variant = { name = "Split Class" type = destroyer_1 }
+    }
+}
+"""
+    plain_variants = find_equipment_variants(plain_else_history)
+    assert len(plain_variants) == 1
+    assert plain_variants[0].required_dlc == ("Man the Guns",)
+    assert plain_variants[0].excluded_dlc == ()
+
+    chained_history = """if = {
+    limit = { NOT = { has_dlc = "Man the Guns" } }
+    set_naval_oob = "ABC_legacy"
+    else = {
+        limit = { has_dlc = "By Blood Alone" }
+        set_naval_oob = "ABC_mtg_bba"
+        else = {
+            set_naval_oob = "ABC_mtg_only"
+        }
+    }
+}
+"""
+    by_name = {ref.name: ref for ref in find_oob_references(chained_history)}
+    assert by_name["ABC_legacy"].required_dlc == ()
+    assert by_name["ABC_legacy"].excluded_dlc == ("Man the Guns",)
+    assert set(by_name["ABC_mtg_bba"].required_dlc) == {
+        "Man the Guns",
+        "By Blood Alone",
+    }
+    assert by_name["ABC_mtg_bba"].excluded_dlc == ()
+    assert by_name["ABC_mtg_only"].required_dlc == ("Man the Guns",)
+    assert by_name["ABC_mtg_only"].excluded_dlc == ("By Blood Alone",)
+
+    sibling_history = """if = {
+    limit = { NOT = { has_dlc = "Man the Guns" } }
+    set_country_flag = legacy_navy
+}
+else = {
+    limit = { has_dlc = "By Blood Alone" }
+    create_equipment_variant = { name = "Sibling Split" type = destroyer_1 }
+}
+"""
+    sibling_variants = find_equipment_variants(sibling_history)
+    assert len(sibling_variants) == 1
+    assert set(sibling_variants[0].required_dlc) == {
+        "Man the Guns",
+        "By Blood Alone",
+    }
+    assert sibling_variants[0].excluded_dlc == ()
