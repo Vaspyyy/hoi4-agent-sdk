@@ -119,18 +119,22 @@ def import_flag_to_mod(
     """Import a source image as the three TGA sizes HOI4 expects.
 
     ``overwrite_vanilla=True`` writes the base flag and the four vanilla ideology
-    variants.  Alternatively, pass an explicit ``ideologies`` iterable where
-    ``None`` means the unsuffixed base flag.
+    variants.  Alternatively, pass an explicit ``ideologies`` name or iterable
+    where ``None`` means the unsuffixed base flag.
     """
 
     normalized_tag = require_country_tag(tag)
     if ideologies is not None and overwrite_vanilla:
         raise ValueError("Pass either overwrite_vanilla or ideologies, not both")
-    selected_ideologies = (
-        tuple(ideologies)
-        if ideologies is not None
-        else ((None, *VANILLA_FLAG_IDEOLOGIES) if overwrite_vanilla else (None,))
-    )
+    if isinstance(ideologies, (bytes, bytearray)):
+        raise TypeError("ideologies must be an ideology name or iterable of names, not bytes")
+    selected_ideologies: tuple[str | None, ...]
+    if ideologies is None:
+        selected_ideologies = (None, *VANILLA_FLAG_IDEOLOGIES) if overwrite_vanilla else (None,)
+    elif isinstance(ideologies, str):
+        selected_ideologies = (ideologies,)
+    else:
+        selected_ideologies = tuple(ideologies)
     if not selected_ideologies:
         raise ValueError("At least one flag variant is required")
     selected_ideologies = tuple(
@@ -307,10 +311,18 @@ def find_portrait_path(
     normalized_tag = require_country_tag(tag)
     normalized_slug = _require_asset_stem(name_slug, label="portrait slug")
     root = _require_mod_root(mod_root, create=False)
-    for extension in preference:
-        normalized_extension = str(extension).lower().lstrip(".")
+    if isinstance(preference, (bytes, bytearray)):
+        raise TypeError(
+            "preference must be a format name or iterable of format names, not bytes"
+        )
+    raw_preferences = (preference,) if isinstance(preference, str) else tuple(preference)
+    validated_extensions: list[str] = []
+    for extension in raw_preferences:
+        normalized_extension = str(extension).lower().removeprefix(".")
         if normalized_extension not in {"dds", "tga", "png"}:
             raise ValueError(f"Unsupported portrait preference: {extension!r}")
+        validated_extensions.append(normalized_extension)
+    for normalized_extension in validated_extensions:
         candidate = resolve_mod_output_path(
             root,
             f"gfx/leaders/{normalized_tag}/{normalized_slug}.{normalized_extension}",
@@ -762,16 +774,30 @@ def plan_icon_asset(
             raise FileExistsError(f"Refusing to overwrite asset: {texture}")
         files[texture] = content
 
-    targets = {target for target, _, _ in declarations}
-    for other in declared_gfx:
-        other_path = Path(other).resolve(strict=False)
-        if other_path in targets:
-            continue
-        raw = read(other_path)
+    if isinstance(declared_gfx, (bytes, bytearray)):
+        raise TypeError("declared_gfx must be a path or iterable of paths, not bytes")
+    raw_declared: Iterable[str | Path] = (
+        (declared_gfx,) if isinstance(declared_gfx, (str, Path)) else declared_gfx
+    )
+    cached_reads: dict[Path, bytes | None] = {}
+
+    def read_cached(path: Path) -> bytes | None:
+        if path not in cached_reads:
+            cached_reads[path] = read(path)
+        return cached_reads[path]
+
+    candidate_gfx = sorted(
+        {Path(other).resolve(strict=False) for other in raw_declared}
+        | {target for target, _, _ in declarations}
+    )
+    for other_path in candidate_gfx:
+        raw = read_cached(other_path)
         if raw is None:
             continue
         names = _declared_sprite_names(decode_text(raw))
-        for _, declared_name, _ in declarations:
+        for target, declared_name, _ in declarations:
+            if other_path == target:
+                continue
             if declared_name in names:
                 location = (
                     other_path.relative_to(root).as_posix()
@@ -783,7 +809,7 @@ def plan_icon_asset(
                     "pass gfx_file= to update that file instead of duplicating it"
                 )
     for target, declared_name, entry in declarations:
-        raw = read(target)
+        raw = read_cached(target)
         try:
             current = "" if raw is None else raw.decode("utf-8")
         except UnicodeDecodeError as exc:

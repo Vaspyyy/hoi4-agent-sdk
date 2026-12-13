@@ -5,7 +5,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 from typing import Literal
-from collections.abc import Sequence
+from collections.abc import Iterable
 
 from ..assets import FlagAssetSet, IconAsset
 from ..paths import (
@@ -33,23 +33,23 @@ class AssetsLayer(CoreLayer):
         """Queue binary assets for preview/save with transaction rollback."""
 
         normalized: dict[Path, bytes] = {}
+        new_baselines: dict[Path, bytes | None] = {}
         for raw_path, content in files.items():
             path = resolve_mod_output_path(self.mod_root, raw_path)
             if path.is_dir() and not path.is_symlink():
                 raise IsADirectoryError(f"Asset target is a directory: {path}")
             if not overwrite and (
-                path.exists() or path in self._pending_asset_writes
+                path.exists() or path.is_symlink() or path in self._pending_asset_writes
             ):
                 raise FileExistsError(f"Refusing to overwrite asset: {path}")
+            if path not in self._pending_asset_baselines and path not in new_baselines:
+                new_baselines[path] = path.read_bytes() if path.is_file() else None
             normalized[path] = content
-        for path, content in normalized.items():
-            self._pending_asset_baselines.setdefault(
-                path,
-                path.read_bytes() if path.is_file() else None,
-            )
-            self._pending_asset_writes[path] = content
-        if normalized:
-            self._dirty.add("assets")
+        if not normalized:
+            return
+        self._pending_asset_baselines.update(new_baselines)
+        self._pending_asset_writes.update(normalized)
+        self._dirty.add("assets")
 
     def import_flag_to_mod(
         self,
@@ -57,7 +57,7 @@ class AssetsLayer(CoreLayer):
         src_image: str | Path,
         *,
         overwrite_vanilla: bool = False,
-        ideologies: Sequence[str | None] | None = None,
+        ideologies: Iterable[str | None] | None = None,
         resize_mode: Literal["stretch", "cover", "contain"] = "stretch",
         overwrite: bool = True,
     ) -> tuple[FlagAssetSet, ...]:
@@ -68,11 +68,27 @@ class AssetsLayer(CoreLayer):
             FileExistsError: A target is staged or on disk and ``overwrite`` is false.
             UnsupportedImageFormatError: The image cannot be read.
             ImageBackendUnavailableError: Pillow is not installed.
-            ValueError: The tag or an ideology is not valid, or both
-                ``overwrite_vanilla`` and ``ideologies`` are given.
+            ValueError: The tag or an ideology is not valid, both
+                ``overwrite_vanilla`` and ``ideologies`` are given, or the tag
+                belongs to the game or a base mod without ``overwrite_vanilla=True``
+                or explicit ``ideologies``.
         """
 
         from ..assets import import_flag_to_mod
+
+        normalized_tag = require_country_tag(tag)
+        if ideologies is not None and overwrite_vanilla:
+            raise ValueError("Pass either overwrite_vanilla or ideologies, not both")
+        if (
+            normalized_tag in self._vanilla_tags
+            and not overwrite_vanilla
+            and ideologies is None
+        ):
+            raise ValueError(
+                f"Country tag {normalized_tag!r} is already used by the game or a base mod. "
+                "Pass overwrite_vanilla=True to write the base flag and all four vanilla "
+                "ideology variants, or pass ideologies= to select explicit variants."
+            )
 
         with tempfile.TemporaryDirectory(prefix="hoi4-sdk-flag-") as temporary:
             temporary_root = Path(temporary)
