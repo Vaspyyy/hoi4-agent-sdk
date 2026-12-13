@@ -170,7 +170,7 @@ class GeminiImageGenerator:
         *,
         style: str | None = None,
         ideology: str | None = None,
-        reference_images: Iterable[str | Path] = (),
+        reference_images: Iterable[str | Path] | Path = (),
         image_size: str | None = None,
         overwrite: bool = False,
     ) -> GeminiImageResult:
@@ -193,7 +193,7 @@ class GeminiImageGenerator:
         destination: str | Path,
         *,
         style: str | None = None,
-        reference_images: Iterable[str | Path] = (),
+        reference_images: Iterable[str | Path] | Path = (),
         image_size: str | None = None,
         overwrite: bool = False,
     ) -> GeminiImageResult:
@@ -216,7 +216,7 @@ class GeminiImageGenerator:
         destination: str | Path,
         *,
         aspect_ratio: str,
-        reference_images: Iterable[str | Path],
+        reference_images: Iterable[str | Path] | Path,
         reference_limit: int,
         image_size: str | None,
         overwrite: bool,
@@ -232,7 +232,15 @@ class GeminiImageGenerator:
             self.image_size if image_size is None else image_size,
         )
         Image, unidentified_error = _require_pillow()
-        references = tuple(reference_images)
+        if isinstance(reference_images, (bytes, bytearray)):
+            raise TypeError(
+                "reference_images must be a path or iterable of paths, not bytes"
+            )
+        references: tuple[str | Path, ...] = (
+            (reference_images,)
+            if isinstance(reference_images, (str, Path))
+            else tuple(reference_images)
+        )
         if len(references) > reference_limit:
             raise ValueError(
                 f"At most {reference_limit} reference images are allowed for this asset type"
