@@ -36,6 +36,20 @@ from ._shared import _keep_recent
 # A localisation key: no spaces, with an underscore (``GER_erwin_rommel``).
 # A name without one is the text the SDK wrote, not a key.
 _KEY_LIKE_RE = re.compile(r"[\w.\-]*_[\w.\-]*")
+_PORTRAIT_TEXTURE_EXTENSIONS = (".dds", ".tga", ".png")
+
+
+def _is_portrait_texture_path(value: str) -> bool:
+    """Whether a portrait reference names a texture file rather than a sprite."""
+
+    normalized = value.strip()
+    if not normalized:
+        return False
+    return (
+        "/" in normalized
+        or "\\" in normalized
+        or normalized.lower().endswith(_PORTRAIT_TEXTURE_EXTENSIONS)
+    )
 
 
 def _runtime_activation_of(
@@ -353,6 +367,17 @@ class CountryPackageLayer(OobValidationLayer, ContextLayer, OobsLayer, Character
             for character in self._characters.values()
             if character.country_tag == tag or character.id in recruited
         }
+        for character_id in sorted(recruited):
+            if character_id in roster:
+                continue
+            try:
+                inherited = self.get_character(
+                    character_id, include_vanilla=True, default=None
+                )
+            except ValueError:
+                inherited = None
+            if inherited is not None:
+                roster[character_id] = inherited
 
         def issue(
             code: str,
@@ -510,11 +535,11 @@ class CountryPackageLayer(OobValidationLayer, ContextLayer, OobsLayer, Character
                 if instance.roles
                 for portrait in instance.portraits
             )
-            sprite_names = {
-                sprite
+            portrait_refs = {
+                ref
                 for portrait in portraits
-                for sprite in (portrait.large, portrait.small)
-                if sprite
+                for ref in (portrait.large, portrait.small)
+                if ref
             }
             roles = self._all_character_roles(character)
             # The game's own files use every channel for it.
@@ -531,7 +556,7 @@ class CountryPackageLayer(OobValidationLayer, ContextLayer, OobsLayer, Character
                     ),
                     file_path=str(character.path) if character.path else None,
                 )
-            if not sprite_names:
+            if not portrait_refs:
                 issue(
                     "missing_character_portrait",
                     (
@@ -540,27 +565,43 @@ class CountryPackageLayer(OobValidationLayer, ContextLayer, OobsLayer, Character
                     ),
                     file_path=str(character.path) if character.path else None,
                 )
-            for sprite_name in sorted(sprite_names):
-                texture = sprite_textures.get(sprite_name)
-                if texture is None:
-                    issue(
-                        "missing_character_portrait_gfx",
-                        (
-                            f"Character '{character.id}' portrait sprite "
-                            f"'{sprite_name}' has no interface/*.gfx declaration."
-                        ),
-                        file_path=str(character.path) if character.path else None,
-                    )
+            for portrait_ref in sorted(portrait_refs):
+                texture = sprite_textures.get(portrait_ref)
+                if texture is not None:
+                    if not self._texture_exists(texture):
+                        issue(
+                            "missing_character_portrait_texture",
+                            (
+                                f"Character '{character.id}' portrait sprite "
+                                f"'{portrait_ref}' points to missing texture '{texture}'."
+                            ),
+                            file_path=str(character.path) if character.path else None,
+                        )
                     continue
-                if not self._texture_exists(texture):
-                    issue(
-                        "missing_character_portrait_texture",
-                        (
-                            f"Character '{character.id}' portrait sprite "
-                            f"'{sprite_name}' points to missing texture '{texture}'."
-                        ),
-                        file_path=str(character.path) if character.path else None,
-                    )
+                if _is_portrait_texture_path(portrait_ref):
+                    normalized_texture = portrait_ref.strip().replace("\\", "/").lstrip("/")
+                    try:
+                        exists = self._texture_exists(normalized_texture)
+                    except ValueError:
+                        exists = False
+                    if not exists:
+                        issue(
+                            "missing_character_portrait_texture",
+                            (
+                                f"Character '{character.id}' portrait points to "
+                                f"missing texture '{normalized_texture}'."
+                            ),
+                            file_path=str(character.path) if character.path else None,
+                        )
+                    continue
+                issue(
+                    "missing_character_portrait_gfx",
+                    (
+                        f"Character '{character.id}' portrait sprite "
+                        f"'{portrait_ref}' has no interface/*.gfx declaration."
+                    ),
+                    file_path=str(character.path) if character.path else None,
+                )
             # A character loaded from a file may be named by ``name = KEY``,
             # a key of the game or a base mod. The SDK writes the name as text
             # and the key under the character's id, so the id always counts.
