@@ -447,15 +447,15 @@ UNREAD: dict[str, tuple[str, Step]] = {
         lambda mod: mod.create_decision("mod_cat", "new_dec", path="common/decisions/sub/extra.txt"),
     ),
     "create_decision_category": (
-        "common/decisions/categories/sub/extra.txt",
+        "common/decisions/sub/extra.txt",
         lambda mod: mod.create_decision_category(
-            "new_cat", path="common/decisions/categories/sub/extra.txt"
+            "new_cat", path="common/decisions/sub/extra.txt"
         ),
     ),
     "update_decision_category": (
-        "common/decisions/categories/sub/extra.txt",
+        "common/decisions/sub/extra.txt",
         lambda mod: mod.update_decision_category(
-            "mod_cat", path="common/decisions/categories/sub/extra.txt"
+            "mod_cat", path="common/decisions/sub/extra.txt"
         ),
     ),
     "create_country, definition": (
