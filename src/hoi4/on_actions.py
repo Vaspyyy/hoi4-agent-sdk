@@ -89,6 +89,15 @@ def _require_entries(key: str, values: list[str]) -> None:
             raise ParseError(f"An entry of '{key}' has to be one id or one statement: {value!r}")
 
 
+def _physical_lines(text: str) -> list[str]:
+    """Split on physical CR/LF breaks only, keeping Unicode separators inside lines."""
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized.endswith("\n"):
+        normalized = normalized[:-1]
+    return normalized.split("\n") if normalized else []
+
+
 def serialize_on_action(action: OnAction) -> str:
     if action.raw_block:
         body = _patch_on_action_body(action, action.raw_block)
@@ -104,15 +113,16 @@ def serialize_on_action(action: OnAction) -> str:
         parts.append("\t\t}")
     if action.random_events:
         parts.append("\t\trandom_events = {")
-        for line in _render_random_events(action.random_events).splitlines():
+        for line in _physical_lines(_render_random_events(action.random_events)):
             parts.append(f"\t\t\t{line}")
         parts.append("\t\t}")
     effect = normalize_block_body(action.effect)
     if effect:
         parts.append("\t\teffect = {")
-        for line in effect.splitlines():
-            if line.strip():
-                parts.append(f"\t\t\t{line.strip()}")
+        for line in _physical_lines(effect):
+            stripped = line.strip(" \t")
+            if stripped:
+                parts.append(f"\t\t\t{stripped}")
         parts.append("\t\t}")
     parts.append("\t}")
     return "\n".join(parts)
@@ -281,6 +291,30 @@ def _set_field(body: str, key: str, value: str | None) -> str:
     return set_block(body, key, value)
 
 
+def _set_field_preserving_empty(
+    body: str, key: str, value: str | None, occupied: set[int]
+) -> str:
+    """Rewrite ``key`` blocks that held modeled entries while keeping empty/comment-only ones."""
+
+    if not occupied:
+        return _set_field(body, key, value)
+    spans = [_span(item) for item in _field_blocks(parse(body).root, key)]
+    ordered = [index for index in sorted(occupied) if index < len(spans)]
+    if not ordered:
+        return _set_field(body, key, value)
+    if value is None:
+        for index in reversed(ordered):
+            body = replace_assignment(body, spans[index], None)
+        return body
+    for index in reversed(ordered[1:]):
+        body = replace_assignment(body, spans[index], None)
+    first_span = _span(_field_blocks(parse(body).root, key)[ordered[0]])
+    line_start = body.rfind("\n", 0, first_span.start) + 1
+    slice_start = line_start if not body[line_start : first_span.start].strip() else first_span.start
+    updated = set_block(body[slice_start : first_span.end], key, value)
+    return body[:slice_start] + updated + body[first_span.end :]
+
+
 def _set_entries(body: str, key: str, wanted: list[tuple[str, ...]]) -> str:
     """Make the ``key`` blocks of a hook hold ``wanted``, entry by entry.
 
@@ -289,17 +323,21 @@ def _set_entries(body: str, key: str, wanted: list[tuple[str, ...]]) -> str:
     entry: only its weight is rewritten. A new entry goes into the block of
     the entry before it (a new first entry into the block of the first one
     that stays). Only a changed order cannot be expressed that way and
-    rewrites the list into the first block.
+    rewrites the list into the first populated block. Separate blocks that
+    originally held no modeled entries (for example comment-only blocks) stay
+    untouched.
     """
 
     rendered = "\n".join(" = ".join(entry) for entry in wanted)
     held: list[tuple[tuple[str, ...], int, Assignment | None]] = []
+    had_entries: set[int] = set()
     for block_index, item in enumerate(_field_blocks(parse(body).root, key)):
         assert type(item.value) is Block
         for entry in item.value.items:
+            had_entries.add(block_index)
             values = _entry_values(entry, key == "random_events")
             if values is None:
-                return _set_field(body, key, rendered or None)
+                return _set_field_preserving_empty(body, key, rendered or None, had_entries)
             held.append(
                 (values, block_index, entry if len(values) == 2 and type(entry) is Assignment else None)
             )
@@ -328,7 +366,7 @@ def _set_entries(body: str, key: str, wanted: list[tuple[str, ...]]) -> str:
     # Walking the wanted list, the staying entries have to come in source order.
     flat = [(value, block) for value, (_, block, _) in zip(stays, held, strict=True) if value is not None]
     if not flat:
-        return _set_field(body, key, rendered or None)
+        return _set_field_preserving_empty(body, key, rendered or None, had_entries)
     per_block: dict[int, list[tuple[str, ...]]] = {}
     pointer = 0
     current = flat[0][1]
@@ -338,7 +376,7 @@ def _set_entries(body: str, key: str, wanted: list[tuple[str, ...]]) -> str:
             pointer += 1
         per_block.setdefault(current, []).append(target)
     if pointer != len(flat):
-        return _set_field(body, key, rendered or None)
+        return _set_field_preserving_empty(body, key, rendered or None, had_entries)
 
     patched = body
     for start, end, weight in sorted(reweighted, reverse=True):
@@ -348,7 +386,8 @@ def _set_entries(body: str, key: str, wanted: list[tuple[str, ...]]) -> str:
         span = _span(item)
         staying = per_block.get(block_index)
         if not staying:
-            patched = replace_assignment(patched, span, None)
+            if block_index in had_entries:
+                patched = replace_assignment(patched, span, None)
             continue
         assert span.body_start is not None and span.body_end is not None
         synced = sync_body(
@@ -356,7 +395,7 @@ def _set_entries(body: str, key: str, wanted: list[tuple[str, ...]]) -> str:
             "\n".join(" = ".join(entry) for entry in staying),
         )
         if synced is None:
-            return _set_field(body, key, rendered or None)
+            return _set_field_preserving_empty(body, key, rendered or None, had_entries)
         patched = replace_assignment_body(patched, span, synced)
     return patched
 
@@ -376,13 +415,26 @@ def _patch_on_action_body(action: OnAction, body: str) -> str:
     return body
 
 
+def _on_actions_relative(path: Path) -> tuple[str, ...] | None:
+    parts = path.resolve(strict=False).parts
+    for index in range(len(parts) - 2, -1, -1):
+        if parts[index] == "common" and parts[index + 1] == "on_actions":
+            return parts[index:]
+    return None
+
+
 def _is_source_occurrence(action: OnAction) -> bool:
-    return (
-        action.source_path is not None
-        and action.path is not None
-        and action.source_path.resolve(strict=False) == action.path.resolve(strict=False)
-        and action.source_occurrence >= 0
-    )
+    if action.source_path is None or action.path is None or action.source_occurrence < 0:
+        return False
+    source = action.source_path.resolve(strict=False)
+    target = action.path.resolve(strict=False)
+    if source == target:
+        return True
+    # ``load_inherited_content()`` retargets ``action.path`` from the game or a
+    # base mod into the mod's copy at the same ``common/on_actions/...`` path
+    # while leaving ``source_path`` on the donor file.
+    source_rel = _on_actions_relative(source)
+    return source_rel is not None and source_rel == _on_actions_relative(target)
 
 
 def _patch_actions_body(
@@ -426,5 +478,19 @@ def _patch_actions_body(
 
 
 def _indent(text: str, count: int) -> str:
+    """Put ``count`` tabs before every line of a body while preserving relative depth."""
+
     prefix = "\t" * count
-    return "\n".join(f"{prefix}{line.rstrip()}" for line in text.strip().splitlines())
+    lines = _physical_lines(text.strip("\r\n"))
+    if not lines:
+        return ""
+    first, rest = lines[0], lines[1:]
+    first_indent = len(first) - len(first.lstrip(" \t"))
+    widths = [len(line) - len(line.lstrip(" \t")) for line in rest if line.strip(" \t")]
+    if first_indent:
+        widths.append(first_indent)
+    common = min(widths) if widths else 0
+    out = [prefix + first[min(first_indent, common) :].rstrip(" \t")]
+    for line in rest:
+        out.append(prefix + line[common:].rstrip(" \t") if line.strip(" \t") else "")
+    return "\n".join(out)
