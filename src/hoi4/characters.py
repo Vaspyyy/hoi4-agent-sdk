@@ -27,6 +27,7 @@ from .syntax import Block, Scalar, parse, quote, require_key
 from .textio import read_text
 
 PortraitChannel = Literal["civilian", "army", "navy"]
+PORTRAIT_CHANNELS = frozenset({"civilian", "army", "navy"})
 ArmyCommanderKind = Literal["corps_commander", "field_marshal"]
 ROLE_KEYS = frozenset(
     {"country_leader", "advisor", "corps_commander", "field_marshal", "navy_leader"}
@@ -35,13 +36,23 @@ ROLE_KEYS = frozenset(
 
 @dataclass
 class CharacterPortrait:
-    """One portrait of a character: the channel (``civilian``, ``army``, ``navy``) and its sprites."""
+    """One portrait of a character: the channel (``civilian``, ``army``, ``navy``) and its sprites.
+
+    Raises ``ValueError`` when ``channel`` is not ``civilian``, ``army`` or ``navy``.
+    """
 
     channel: PortraitChannel = "civilian"
     large: str = ""
     small: str = ""
     raw_block: str = ""
     touched_fields: set[str] = field(default_factory=set, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.channel not in PORTRAIT_CHANNELS:
+            raise ValueError(
+                "CharacterPortrait.channel must be 'civilian', 'army', or 'navy', "
+                f"got {self.channel!r}"
+            )
 
 
 @dataclass
@@ -180,6 +191,17 @@ def role_key(role: CharacterRole) -> str:
     return "navy_leader"
 
 
+def _characters_wrappers(text: str) -> list[AssignmentSpan]:
+    return [
+        span
+        for span in top_level_assignments(text)
+        if span.key == "characters"
+        and span.is_block
+        and span.body_start is not None
+        and span.body_end is not None
+    ]
+
+
 def load_characters_file(
     path: Path, *, country_tag: str = "", text: str | None = None
 ) -> list[Character]:
@@ -187,49 +209,41 @@ def load_characters_file(
 
     if text is None:
         text = read_text(path)
-    wrapper = next(
-        (
-            span
-            for span in top_level_assignments(text)
-            if span.key == "characters"
-            and span.is_block
-            and span.body_start is not None
-            and span.body_end is not None
-        ),
-        None,
-    )
-    body = (
-        text[wrapper.body_start : wrapper.body_end]
-        if wrapper is not None
-        and wrapper.body_start is not None
-        and wrapper.body_end is not None
-        else text
+    wrappers = _characters_wrappers(text)
+    bodies = (
+        [
+            text[span.body_start : span.body_end]
+            for span in wrappers
+            if span.body_start is not None and span.body_end is not None
+        ]
+        if wrappers
+        else [text]
     )
     result: list[Character] = []
-    for source_index, span in enumerate(
-        item
-        for item in top_level_assignments(body)
-        if item.is_block and item.body_start is not None and item.body_end is not None
-    ):
-        assert span.body_start is not None
-        assert span.body_end is not None
-        character_body = body[span.body_start : span.body_end]
-        inferred_tag = country_tag or _infer_country_tag(span.key, path)
-        result.append(
-            _parse_character(
-                span.key,
-                character_body,
-                path=path,
-                country_tag=inferred_tag,
-                source_index=source_index,
+    source_index = 0
+    for body in bodies:
+        for span in top_level_assignments(body):
+            if not span.is_block or span.body_start is None or span.body_end is None:
+                continue
+            character_body = body[span.body_start : span.body_end]
+            inferred_tag = country_tag or _infer_country_tag(span.key, path)
+            result.append(
+                _parse_character(
+                    span.key,
+                    character_body,
+                    path=path,
+                    country_tag=inferred_tag,
+                    source_index=source_index,
+                )
             )
-        )
+            source_index += 1
     return result
 
 
 def serialize_character(character: Character, indent: int = 1) -> str:
-    body = _patch_character_body(character.raw_block, character)
-    if not character.raw_block:
+    if character.raw_block:
+        body = _patch_character_body(_dedent_body(character.raw_block), character)
+    else:
         body = _patch_character_body("", character, all_fields=True)
     return _wrap_block(character.id, body, indent)
 
@@ -249,25 +263,50 @@ def serialize_characters_file(
         lines.append("")
         return "\n".join(lines)
 
-    wrapper = next(
-        (
-            span
-            for span in top_level_assignments(original)
-            if span.key == "characters"
-            and span.is_block
-            and span.body_start is not None
-            and span.body_end is not None
-        ),
-        None,
-    )
-    if wrapper is None or wrapper.body_start is None or wrapper.body_end is None:
+    wrappers = _characters_wrappers(original)
+    if not wrappers:
         return _patch_characters_body(characters, original)
-    body = original[wrapper.body_start : wrapper.body_end]
-    return replace_assignment_body(
-        original,
-        wrapper,
-        _patch_characters_body(characters, body),
-    )
+
+    by_source: dict[int, Character] = {}
+    for character in characters:
+        if character.source_index >= 0 and character.source_index not in by_source:
+            by_source[character.source_index] = character
+
+    wrapper_entries: list[tuple[AssignmentSpan, str, list[AssignmentSpan], int]] = []
+    matched_ids: set[int] = set()
+    offset = 0
+    for wrapper in wrappers:
+        assert wrapper.body_start is not None and wrapper.body_end is not None
+        body = original[wrapper.body_start : wrapper.body_end]
+        spans = [
+            span
+            for span in top_level_assignments(body)
+            if span.is_block and span.body_start is not None and span.body_end is not None
+        ]
+        for local_index in range(len(spans)):
+            matched = by_source.get(offset + local_index)
+            if matched is not None:
+                matched_ids.add(id(matched))
+        wrapper_entries.append((wrapper, body, spans, offset))
+        offset += len(spans)
+
+    appended = [
+        character for character in characters if id(character) not in matched_ids
+    ]
+    result = original
+    last_index = len(wrapper_entries) - 1
+    for idx in range(last_index, -1, -1):
+        wrapper, body, spans, base_offset = wrapper_entries[idx]
+        patched = _patch_characters_body(
+            appended if idx == last_index else [],
+            body,
+            by_source=by_source,
+            spans=spans,
+            base_offset=base_offset,
+        )
+        if patched != body:
+            result = replace_assignment_body(result, wrapper, patched)
+    return result
 
 
 def _parse_character(
@@ -456,88 +495,98 @@ def _patch_instance_body(
     return body
 
 
+def _serialize_character_instance(instance: CharacterInstance) -> str:
+    base = _dedent_body(instance.raw_block) if instance.raw_block else ""
+    return _wrap_block("instance", _patch_instance_body(base, instance, all_fields=True), 0)
+
+
 def _patch_instances(body: str, instances: list[CharacterInstance]) -> str:
-    source = {
-        instance.source_occurrence: instance
-        for instance in instances
-        if instance.source_occurrence >= 0
-    }
+    source: dict[int, CharacterInstance] = {}
+    for instance in instances:
+        if instance.source_occurrence >= 0 and instance.source_occurrence not in source:
+            source[instance.source_occurrence] = instance
     matches: list[tuple[AssignmentSpan, CharacterInstance | None]] = []
+    matched_ids: set[int] = set()
     occurrence = 0
     for span in top_level_assignments(body):
         if span.key != "instance" or not span.is_block:
             continue
-        matches.append((span, source.get(occurrence)))
+        matched = source.get(occurrence)
+        if matched is not None:
+            matched_ids.add(id(matched))
+        matches.append((span, matched))
         occurrence += 1
-    for raw_span, instance in reversed(matches):
+    for raw_span, matched_instance in reversed(matches):
         span = raw_span
-        if instance is None:
+        if matched_instance is None:
             body = replace_assignment(body, span, None)
             continue
         if span.body_start is None or span.body_end is None:
             body = replace_assignment(
                 body,
                 span,
-                _wrap_block("instance", _patch_instance_body("", instance, all_fields=True), 0),
+                _serialize_character_instance(matched_instance),
             )
             continue
         current = body[span.body_start : span.body_end]
         body = replace_assignment_body(
             body,
             span,
-            _patch_instance_body(current, instance),
+            _patch_instance_body(current, matched_instance),
         )
     for instance in instances:
-        if instance.source_occurrence >= 0:
+        if id(instance) in matched_ids:
             continue
-        body = append_assignment(
-            body,
-            _wrap_block("instance", _patch_instance_body("", instance, all_fields=True), 0),
-        )
+        body = append_assignment(body, _serialize_character_instance(instance))
     return body
 
 
 def _patch_roles(body: str, roles: list[CharacterRole]) -> str:
-    source = {
-        (role_key(role), role.source_occurrence): role
-        for role in roles
-        if role.source_occurrence >= 0
-    }
+    source: dict[tuple[str, int], CharacterRole] = {}
+    for role in roles:
+        key = (role_key(role), role.source_occurrence)
+        if role.source_occurrence >= 0 and key not in source:
+            source[key] = role
     occurrences: dict[str, int] = {}
     matches: list[tuple[AssignmentSpan, CharacterRole | None]] = []
+    matched_ids: set[int] = set()
     for span in top_level_assignments(body):
         if span.key not in ROLE_KEYS or not span.is_block:
             continue
         occurrence = occurrences.get(span.key, 0)
         occurrences[span.key] = occurrence + 1
-        matches.append((span, source.get((span.key, occurrence))))
-    for raw_span, role in reversed(matches):
+        matched = source.get((span.key, occurrence))
+        if matched is not None:
+            matched_ids.add(id(matched))
+        matches.append((span, matched))
+    for raw_span, matched_role in reversed(matches):
         span = raw_span
-        if role is None:
+        if matched_role is None:
             body = replace_assignment(body, span, None)
             continue
         if span.body_start is None or span.body_end is None:
             body = replace_assignment(
                 body,
                 span,
-                serialize_character_role(role),
+                serialize_character_role(matched_role),
             )
             continue
         current = body[span.body_start : span.body_end]
         body = replace_assignment_body(
             body,
             span,
-            _patch_role_body(current, role),
+            _patch_role_body(current, matched_role),
         )
     for role in roles:
-        if role.source_occurrence >= 0:
+        if id(role) in matched_ids:
             continue
         body = append_assignment(body, serialize_character_role(role))
     return body
 
 
 def serialize_character_role(role: CharacterRole) -> str:
-    return _wrap_block(role_key(role), _patch_role_body("", role, all_fields=True), 0)
+    base = _dedent_body(role.raw_block) if role.raw_block else ""
+    return _wrap_block(role_key(role), _patch_role_body(base, role, all_fields=True), 0)
 
 
 def _patch_role_body(
@@ -699,6 +748,12 @@ def _patch_portraits(body: str, portraits: list[CharacterPortrait]) -> str:
 
     if not portraits:
         return set_block(body, "portraits", None)
+    for portrait in portraits:
+        if portrait.channel not in PORTRAIT_CHANNELS:
+            raise ValueError(
+                "CharacterPortrait.channel must be 'civilian', 'army', or 'navy', "
+                f"got {portrait.channel!r}"
+            )
     wrapper = next(
         (
             span
@@ -754,33 +809,51 @@ def _patch_portraits(body: str, portraits: list[CharacterPortrait]) -> str:
     return replace_assignment_body(body, wrapper, patched)
 
 
-def _patch_characters_body(characters: list[Character], body: str) -> str:
-    by_source = {
-        character.source_index: character
-        for character in characters
-        if character.source_index >= 0
-    }
-    spans = [
-        span
-        for span in top_level_assignments(body)
-        if span.is_block and span.body_start is not None and span.body_end is not None
-    ]
-    for source_index, span in reversed(list(enumerate(spans))):
-        character = by_source.get(source_index)
-        if character is None:
+def _patch_characters_body(
+    characters: list[Character],
+    body: str,
+    *,
+    by_source: dict[int, Character] | None = None,
+    spans: list[AssignmentSpan] | None = None,
+    base_offset: int = 0,
+) -> str:
+    if spans is None:
+        spans = [
+            span
+            for span in top_level_assignments(body)
+            if span.is_block and span.body_start is not None and span.body_end is not None
+        ]
+    if by_source is None:
+        by_source = {}
+        for character in characters:
+            if character.source_index >= 0 and character.source_index not in by_source:
+                by_source[character.source_index] = character
+        matched_ids: set[int] = set()
+        for local_index in range(len(spans)):
+            matched = by_source.get(base_offset + local_index)
+            if matched is not None:
+                matched_ids.add(id(matched))
+        appended = [
+            character for character in characters if id(character) not in matched_ids
+        ]
+    else:
+        appended = characters
+    for local_index, span in reversed(list(enumerate(spans))):
+        matched_character = by_source.get(base_offset + local_index)
+        if matched_character is None:
             body = replace_assignment(body, span, None)
             continue
         assert span.body_start is not None
         assert span.body_end is not None
         current = body[span.body_start : span.body_end]
-        patched = _patch_character_body(current, character)
-        if span.key != character.id:
-            body = replace_assignment(body, span, serialize_character(character, indent=0))
+        patched = _patch_character_body(current, matched_character)
+        if span.key != matched_character.id:
+            body = replace_assignment(
+                body, span, serialize_character(matched_character, indent=0)
+            )
         else:
             body = replace_assignment_body(body, span, patched)
-    for character in characters:
-        if character.source_index >= 0:
-            continue
+    for character in appended:
         body = append_assignment(body, serialize_character(character, indent=0))
     return body
 
@@ -882,15 +955,71 @@ def _unquote(value: str) -> str:
 
 def _wrap_block(key: str, body: str, indent: int) -> str:
     prefix = "\t" * indent
-    inner = _indent(body, indent + 1)
+    inner = _indent(_dedent_body(body), indent + 1)
     if inner:
         return f"{prefix}{key} = {{\n{inner}\n{prefix}}}"
     return f"{prefix}{key} = {{\n{prefix}}}"
 
 
+def _dedent_body(body: str) -> str:
+    """Strip outer blank lines and common leading indentation from a raw block body."""
+
+    lines = body.splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return ""
+
+    def common_prefix(items: list[str]) -> str:
+        indents = [
+            line[: len(line) - len(line.lstrip(" \t"))]
+            for line in items
+            if line.strip()
+        ]
+        if not indents:
+            return ""
+        prefix = indents[0]
+        for indent in indents[1:]:
+            limit = min(len(prefix), len(indent))
+            pos = 0
+            while pos < limit and prefix[pos] == indent[pos]:
+                pos += 1
+            prefix = prefix[:pos]
+        return prefix
+
+    common = common_prefix(lines)
+    if common:
+        return "\n".join(
+            line[len(common) :] if line.startswith(common) else line.lstrip(" \t")
+            for line in lines
+        )
+    if len(lines) > 1 and lines[0][:1] in {" ", "\t"}:
+        rest_prefix = common_prefix(lines[1:])
+        first = lines[0].lstrip(" \t")
+        rest = (
+            [
+                line[len(rest_prefix) :] if line.startswith(rest_prefix) else line.lstrip(" \t")
+                for line in lines[1:]
+            ]
+            if rest_prefix
+            else lines[1:]
+        )
+        return "\n".join([first, *rest])
+    return "\n".join(lines)
+
+
 def _indent(text: str, level: int) -> str:
     prefix = "\t" * level
-    return "\n".join(prefix + line.rstrip() for line in text.strip().splitlines())
+    lines = text.splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(
+        prefix + line.rstrip() if line.strip() else "" for line in lines
+    )
 
 
 def _infer_country_tag(character_id: str, path: Path) -> str:
