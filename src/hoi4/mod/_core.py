@@ -48,16 +48,20 @@ from ..oob import (
 from ..parser import (
     PdxNode,
 )
+from ..patching import (
+    top_level_assignments,
+)
 from ..paths import (
     resolve_mod_output_path,
 )
+from ..script_references import event_key
 from ..script_vocabulary import (
     GameScriptVocabulary,
 )
 from ..states import state_index_header
 from ..syntax import Document, require_well_formed
 from ..tags import (
-    load_vanilla_tags,
+    country_tag_entries,
 )
 from ..textio import read_text
 from ._shared import MISSING, _D, _decision_category_definition_path, _Missing
@@ -492,6 +496,8 @@ def _noting_failure(method: Callable[..., Any]) -> Callable[..., Any]:
             # Called by another edit: that one answers for the outcome. It
             # may catch the error and finish properly.
             return method(self, *args, **kwargs)
+        if self._edit_failed:
+            self._drop_clean_sections_after_failure()
         self._edit_depth = 1
         self.__dict__.pop("_staged_scans", None)
         try:
@@ -621,6 +627,7 @@ class CoreLayer:
             raise ValueError("base_mod_paths must be an ordered sequence of paths")
         self.base_mod_paths = tuple(Path(path).resolve() for path in base_mod_paths)
         self._content_layers: ContentLayers | None = None
+        self._scan_cache: dict[str, set[str]] = {}
         self._refresh_content_layers()
         self.strict_loading = strict_loading
         self._reset_pending_edits()
@@ -646,10 +653,7 @@ class CoreLayer:
         # whether the inherited content changed (the game is not watched).
         self._base_fingerprints: dict[Path, _Fingerprint] = {}
         self._base_digests: dict[Path, bytes] = {}
-        self._vanilla_tags: set[str] = (
-            load_vanilla_tags(self._base_content) if self._base_content is not None else set()
-        )
-        self._scan_cache: dict[str, set[str]] = {}
+        self._vanilla_tags: set[str] = set(self._inherited_country_tag_mapping())
         # The references of each of the mod's own script files, with the text
         # they were read from; a changed text is read again.
         # ``path -> (text, character ids, references)`` of the mod's own files.
@@ -882,6 +886,38 @@ class CoreLayer:
         )
         return names
 
+    def _drop_clean_sections_after_failure(self) -> None:
+        """Unload loaded sections without staged edits after an earlier edit raised.
+
+        A failed edit may have mutated a loaded model before raising without
+        marking its section dirty. Dropping clean sections before the next
+        edit prevents a subsequent edit in that section from saving the
+        rejected mutation.
+        """
+        keep = set(self._reload_on_discard)
+        for dirty_name in self._dirty:
+            if dirty_name in STAGED_FILE_DIRTY_NAMES:
+                continue
+            sections = self._sections.by_dirty_name.get(dirty_name)
+            if sections is None:
+                return
+            keep |= sections
+        for path in (*self._script_file_updates, *self._pending_asset_writes):
+            readers = self._sections_reading(path)
+            if readers is None:
+                return
+            keep |= readers
+        to_unload = self._section_loaded - keep
+        if not to_unload:
+            return
+        self._unload_sections(to_unload)
+        self._scan_cache.clear()
+        self._drop_inherited_lookups()
+        self._state_index_cache.clear()
+        self._country_context_cache.clear()
+        self._equipment_unlock_cache = None
+        self._sprite_texture_cache = None
+
     def _reset_pending_edits(self) -> None:
         for section in self._sections.sections:
             for attribute, factory in section.pending:
@@ -1027,7 +1063,13 @@ class CoreLayer:
         and a change of it before ``save()`` is refused.
         """
 
+        if isinstance(relative, str) and relative.endswith(("/", "\\")):
+            raise IsADirectoryError(f"Output path is a directory: {relative!r}")
         target = resolve_mod_output_path(self.mod_root, relative)
+        if target.is_dir():
+            raise IsADirectoryError(
+                f"Output path is a directory: {self._display_path(target)}"
+            )
         self._note_target(target)
         return target
 
@@ -1040,6 +1082,10 @@ class CoreLayer:
         """
 
         key = path if path in self._fingerprints else path.resolve(strict=False)
+        if key.is_dir():
+            raise IsADirectoryError(
+                f"Output path is a directory: {self._display_path(key)}"
+            )
         if key in self._read_digests or not key.is_relative_to(self.mod_root):
             return
         try:
@@ -1118,6 +1164,7 @@ class CoreLayer:
     def _refresh_content_layers(self) -> None:
         """Build the view of what the mod inherits (rereads the descriptors)."""
 
+        self._scan_cache.pop("mod_replace_paths", None)
         self._content_layers = (
             ContentLayers(self.hoi4_install, self.base_mod_paths, self.mod_root)
             if self.base_mod_paths else None
@@ -1129,6 +1176,23 @@ class CoreLayer:
             else FolderView(self.hoi4_install) if self.hoi4_install is not None
             else None
         )
+
+    def _inherited_country_tag_mapping(self) -> dict[str, str]:
+        """``TAG -> "countries/File.txt"`` from effective inherited tag files.
+
+        Excludes files overridden by the mod or hidden by ``descriptor.mod``
+        ``replace_path`` entries, matching ``ContentLayers`` and
+        ``content_files("common/country_tags")``.
+        """
+        if self._base_content is None:
+            return {}
+        mapping: dict[str, str] = {}
+        for relative, source in self._base_content.glob("common/country_tags", "*.txt").items():
+            if self._mod_hides_inherited(relative):
+                continue
+            for tag, target in country_tag_entries(read_text(source)):
+                mapping[tag] = target
+        return mapping
 
     def resolve_content_path(self, relative_path: str | Path) -> Path | None:
         """The winning file of the game, the base mods or the mod, where it is on disk.
@@ -1249,8 +1313,18 @@ class CoreLayer:
             install(trees, self._focus_trees)
         elif directory == "events":
             namespace, events = load_events_file(source)
-            install(events, self._events)
+            existing_keys = {event_key(existing_id) for existing_id in self._events}
+            seen_keys: set[str] = set()
             for event in events:
+                folded = event_key(event.id)
+                if folded in existing_keys or folded in seen_keys:
+                    raise ValueError(
+                        f"Inherited ID {event.id!r} conflicts with another definition"
+                    )
+                seen_keys.add(folded)
+            for event in events:
+                event.path = target
+                self._events[event.id] = event
                 self._event_namespaces[event.id] = namespace
             self._event_file_namespaces[target] = namespace
         elif directory in ("common/ideas", "common/national_ideas"):
@@ -1294,15 +1368,35 @@ class CoreLayer:
         if section is not None:
             self._reload_on_discard.add(section)
 
+    def _has_mod_category_definition(self, category: DecisionCategory) -> bool:
+        """Whether ``category`` already has a mod-authored category definition."""
+
+        if category.definition_raw_block or category.touched:
+            return True
+        path = category.definition_path
+        if path is None:
+            return False
+        original = self._original_files.get(path, "")
+        if not original:
+            return False
+        return any(
+            span.is_block and span.key == category.id
+            for span in top_level_assignments(original)
+        )
+
     def _install_inherited_decision_categories(self, definitions: Sequence[DecisionCategory]) -> None:
         """Make the category definitions of a copied ``categories`` file the mod's."""
 
+        seen: set[str] = set()
         for definition in definitions:
             existing = self._decision_categories.get(definition.id)
-            if existing is not None and existing.definition_raw_block:
+            if definition.id in seen or (
+                existing is not None and self._has_mod_category_definition(existing)
+            ):
                 raise ValueError(
                     f"Inherited ID {definition.id!r} conflicts with another definition"
                 )
+            seen.add(definition.id)
         for definition in definitions:
             existing = self._decision_categories.get(definition.id)
             if existing is None:
@@ -1469,12 +1563,11 @@ class CoreLayer:
     def _inherits_file(self, relative: Path) -> bool:
         """Whether a mod file at ``relative`` would hide a file of a lower layer."""
 
-        if self._mod_hides_inherited(relative) and not (self.mod_root / relative).is_file():
-            # A replace_path of the mod hides the folder already.
-            return False
         if self._content_layers is not None:
             return self._content_layers.inherited(relative) is not None
-        return self._base_content is not None and self._base_content.file(relative) is not None
+        if self._base_content is None or self._mod_replaces_path(relative):
+            return False
+        return self._base_content.file(relative) is not None
 
     def _inherited_file_visible(self, source: Path) -> bool:
         """Whether no mod file (on disk or about to be written) hides an indexed file."""
@@ -1778,6 +1871,18 @@ class CoreLayer:
             run[key] = build()
         return run[key]  # type: ignore[return-value]
 
+    def _mod_replaces_path(self, relative: Path) -> bool:
+        """Whether ``descriptor.mod`` hides ``relative`` via ``replace_path``."""
+
+        hidden = self._scan_cache.get("mod_replace_paths")
+        if hidden is None:
+            try:
+                hidden = {path.as_posix() for path in replace_paths(self.mod_root)}
+            except (OSError, ValueError):
+                hidden = set()
+            self._scan_cache["mod_replace_paths"] = hidden
+        return any(relative.is_relative_to(Path(path)) for path in hidden)
+
     def _mod_hides_inherited(self, relative: Path) -> bool:
         """Whether the mod hides an inherited file (same name or replace_path).
 
@@ -1789,14 +1894,7 @@ class CoreLayer:
             return False
         if (self.mod_root / relative).is_file():
             return True
-        hidden = self._scan_cache.get("mod_replace_paths")
-        if hidden is None:
-            try:
-                hidden = {path.as_posix() for path in replace_paths(self.mod_root)}
-            except (OSError, ValueError):
-                hidden = set()
-            self._scan_cache["mod_replace_paths"] = hidden
-        return any(relative.is_relative_to(Path(path)) for path in hidden)
+        return self._mod_replaces_path(relative)
 
     def _read_current_text(self, path: Path) -> str:
         """The text of a file as it is now, for rendering and comparing.
@@ -1827,7 +1925,7 @@ class CoreLayer:
             relative = path.resolve(strict=False).relative_to(self.mod_root.resolve(strict=False))
         except ValueError:
             return False
-        return self._base_content.file(relative) is not None
+        return self._inherits_file(relative)
 
     def _shadows_inherited(self, path: Path) -> bool:
         """Whether a NEW mod file at ``path`` would replace a game or base-mod file.
@@ -1886,6 +1984,12 @@ class CoreLayer:
         snapshot["_section_files"] = {
             name: set(paths) for name, paths in self._section_files.items()
         }
+        snapshot["_section_reads"] = {
+            name: set(paths) for name, paths in self._section_reads.items()
+        }
+        snapshot["_fingerprints"] = dict(self._fingerprints)
+        snapshot["_read_digests"] = dict(self._read_digests)
+        snapshot["_scan_digests"] = dict(self._scan_digests)
         return snapshot
 
     def _restore(self, snapshot: dict[str, object]) -> None:
@@ -1895,6 +1999,8 @@ class CoreLayer:
         self._forget_sections(self._section_loaded - loaded)
         for key, value in snapshot.items():
             setattr(self, key, value)
+        # Keep only externally-changed notices for baselines that predate the transaction.
+        self._seen_changed &= set(self._fingerprints)
         # Derived catalogs may reflect imports or localization rolled back above.
         self._state_index_cache.clear()
         self._scan_cache.clear()

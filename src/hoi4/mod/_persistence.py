@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import stat
 import tempfile
 import warnings
 from collections.abc import Collection, Iterator, Sequence
@@ -58,7 +59,6 @@ from ..states import (
 from ..syntax import parse, repair
 from ..tags import (
     country_tag_entries,
-    load_vanilla_tags,
     remove_country_tag_entries,
     sort_generated_country_tags,
 )
@@ -160,7 +160,10 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
             OSError: Writing a file failed.
         """
         if not self._dirty:
-            self._drop_inherited_lookups()
+            if self._edit_failed:
+                self.reload()
+            else:
+                self._drop_inherited_lookups()
             message = "No changes written: save() was called with no dirty changes"
             warnings.warn(message, RuntimeWarning, stacklevel=2)
             if require_changes:
@@ -183,7 +186,10 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
             if self._pending_asset_baselines[path] != content
         }
         if not changed and not changed_assets:
-            self._drop_inherited_lookups()
+            if self._edit_failed:
+                self.reload()
+            else:
+                self._drop_inherited_lookups()
             message = "No files written after processing dirty sections"
             if require_changes:
                 raise SaveRefusedError(message)
@@ -203,16 +209,22 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
         """Whether an empty new file at ``path`` has to be written.
 
         Only for a file copied from a lower layer (``load_inherited_content``)
-        whose definitions were all deleted: the empty file is what keeps the
-        inherited one hidden. A path that never held content of the mod gets
-        no file.
+        whose definitions were all deleted, or a staged script/map override
+        emptied by an edit (such as ``delete_definition``): the empty file is
+        what keeps the inherited one hidden. A path that never held content of
+        the mod gets no file.
         """
 
-        return (
-            not path.exists()
-            and path in self._original_files
-            and self._inherits_file(path.relative_to(self.mod_root))
+        if path.exists():
+            return False
+        relative = path.relative_to(self.mod_root)
+        staged_override = (
+            bool(self._original_files.get(path))
+            or path in self._script_file_updates
+            or relative.as_posix() in self._map_file_updates
+            or str(relative) in self._map_file_updates
         )
+        return staged_override and self._inherits_file(relative)
 
     def _render_dirty_files(self) -> dict[Path, str | None]:
         rendered: dict[Path, str | None] = dict(self._script_file_updates)
@@ -353,9 +365,13 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                     path,
                     sections=frozenset({"character"}),
                 )
+                original = self._original_files.get(path, "")
+                if not characters and not path.exists() and not original:
+                    rendered[path] = None
+                    continue
                 rendered[path] = serialize_characters_file(
                     characters,
-                    self._original_files.get(path, ""),
+                    original,
                 )
 
         if "oobs" in self._dirty:
@@ -393,14 +409,18 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                     path,
                     sections=frozenset({"event"}),
                 )
+                original = self._original_files.get(path, "")
+                if not events and not path.exists() and not original:
+                    rendered[path] = None
+                    continue
                 rendered[path] = serialize_events_file(
-                    namespaces.get(path), events, self._original_files.get(path, "")
+                    namespaces.get(path), events, original
                 )
 
         if "on_actions" in self._dirty:
             for path, actions in self._group_on_actions_by_file(dirty_only=True).items():
-                original = self._original_files.get(path)
-                if not actions and original is None:
+                original = self._original_files.get(path, "")
+                if not actions and not path.exists() and not original:
                     # A generated occurrence created and deleted before its
                     # first save should not leave an empty file behind.
                     rendered[path] = None
@@ -409,7 +429,7 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                     # intentionally empty hooks.  Remove only the selected
                     # modeled occurrence and retain the file itself.
                     rendered[path] = serialize_on_actions_file(
-                        actions, original or ""
+                        actions, original
                     )
 
         if "decisions" in self._dirty:
@@ -418,8 +438,12 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                     path,
                     sections=frozenset({"decision", "decision_category"}),
                 )
+                original = self._original_files.get(path, "")
+                if not categories and not path.exists() and not original:
+                    rendered[path] = None
+                    continue
                 rendered[path] = serialize_decisions_file(
-                    categories, self._original_files.get(path, "")
+                    categories, original
                 )
             for path, categories in self._group_decision_categories_by_file(
                 dirty_only=True
@@ -428,10 +452,15 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                     path,
                     sections=frozenset({"decision_category"}),
                 )
+                original = self._original_files.get(path, "")
+                if not categories and not path.exists() and not original:
+                    rendered[path] = None
+                    continue
                 category_text = serialize_decision_categories_file(
-                    categories, self._original_files.get(path, "")
+                    categories, original
                 )
-                rendered[path] = category_text if category_text.strip() else None
+                inherited = self._inherits_file(path.relative_to(self.mod_root))
+                rendered[path] = category_text if category_text.strip() or inherited else None
 
         if "ideas" in self._dirty:
             for path, ideas in self._group_ideas_by_file(dirty_only=True).items():
@@ -439,13 +468,17 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                     path,
                     sections=frozenset({"idea"}),
                 )
+                original = self._original_files.get(path, "")
+                if not ideas and not path.exists() and not original:
+                    rendered[path] = None
+                    continue
                 container = self._idea_file_containers.get(path)
                 if container is None:
                     container = "ideas" if path.parent.name == "ideas" else "country_ideas"
                 rendered[path] = serialize_ideas_file(
                     ideas,
                     container_name=container,
-                    original=self._original_files.get(path, ""),
+                    original=original,
                 )
 
         if "ideologies" in self._dirty:
@@ -460,22 +493,27 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                     if ideology.path == path
                 ]
                 original = self._original_files.get(path, "")
+                if not ideologies and not path.exists() and not original:
+                    rendered[path] = None
+                    continue
+                ideology_relative = path.relative_to(self.mod_root)
                 if (
                     path not in self._original_files
                     and not path.is_file()
                     and self._base_content is not None
+                    and self._inherits_file(ideology_relative)
                 ):
                     # A same-path override shadows the entire inherited file.
                     # Seed both text and models: the serializer removes definitions
-                    # missing from its list. The fallback applies layer precedence
-                    # and replace_path; even an empty writable file wins over it.
-                    source = self._base_content.file(path.relative_to(self.mod_root))
+                    # missing from its list. Exclude IDs already defined anywhere in
+                    # the mod so sibling files do not get duplicated.
+                    source = self._base_content.file(ideology_relative)
                     if source is not None:
                         original = self._read_current_text(source)
-                        updated_ids = {ideology.id for ideology in ideologies}
+                        existing_ids = set(self._ideologies)
                         ideologies.extend(
                             sibling for sibling in load_ideologies_file(source)
-                            if sibling.id not in updated_ids
+                            if sibling.id not in existing_ids
                         )
                 rendered[path] = serialize_ideologies_file(
                     ideologies,
@@ -493,9 +531,13 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                     for modifier in self._dynamic_modifiers.values()
                     if modifier.path == path
                 ]
+                original = self._original_files.get(path, "")
+                if not modifiers and not path.exists() and not original:
+                    rendered[path] = None
+                    continue
                 dynamic_text = serialize_dynamic_modifiers_file(
                     modifiers,
-                    original=self._original_files.get(path, ""),
+                    original=original,
                 )
                 inherited = self._inherits_file(path.relative_to(self.mod_root))
                 rendered[path] = dynamic_text if dynamic_text.strip() or inherited else None
@@ -507,9 +549,13 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                     sections=frozenset({"bookmark"}),
                 )
                 bookmarks = [bookmark for bookmark in self._bookmarks if bookmark.path == path]
+                original = self._original_files.get(path, "")
+                if not bookmarks and not path.exists() and not original:
+                    rendered[path] = None
+                    continue
                 rendered[path] = serialize_bookmarks_file(
                     bookmarks,
-                    original=self._original_files.get(path, ""),
+                    original=original,
                 )
 
         if "bookmark_dates" in self._dirty and self._bookmark_date_defines is not None:
@@ -526,10 +572,18 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                     path,
                     sections=frozenset({"focus_tree", "focus"}),
                 )
-                rendered[path] = serialize_focus_file(trees, self._original_files.get(path, ""))
+                original = self._original_files.get(path, "")
+                if not trees and not path.exists() and not original:
+                    rendered[path] = None
+                    continue
+                rendered[path] = serialize_focus_file(trees, original)
 
         if "localization" in self._dirty:
             for path, entries in self._group_loc_by_file(dirty_only=True).items():
+                keep_empty = (
+                    (path.exists() or path in self._original_files)
+                    and self._inherits_file(path.relative_to(self.mod_root))
+                )
                 rendered[path] = (
                     serialize_localization_file(
                         entries,
@@ -539,11 +593,7 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                         )
                         or DEFAULT_LOCALISATION_LANGUAGE,
                     )
-                    if entries or (
-                        self._content_layers is not None
-                        and self._content_layers.inherited(path.relative_to(self.mod_root))
-                        is not None
-                    )
+                    if entries or keep_empty
                     else None
                 )
 
@@ -552,6 +602,10 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
             for path, content in rendered.items()
         }
         for output_path, output in resolved.items():
+            if output_path.is_dir():
+                raise IsADirectoryError(
+                    f"Output path is a directory: {self._display_path(output_path)}"
+                )
             if output is not None:
                 # Here, not at write time, so preview() shows what save() writes.
                 resolved[output_path] = self._repair_new_override(output_path, output)
@@ -728,8 +782,17 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                 + ", ".join(str(path) for path in sorted(overlap))
             )
         targets = set(rendered) | set(assets)
-        backups = {path: path.read_bytes() if path.exists() else None for path in targets}
+        backups: dict[Path, bytes | None] = {}
+        modes: dict[Path, int | None] = {}
+        for path in targets:
+            if path.exists():
+                backups[path] = path.read_bytes()
+                modes[path] = stat.S_IMODE(path.stat().st_mode)
+            else:
+                backups[path] = None
+                modes[path] = None
         prepared: dict[Path, Path] = {}
+        modified: list[Path] = []
         try:
             for path, content in rendered.items():
                 if content is None:
@@ -737,32 +800,59 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as handle:
                     handle.write(self._encode_like_source(path, content, backups[path]))
-                    prepared[path] = Path(handle.name)
+                    temp_path = Path(handle.name)
+                mode = modes[path]
+                if mode is not None:
+                    with suppress(OSError):
+                        os.chmod(temp_path, mode)
+                prepared[path] = temp_path
             for path, binary_content in assets.items():
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as handle:
                     handle.write(binary_content)
-                    prepared[path] = Path(handle.name)
+                    temp_path = Path(handle.name)
+                mode = modes[path]
+                if mode is not None:
+                    with suppress(OSError):
+                        os.chmod(temp_path, mode)
+                prepared[path] = temp_path
             for path, text_content in rendered.items():
                 if text_content is None:
                     path.unlink(missing_ok=True)
+                    modified.append(path)
                 else:
                     temporary = prepared[path]
                     os.replace(temporary, path)
+                    modified.append(path)
                     del prepared[path]
             for path in assets:
                 temporary = prepared[path]
                 os.replace(temporary, path)
+                modified.append(path)
                 del prepared[path]
-        except Exception:
+        except BaseException:
             for temporary in prepared.values():
-                temporary.unlink(missing_ok=True)
-            for path, backup in backups.items():
-                if backup is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(backup)
+                with suppress(OSError):
+                    os.chmod(temporary, 0o600)
+                with suppress(OSError):
+                    temporary.unlink(missing_ok=True)
+            for path in reversed(modified):
+                backup = backups[path]
+                mode = modes[path]
+                try:
+                    if backup is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        if path.exists() and mode is not None and not (mode & 0o200):
+                            with suppress(OSError):
+                                os.chmod(path, mode | 0o200)
+                        path.write_bytes(backup)
+                        if mode is not None:
+                            with suppress(OSError):
+                                os.chmod(path, mode)
+                except OSError:
+                    continue
             raise
 
     @contextmanager
@@ -791,7 +881,7 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
             else:
                 self._restore(snapshot)
                 self._edit_failed = edit_failed
-        except Exception:
+        except BaseException:
             self._restore(snapshot)
             self._edit_failed = edit_failed
             raise
@@ -830,9 +920,7 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
         """Discard queued changes and reload every section from disk."""
 
         self._refresh_content_layers()
-        self._vanilla_tags = (
-            load_vanilla_tags(self._base_content) if self._base_content is not None else set()
-        )
+        self._vanilla_tags = set(self._inherited_country_tag_mapping())
         self._vanilla_state_loc_entries = None
         self._reset_pending_edits()
         self._unload_sections([section.name for section in self._sections.sections])
