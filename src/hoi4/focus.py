@@ -16,8 +16,11 @@ the model does not know and the spelling of unchanged values stay as they were.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Collection, Hashable, Sequence
 from decimal import Decimal, InvalidOperation
+from difflib import SequenceMatcher
 from pathlib import Path
+from typing import TypeVar
 
 from .patching import (
     AssignmentSpan,
@@ -35,6 +38,8 @@ from .types import Focus, FocusTree
 
 #: Keys of focus blocks that may stand at the top level of a focus file.
 FOCUS_KINDS = ("focus", "shared_focus", "joint_focus")
+
+_T = TypeVar("_T")
 
 DEFAULT_ICON = "GFX_goal_generic_construct_civilian"
 _DEFAULTS = {"x": 0, "y": 0, "cost": 10}
@@ -467,17 +472,23 @@ def serialize_focus_file(
     """
 
     if not original:
+        if not trees:
+            return ""
         return "\n".join(serialize_focus_tree(tree).rstrip() for tree in trees) + "\n"
     root = parse(original).root
     constants = _file_constants(root)
     if path is None:
         path = next((tree.path for tree in trees if tree.path is not None), None)
-    current = {tree.id: tree for tree in trees if tree.kind != "file"}
+    current: dict[str, FocusTree] = {}
+    for tree in trees:
+        if tree.kind != "file":
+            current.setdefault(tree.id, tree)
     loose: dict[str, Focus] = {}
     for tree in trees:
         if tree.kind == "file":
             for focus in tree.focuses:
                 loose.setdefault(focus.id, focus)
+    ordered_loose = list(loose.values())
 
     # Pair every source block with its model in file order, then patch from
     # the end of the file backwards so earlier spans stay valid.
@@ -503,12 +514,28 @@ def serialize_focus_file(
             continue  # not a focus block, or a focus without an id: not modeled
         pairs.append((_assignment_span(item), owner))
 
+    surviving_loose_ids = {owner.id for _, owner in pairs if isinstance(owner, Focus)}
+    first_surviving_loose_id = next(
+        (owner.id for _, owner in pairs if isinstance(owner, Focus)),
+        None,
+    )
+    leading_loose, after_loose, trailing_loose = _plan_new_focus_insertions(
+        ordered_loose, surviving_loose_ids
+    )
+
     text = original
     for span, owner in reversed(pairs):
         if owner is None:
             text = replace_assignment(text, span, None)
         elif isinstance(owner, Focus):
+            for new_focus in reversed(after_loose.get(owner.id, ())):
+                text = _insert_after_respecting_siblings(
+                    text, span, _render_focus(new_focus, new_focus.kind), FOCUS_KINDS
+                )
             text = _patch_focus_span(text, span, owner, owner.kind, constants)
+            if owner.id == first_surviving_loose_id:
+                for new_focus in reversed(leading_loose):
+                    text = _insert_before(text, span, _render_focus(new_focus, new_focus.kind))
         elif owner.raw_block:
             assert span.body_start is not None and span.body_end is not None
             tree_body = text[span.body_start : span.body_end]
@@ -519,7 +546,7 @@ def serialize_focus_file(
             text = replace_assignment(text, span, serialize_focus_tree(owner).strip())
     for new_tree in current.values():
         text = append_assignment(text, serialize_focus_tree(new_tree).strip())
-    for new_focus in loose.values():
+    for new_focus in trailing_loose:
         text = append_assignment(text, _render_focus(new_focus, new_focus.kind))
     return text
 
@@ -551,6 +578,41 @@ def _patch_focus_span(
     return text
 
 
+def _plan_new_focus_insertions(
+    ordered_focuses: list[Focus],
+    surviving_ids: set[str],
+) -> tuple[list[Focus], dict[str, list[Focus]], list[Focus]]:
+    """Group new focuses (not in ``surviving_ids``) by where they belong in file order.
+
+    Returns ``(leading, after, trailing)``:
+    - ``leading``: new focuses before the first surviving focus.
+    - ``after``: mapping from a surviving focus ID to new focuses that follow it
+      and precede a later surviving focus.
+    - ``trailing``: new focuses after the last surviving focus (or all new
+      focuses when none survive), to append at the end.
+    """
+
+    if not surviving_ids:
+        return [], {}, list(ordered_focuses)
+    last_surviving_idx = max(
+        idx for idx, focus in enumerate(ordered_focuses) if focus.id in surviving_ids
+    )
+    leading: list[Focus] = []
+    after: dict[str, list[Focus]] = {}
+    trailing: list[Focus] = []
+    last_seen_surviving: str | None = None
+    for idx, focus in enumerate(ordered_focuses):
+        if focus.id in surviving_ids:
+            last_seen_surviving = focus.id
+        elif idx > last_surviving_idx:
+            trailing.append(focus)
+        elif last_seen_surviving is None:
+            leading.append(focus)
+        else:
+            after.setdefault(last_seen_surviving, []).append(focus)
+    return leading, after, trailing
+
+
 def _patch_focus_tree_body(tree: FocusTree, body: str, constants: dict[str, str]) -> str:
     if tree.touched:
         root = parse(body).root
@@ -567,22 +629,45 @@ def _patch_focus_tree_body(tree: FocusTree, body: str, constants: dict[str, str]
         if baseline.shared_focuses != tree.shared_focuses:
             body = _sync_scalar_list(body, "shared_focus", tree.shared_focuses)
 
-    current = {focus.id: focus for focus in tree.focuses}
-    focus_spans: list[tuple[str, AssignmentSpan]] = []
+    current: dict[str, Focus] = {}
+    for focus in tree.focuses:
+        current.setdefault(focus.id, focus)
+    ordered_models = list(current.values())
+
+    seen: set[str] = set()
+    pairs: list[tuple[AssignmentSpan, Focus | None]] = []
     for item in parse(body).root.assignments("focus"):
         block = item.block
         if block is None or item.op != "=":
             continue
         focus_id = block.scalar("id")
-        if focus_id:
-            focus_spans.append((focus_id, _assignment_span(item)))
-    for focus_id, span in reversed(focus_spans):
-        focus = current.pop(focus_id, None)
-        if focus is None:
+        if not focus_id:
+            continue
+        if focus_id in seen:
+            continue  # a later duplicate copy in source: leave it byte-identical
+        seen.add(focus_id)
+        pairs.append((_assignment_span(item), current.pop(focus_id, None)))
+
+    surviving_ids = {owner.id for _, owner in pairs if owner is not None}
+    first_surviving_id = next(
+        (owner.id for _, owner in pairs if owner is not None),
+        None,
+    )
+    leading, after, trailing = _plan_new_focus_insertions(ordered_models, surviving_ids)
+
+    for span, owner in reversed(pairs):
+        if owner is None:
             body = replace_assignment(body, span, None)
         else:
-            body = _patch_focus_span(body, span, focus, "focus", constants)
-    for focus in current.values():
+            for new_focus in reversed(after.get(owner.id, ())):
+                body = _insert_after_respecting_siblings(
+                    body, span, _render_focus(new_focus), ("focus",)
+                )
+            body = _patch_focus_span(body, span, owner, "focus", constants)
+            if owner.id == first_surviving_id:
+                for new_focus in reversed(leading):
+                    body = _insert_before(body, span, _render_focus(new_focus))
+    for focus in trailing:
         body = append_assignment(body, _render_focus(focus))
     return body
 
@@ -739,87 +824,153 @@ def _insert_before(text: str, span: AssignmentSpan, statement: str) -> str:
     return text[:line_start] + rendered + "\n" + text[line_start:]
 
 
+def _has_key_on_same_line(
+    text: str, start: int, line_end: int, keys: Collection[str]
+) -> bool:
+    """Whether another top-level assignment with a key in ``keys`` starts on the same line."""
+
+    return any(
+        type(item) is Assignment and item.name in keys and start <= item.start < line_end
+        for item in parse(text).root.items
+    )
+
+
+def _insert_after_respecting_siblings(
+    text: str, span: AssignmentSpan, statement: str, sibling_keys: Collection[str]
+) -> str:
+    """Insert ``statement`` after ``span`` without jumping past a sibling on the same line."""
+
+    line_end = text.find("\n", span.end)
+    end_bound = len(text) if line_end < 0 else line_end
+    if _has_key_on_same_line(text, span.end, end_bound, sibling_keys):
+        return text[: span.end] + " " + statement + text[span.end :]
+    return _insert_after(text, span, statement)
+
+
+def _sync_ordered_spans(
+    body: str,
+    spans: list[AssignmentSpan],
+    old_keys: Sequence[Hashable],
+    new_values: Sequence[_T],
+    new_keys: Sequence[Hashable],
+    *,
+    sibling_keys: Collection[str],
+    update_in_place: Callable[[str, AssignmentSpan, _T], str],
+    render_new: Callable[[_T], str],
+    empty_anchor: AssignmentSpan | None = None,
+) -> str:
+    """Reconcile repeated source ``spans`` with ``new_values``, preserving surviving spans.
+
+    Unchanged entries matched by :class:`difflib.SequenceMatcher` stay at their
+    original spans with their comments and formatting untouched. Removed spans
+    are deleted, paired replacements update in place, and newly added entries
+    are inserted in forward order at their requested position.
+    """
+
+    if not spans:
+        if empty_anchor is not None:
+            for value in reversed(new_values):
+                body = _insert_before(body, empty_anchor, render_new(value))
+        else:
+            for value in new_values:
+                body = append_assignment(body, render_new(value))
+        return body
+
+    matcher = SequenceMatcher(None, old_keys, new_keys, autojunk=False)
+    for tag, i1, i2, j1, j2 in reversed(matcher.get_opcodes()):
+        if tag == "equal":
+            continue
+        if tag == "delete":
+            for index in reversed(range(i1, i2)):
+                body = replace_assignment(body, spans[index], None)
+        elif tag == "insert":
+            added = new_values[j1:j2]
+            if i1 == 0:
+                for value in reversed(added):
+                    body = _insert_before(body, spans[0], render_new(value))
+            else:
+                for value in reversed(added):
+                    body = _insert_after_respecting_siblings(
+                        body, spans[i1 - 1], render_new(value), sibling_keys
+                    )
+        elif tag == "replace":
+            old_count = i2 - i1
+            new_count = j2 - j1
+            pair_count = min(old_count, new_count)
+            if new_count > old_count:
+                for value in reversed(new_values[j1 + pair_count : j2]):
+                    body = _insert_after_respecting_siblings(
+                        body, spans[i2 - 1], render_new(value), sibling_keys
+                    )
+            elif old_count > new_count:
+                for index in reversed(range(i1 + pair_count, i2)):
+                    body = replace_assignment(body, spans[index], None)
+            for offset in reversed(range(pair_count)):
+                body = update_in_place(body, spans[i1 + offset], new_values[j1 + offset])
+    return body
+
+
 def _sync_scalar_list(body: str, key: str, values: list[str]) -> str:
     """Make the ``key = value`` statements of ``body`` match ``values``, in place."""
 
     spans = [span for span in assignment_spans(body, key) if not span.is_block]
-    for index in reversed(range(len(spans))):
-        span = spans[index]
-        if index < len(values):
-            if unquote(body[span.value_start : span.value_end]) != values[index]:
-                body = body[: span.value_start] + quote(values[index]) + body[span.value_end :]
-        else:
-            body = replace_assignment(body, span, None)
-    extra = values[len(spans) :]
-    if extra:
-        spans = [span for span in assignment_spans(body, key) if not span.is_block]
-        for value in reversed(extra):
-            statement = f"{key} = {quote(value)}"
-            body = _insert_after(body, spans[-1], statement) if spans else append_assignment(
-                body, statement
-            )
-    return body
+    old_keys = [unquote(body[span.value_start : span.value_end]) for span in spans]
+    return _sync_ordered_spans(
+        body,
+        spans,
+        old_keys,
+        values,
+        values,
+        sibling_keys=(key,),
+        update_in_place=lambda text, span, value: (
+            text[: span.value_start] + quote(value) + text[span.value_end :]
+        ),
+        render_new=lambda value: f"{key} = {quote(value)}",
+    )
 
 
 def _sync_ref_groups(body: str, key: str, groups: list[list[str]]) -> str:
     """Make the modeled ``key = { focus = ... }`` groups of ``body`` match ``groups``."""
 
-    def spans() -> list[AssignmentSpan]:
-        return [_assignment_span(item) for item, _ in _ref_group_items(parse(body).root, key)]
-
-    existing = spans()
-    current = _ref_groups(parse(body).root, key)
-    for index in reversed(range(len(existing))):
-        if index < len(groups):
-            if current[index] != groups[index]:
-                body = _set_block_at(
-                    body,
-                    existing[index],
-                    "\n".join(f"focus = {quote(ref)}" for ref in groups[index]),
-                )
-        else:
-            body = replace_assignment(body, existing[index], None)
-    extra = groups[len(existing) :]
-    if extra:
-        existing = spans()
-        for group in reversed(extra):
-            statement = _ref_group_statement(key, group)
-            body = (
-                _insert_after(body, existing[-1], statement)
-                if existing
-                else append_assignment(body, statement)
-            )
-    return body
+    items = _ref_group_items(parse(body).root, key)
+    spans = [_assignment_span(item) for item, _ in items]
+    old_keys = [tuple(group) for _, group in items]
+    new_keys = [tuple(group) for group in groups]
+    return _sync_ordered_spans(
+        body,
+        spans,
+        old_keys,
+        groups,
+        new_keys,
+        sibling_keys=(key,),
+        update_in_place=lambda text, span, group: _set_block_at(
+            text, span, "\n".join(f"focus = {quote(ref)}" for ref in group)
+        ),
+        render_new=lambda group: _ref_group_statement(key, group),
+    )
 
 
 def _sync_icon_blocks(body: str, icon_blocks: list[str]) -> str:
     """Make the ``icon = { ... }`` blocks of ``body`` match ``icon_blocks``, in place."""
 
-    def spans() -> list[AssignmentSpan]:
-        return [span for span in assignment_spans(body, "icon") if span.is_block]
-
-    existing = spans()
-    for index in reversed(range(len(existing))):
-        span = existing[index]
-        if index < len(icon_blocks):
-            assert span.body_start is not None and span.body_end is not None
-            if dedent_block_body(body[span.body_start : span.body_end]) != icon_blocks[index]:
-                body = _set_block_at(body, span, icon_blocks[index])
-        else:
-            body = replace_assignment(body, span, None)
-    extra = icon_blocks[len(existing) :]
-    if extra:
-        existing = spans()
-        plain = [span for span in assignment_spans(body, "icon") if not span.is_block]
-        for icon_body in reversed(extra):
-            statement = _render_block("icon", icon_body)
-            if existing:
-                body = _insert_after(body, existing[-1], statement)
-            elif plain:
-                body = _insert_before(body, plain[0], statement)
-            else:
-                body = append_assignment(body, statement)
-    return body
+    spans = [span for span in assignment_spans(body, "icon") if span.is_block]
+    old_keys: list[str] = []
+    for span in spans:
+        assert span.body_start is not None and span.body_end is not None
+        old_keys.append(dedent_block_body(body[span.body_start : span.body_end]))
+    new_keys = [dedent_block_body(icon_body) for icon_body in icon_blocks]
+    plain = [span for span in assignment_spans(body, "icon") if not span.is_block]
+    return _sync_ordered_spans(
+        body,
+        spans,
+        old_keys,
+        icon_blocks,
+        new_keys,
+        sibling_keys=("icon",),
+        update_in_place=_set_block_at,
+        render_new=lambda icon_body: _render_block("icon", icon_body),
+        empty_anchor=plain[0] if plain else None,
+    )
 
 
 def _set_plain_icon(body: str, icon: str) -> str:
