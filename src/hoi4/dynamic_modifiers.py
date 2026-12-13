@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -19,6 +20,40 @@ from .syntax import Block, Document, Scalar, parse, require_entry, require_well_
 from .textio import read_text
 
 _RESERVED_SCALARS = {"icon", "attacker_modifier"}
+_DYNAMIC_MODIFIER_FIELDS = frozenset({
+    "icon",
+    "enable",
+    "remove_trigger",
+    "attacker_modifier",
+    "modifier",
+})
+
+
+class _SourceFloat(float):
+    """A ``float`` loaded from source that keeps its original decimal spelling."""
+
+    __slots__ = ("raw",)
+    raw: str
+
+    def __new__(cls, raw: str) -> _SourceFloat:
+        obj = super().__new__(cls, raw)
+        obj.raw = raw
+        return obj
+
+    def __copy__(self) -> _SourceFloat:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, object]) -> _SourceFloat:
+        return self
+
+    def __reduce__(self) -> tuple[type[_SourceFloat], tuple[str]]:
+        return (_SourceFloat, (self.raw,))
+
+
+def _render_modifier_scalar(value: object) -> str:
+    if isinstance(value, _SourceFloat):
+        return value.raw
+    return pdx_value(value)
 
 
 @dataclass
@@ -114,7 +149,7 @@ def serialize_dynamic_modifier(modifier: DynamicModifier) -> str:
             f"attacker_modifier = {pdx_value(modifier.attacker_modifier)}"
         )
     lines.extend(
-        require_entry(key, pdx_value(value), f"the modifier '{key}'")
+        require_entry(key, _render_modifier_scalar(value), f"the modifier '{key}'")
         for key, value in modifier.modifier.items()
     )
     return _wrap_block(modifier.id, "\n".join(lines))
@@ -163,7 +198,9 @@ def _patch_dynamic_modifier_body(
     modifier: DynamicModifier,
 ) -> str:
     patched = body
-    touched = modifier.touched_fields
+    touched = modifier.touched_fields or (
+        _DYNAMIC_MODIFIER_FIELDS if not modifier.raw_block else frozenset()
+    )
     if "icon" in touched:
         patched = set_scalar(
             patched,
@@ -190,13 +227,7 @@ def _patch_dynamic_modifier_body(
         )
     if "modifier" in touched:
         patched = _patch_modifier_scalars(patched, modifier.modifier)
-    unknown = touched - {
-        "icon",
-        "enable",
-        "remove_trigger",
-        "attacker_modifier",
-        "modifier",
-    }
+    unknown = set(touched) - _DYNAMIC_MODIFIER_FIELDS
     if unknown:
         raise ValueError(f"Unknown dynamic modifier fields: {sorted(unknown)}")
     return patched
@@ -206,7 +237,12 @@ def _patch_modifier_scalars(
     body: str,
     values: dict[str, str | int | float | bool],
 ) -> str:
-    return patch_scalar_entries(body, values, skip=_RESERVED_SCALARS)
+    return patch_scalar_entries(
+        body,
+        values,
+        render=_render_modifier_scalar,
+        skip=_RESERVED_SCALARS,
+    )
 
 
 def _coerce_scalar(value: str) -> str | int | float | bool:
@@ -219,9 +255,12 @@ def _coerce_scalar(value: str) -> str | int | float | bool:
         return int(text)
     except ValueError:
         try:
-            return float(text)
+            parsed = float(text)
         except ValueError:
             return text
+        if math.isfinite(parsed):
+            return _SourceFloat(text)
+        return parsed
 
 
 def _wrap_block(key: str, body: str) -> str:

@@ -62,6 +62,50 @@ class IdeasLayer(CountriesLayer):
         """
         return self._lookup("idea", self._ideas, idea_id, include_vanilla=include_vanilla, default=default)
 
+    def _default_idea_file(self, idea_id: str) -> Path:
+        """The file a new idea goes to when the caller passes no ``path``.
+
+        Uses a country's cached idea file, ``common/ideas/<TAG>_ideas.txt`` for
+        a 3-letter uppercase tag prefix, or ``common/ideas/mod_ideas.txt``.
+        When that path does not yet belong to the mod and would hide an
+        inherited game or base-mod file, picks a ``_mod_ideas`` sibling name.
+        """
+        prefix = idea_id.split("_")[0] if "_" in idea_id else idea_id
+        if prefix in self._cached_idea_file:
+            return self._cached_idea_file[prefix]
+        ideas_dir = Path("common") / "ideas"
+        candidates: tuple[Path, ...]
+        if len(prefix) == 3 and prefix.isupper():
+            candidates = (
+                ideas_dir / f"{prefix}_ideas.txt",
+                ideas_dir / f"{prefix}_mod_ideas.txt",
+            )
+            fallback_stem = f"{prefix}_mod_ideas"
+        else:
+            candidates = (ideas_dir / "mod_ideas.txt",)
+            fallback_stem = "mod_ideas"
+
+        def would_hide_inherited(relative: Path) -> bool:
+            target = self.mod_root / relative
+            if (
+                target.exists()
+                or target in self._script_file_updates
+                or bool(self._original_files.get(target))
+                or any(idea.path == target for idea in self._ideas.values())
+            ):
+                return False
+            return self._inherits_file(relative)
+
+        for relative in candidates:
+            if not would_hide_inherited(relative):
+                return self.mod_root / relative
+        index = 2
+        while True:
+            relative = ideas_dir / f"{fallback_stem}_{index}.txt"
+            if not would_hide_inherited(relative):
+                return self.mod_root / relative
+            index += 1
+
     def create_idea(
         self,
         idea_id: str,
@@ -83,7 +127,8 @@ class IdeasLayer(CountriesLayer):
                 spirits) or a law category.
             path: The output file. Without it, the existing idea's file, the
                 file of the tag the id starts with (``ABC_x`` goes to
-                ``common/ideas/ABC_ideas.txt``) or ``common/ideas/mod_ideas.txt``.
+                ``common/ideas/ABC_ideas.txt``) or ``common/ideas/mod_ideas.txt``,
+                falling back to a non-shadowing name when that file is inherited.
             overwrite: Replace an existing idea of this id.
             removal_cost: The political power it costs to remove; ``None``
                 leaves it out.
@@ -117,13 +162,7 @@ class IdeasLayer(CountriesLayer):
         elif existing is not None and existing.path is not None:
             idea.path = existing.path
         else:
-            prefix = idea_id.split("_")[0] if "_" in idea_id else idea_id
-            if prefix in self._cached_idea_file:
-                idea.path = self._cached_idea_file[prefix]
-            elif len(prefix) == 3 and prefix.isupper():
-                idea.path = self.mod_root / "common" / "ideas" / f"{prefix}_ideas.txt"
-            else:
-                idea.path = self.mod_root / "common" / "ideas" / "mod_ideas.txt"
+            idea.path = self._default_idea_file(idea_id)
         if idea.path is not None and idea.path.parent.name == "ideas":
             self._idea_file_containers.setdefault(idea.path, "ideas")
         if idea.path is not None:
@@ -196,9 +235,11 @@ class IdeasLayer(CountriesLayer):
                 raise TypeError(f"modifier must be a dict, got {type(modifier_val).__name__}")
             if merge_modifier:
                 idea.modifier.update(modifier_val)
+                if "modifier" not in idea.touched_fields:
+                    idea.modifier_merge = True
             else:
                 idea.modifier = dict(modifier_val)
-            idea.modifier_merge = merge_modifier
+                idea.modifier_merge = False
             touched_fields.add("modifier")
         if kwargs:
             _set_fields(idea, kwargs, allow_path=True)

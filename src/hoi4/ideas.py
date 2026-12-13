@@ -18,6 +18,7 @@ comments, repeated categories and formatting survive byte for byte.
 
 from __future__ import annotations
 
+import textwrap
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
@@ -223,8 +224,20 @@ def _idea_from_block(idea_id: str, block: Block) -> Idea:
     ai_will_do = _direct_block(block, "ai_will_do")
     if ai_will_do is not None:
         idea.ai_will_do = dedent_block_body(ai_will_do.body)
-    idea.raw_block = block.body.strip()
+    idea.raw_block = _dedent_idea_body(block.body)
     return idea
+
+
+def _dedent_idea_body(body: str) -> str:
+    """Strip common source indentation so re-serializing keeps relative indents."""
+
+    if "\n" not in body:
+        return body.strip()
+    first, rest = body.split("\n", 1)
+    if first.strip():
+        dedented_rest = textwrap.dedent(rest).rstrip()
+        return f"{first.strip()}\n{dedented_rest}" if dedented_rest else first.strip()
+    return dedent_block_body(body)
 
 
 def read_ideas_text(
@@ -625,11 +638,11 @@ def _patch_ideas_text(text: str, containers: list[Assignment], ideas: list[Idea]
         appended = category_appends.get(position, [])
         if not edits and not appended:
             continue
-        if had and not kept and not appended:
-            container_edits[index].append((item, "remove", ""))
-            continue
         assert type(item.value) is Block
         body = _apply_edits(text, item.value, edits, appended, _line_indent(text, item.start))
+        if had and not kept and not appended and not body.strip():
+            container_edits[index].append((item, "remove", ""))
+            continue
         container_edits[index].append((item, "body", body))
 
     result = text
@@ -649,7 +662,10 @@ def _patch_ideas_text(text: str, containers: list[Assignment], ideas: list[Idea]
 
 def _indent(text: str, count: int) -> str:
     prefix = "\t" * count
-    return "\n".join(prefix + line.rstrip() for line in text.strip().splitlines())
+    return "\n".join(
+        prefix + line.rstrip() if line.strip() else ""
+        for line in text.strip().splitlines()
+    )
 
 
 def write_ideas_file(path: Path, ideas: list[Idea], container_name: str = "country_ideas") -> Path:
