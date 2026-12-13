@@ -84,7 +84,7 @@ if errors:
       "Runtime activation path detection for tags released later via focus/event",
     ],
     code: `report = mod.validate_country_package("SIC")
-assert report.complete, report.missing_requirements
+assert report.complete, report.unmet_requirements
 
 issues = mod.validate(stage="package")
 print(mod.preview_summary())`,
@@ -146,7 +146,7 @@ const DOMAINS: DomainTab[] = [
 
 mod = Mod.from_config()
 mod.create_country("SIC", "Kingdom of Sicily", capital=115, color=(204, 153, 51))
-mod.patch_state_history(115, owner="SIC", add_cores=["SIC"])
+mod.update_state(115, owner="SIC", add_cores=["SIC"])
 
 mod.create_character(
     "SIC",
@@ -215,7 +215,7 @@ mod.create_oob(
     docsHref: "/docs/recipes",
     refHref: "/reference?tab=definitions",
     codeTitle: "focus_and_mission.py",
-    snippet: `from hoi4 import Focus, Mod
+    snippet: `from hoi4 import Focus, Mod, effects
 
 mod.insert_focus_after(
     "SIC_focus",
@@ -223,7 +223,7 @@ mod.insert_focus_after(
     focus=Focus(
         id="SIC_palermo_shipyards",
         cost=7.2,
-        completion_reward=Mod.effect_add_civilian_factory(115, count=2),
+        completion_reward=effects.add_civilian_factory(115, count=2),
     ),
 )
 mod.create_mission(
@@ -231,7 +231,7 @@ mod.create_mission(
     "SIC_rail_deadline",
     days_mission_timeout=90,
     activation="has_country_flag = sic_rail_plan",
-    timeout_effect=Mod.effect_add_political_power(-50),
+    timeout_effect=effects.add_political_power(-50),
 )
 mod.assert_no_visual_overlap("SIC_focus")`,
   },
@@ -271,12 +271,12 @@ print(report.summary(), len(disconnected), len(enclosed))`,
     summary:
       "Cross-check every effect, trigger, and modifier against your installed game's generated docs, audit static liveness, and attribute real engine errors to your mod.",
     bullets: [
-      "163 structured validation codes with 54 explicitly suppressible warnings",
+      `${META.stats.validationCodes} structured validation codes (${META.stats.errorCodes} errors, ${META.stats.warningCodes} warnings, ${META.stats.infoCodes} advice)`,
       "Usage-frequency typo suggestions from your actual HOI4 installation",
       "Enforces documented country, state, character, and iterator scopes",
       "Incremental byte-offset error.log parser attributing mod-owned failures",
     ],
-    docsHref: "/docs/agent-traps",
+    docsHref: "/docs/validation",
     refHref: "/reference?tab=validation",
     codeTitle: "audit_and_log.py",
     snippet: `# Static release validation with installed HOI4 1.19 vocabulary
@@ -284,7 +284,7 @@ issues = mod.validate(
     stage="release",
     validate_icons=True,
     strict_localization=True,
-    suppress_warnings=["country_scope_core_effect"],
+    suppress=["country_scope_core_effect"],
 )
 
 # Post-launch game error.log attribution (supports --incremental offsets)
@@ -512,7 +512,7 @@ export function HomePage() {
             <div className="ledger-cell">
               <div className="ledger-value">{META.stats.validationCodes}</div>
               <div className="ledger-label">Validation Codes</div>
-              <div className="ledger-sub">{META.stats.errorCodes} errors · {META.stats.warningCodes} warnings</div>
+              <div className="ledger-sub">{META.stats.errorCodes} errors · {META.stats.warningCodes} warnings · {META.stats.infoCodes} advice</div>
             </div>
             <div className="ledger-cell">
               <div className="ledger-value">{META.stats.techCategories}</div>

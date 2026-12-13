@@ -16,6 +16,7 @@ export interface SdkMeta {
     definitionKinds: number;
     validationCodes: number;
     warningCodes: number;
+    infoCodes: number;
     errorCodes: number;
     curatedEffects: number;
     curatedModifiers: number;
@@ -73,7 +74,7 @@ export interface DefinitionKindInfo {
 export interface ValidationCodeInfo {
   code: string;
   description: string;
-  severity: "error" | "warning";
+  severity: "error" | "warning" | "info";
   suppressible: boolean;
   category: string;
 }

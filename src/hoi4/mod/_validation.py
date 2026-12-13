@@ -757,7 +757,11 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
             and (self._focus_trees or self._ideas or self._decisions or self._decision_categories)
             else set()
         )
-        known_state_ids = {entry["id"] for entry in self.state_index()}
+        known_state_ids = (
+            {entry["id"] for entry in self.state_index()}
+            | set(self._state_ids)
+            | set(self._states)
+        ) - set(self._deleted_state_ids)
         known_character_ids = self._known_character_ids()
         errors.extend(
             validate_tag_definition_targets(
@@ -781,7 +785,7 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
         begin_phase("oobs", "Validating orders of battle")
         errors.extend(self._validate_country_oobs())
         begin_phase("states", "Validating states")
-        for state_id in sorted(set(self._state_ids) | set(self._states)):
+        for state_id in sorted((set(self._state_ids) | set(self._states)) - set(self._deleted_state_ids)):
             check_cancelled(cancelled, operation="validation")
             try:
                 state = self.get_state(state_id)
@@ -854,7 +858,7 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
 
         for decision in self._decisions.values():
             errors.extend(validate_decision(decision))
-            icon = decision.icon.strip('"')
+            icon = str(decision.icon).strip('"') if decision.icon is not None else ""
             if (
                 validate_icons
                 and known_focus_icons
@@ -877,7 +881,7 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
                 )
         if validate_icons and known_focus_icons:
             for category in self._decision_categories.values():
-                icon = category.icon.strip('"')
+                icon = str(category.icon).strip('"') if category.icon is not None else ""
                 # Only a category the mod defines: the mod's part of a game
                 # category shows the game's icon.
                 if (

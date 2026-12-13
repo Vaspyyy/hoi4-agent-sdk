@@ -71,7 +71,7 @@ _HIRED_IDEA_CATEGORIES = frozenset(
 
 
 def _core_effect_message(ref: ScriptRef) -> str:
-    if is_country_tag(ref.scope_key) and ref.value.isdigit():
+    if is_country_tag(ref.scope_key) and ref.value.isascii() and ref.value.isdigit():
         return (
             f"'{ref.scope_key} = {{ {ref.key} = {ref.value} }}' runs in the country "
             f"{ref.scope_key}, not in a state. Use '{ref.value} = {{ {ref.key} = "
@@ -500,7 +500,12 @@ class ScriptValidationLayer(StatesLayer, CatalogsLayer):
         owners = self._reference_owners(entries, entry_scope)
         catalogs = _LazyCatalogs(
             self,
-            lambda: {entry["id"] for entry in self.state_index()},
+            lambda: (
+                {entry["id"] for entry in self.state_index()}
+                | set(self._state_ids)
+                | set(self._states)
+            )
+            - set(self._deleted_state_ids),
             ideas=known_ideas,
             events=known_events,
             technologies=known_technologies,
@@ -586,7 +591,11 @@ class ScriptValidationLayer(StatesLayer, CatalogsLayer):
                             "unknown_equipment_reference", owner, file_path, ref,
                         )
                 elif ref.kind == "civil_war_capital":
-                    if ref.value.isdigit() and not catalogs.has_state(int(ref.value)):
+                    if (
+                        ref.value.isascii()
+                        and ref.value.isdigit()
+                        and not catalogs.has_state(int(ref.value))
+                    ):
                         report_reference(
                             f"{kind} '{obj_id}' uses civil-war capital {ref.value}, "
                             "which is not a known state ID",
@@ -688,7 +697,7 @@ class ScriptValidationLayer(StatesLayer, CatalogsLayer):
             for ref in owner.refs:
                 if ref.guarded:
                     continue
-                if ref.kind == "resistance" and ref.scope_key.isdigit():
+                if ref.kind == "resistance" and ref.scope_key.isascii() and ref.scope_key.isdigit():
                     state = self._read_state_readonly(int(ref.scope_key))
                     if state and state.owner and state.owner in state.cores:
                         errors.append(
@@ -705,6 +714,7 @@ class ScriptValidationLayer(StatesLayer, CatalogsLayer):
                         )
                 elif (
                     ref.kind == "transfer_state"
+                    and ref.value.isascii()
                     and ref.value.isdigit()
                     and is_country_tag(ref.scope_key)
                 ):

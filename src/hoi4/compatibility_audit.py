@@ -71,8 +71,12 @@ def read_game_version(hoi4_install: str | Path) -> str:
     path = Path(hoi4_install) / "launcher-settings.json"
     try:
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError(f"Cannot read HOI4 version from {path}: {error}") from error
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"Cannot read HOI4 version from {path}: launcher settings must be a JSON object"
+        )
     for key in ("rawVersion", "version"):
         value = payload.get(key)
         if isinstance(value, str) and value.strip():

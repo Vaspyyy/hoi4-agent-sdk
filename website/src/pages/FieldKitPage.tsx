@@ -45,21 +45,21 @@ export function FieldKitPage() {
       ? "with mod.transaction():"
       : "with mod.transaction(save=True):";
 
-    return `from hoi4 import Focus, Mod
+    return `from hoi4 import Focus, Mod, effects
 
 # Loads .hoi4.json from current working directory (or parents)
 mod = Mod.from_config(strict_loading=${strictLoading ? "True" : "False"})
 
 ${txLine}
     # Apply source-preserving edits here
-    mod.upsert_focus(
+    mod.ensure_focus(
         "my_focus_tree",
         Focus(
             id="MY_industrial_charter",
             x=0,
             y=0,
             cost=7.2,
-            completion_reward=Mod.effect_add_political_power(100),
+            completion_reward=effects.add_political_power(100),
         ),
     )
 
@@ -104,7 +104,7 @@ ${
             : `Runtime activation path (focus/event/decision releasing ${tag} & setting capital ${capitalState})`,
         detail:
           lifecycle === "starting"
-            ? "Explicit mod.patch_state_history() + separate land OOB assigned via set_oob."
+            ? "Explicit mod.update_state() + separate land OOB assigned via set_oob."
             : "Do NOT assign 1936 ownership or starting OOB; CountryPackageReport validates the activation path.",
         required: true,
       },
@@ -131,15 +131,15 @@ ${
     const cleanTag = (tag.toUpperCase().replace(/[^A-Z0-9]/g, "") || "TAG").slice(0, 3);
     const cap = parseInt(capitalState, 10) || 115;
 
-    return `from hoi4 import Mod
+    return `from hoi4 import Mod, effects
 
 mod = Mod.from_config(strict_loading=True)
 
 mod.create_country("${cleanTag}", "${countryName || "New Country"}", capital=${cap}, color=(184, 72, 48))
 ${
   lifecycle === "starting"
-    ? `mod.patch_state_history(${cap}, owner="${cleanTag}", add_cores=["${cleanTag}"])`
-    : `# Runtime-released tag: grant cores/territory via focus or event effect instead of 1936 history\n# reward = Mod.effect_transfer_state_with_core(${cap}, "${cleanTag}")`
+    ? `mod.update_state(${cap}, owner="${cleanTag}", add_cores=["${cleanTag}"])`
+    : `# Runtime-released tag: grant cores/territory via focus or event effect instead of 1936 history\n# reward = effects.transfer_state_with_core(${cap}, "${cleanTag}")`
 }
 ${hasAirBba && lifecycle === "starting" ? `mod.set_country_name_pool("${cleanTag}", male_names=["Marco", "Giovanni"], surnames=["Rossi", "Bianchi"])` : ""}
 ${useCommons ? `# Source historical flag via Wikimedia Commons before importing:\n# client = CommonsImageClient(); img = client.get_image("File:...")` : ""}
@@ -147,7 +147,7 @@ ${useCommons ? `# Source historical flag via Wikimedia Commons before importing:
 report = mod.validate_country_package("${cleanTag}")
 print("Complete:", report.complete, "| Lifecycle:", report.lifecycle)
 if not report.complete:
-    for missing in report.missing_requirements:
+    for missing in report.unmet_requirements:
         print(" -", missing)
 
 # Check map topology (requires [map] extra)

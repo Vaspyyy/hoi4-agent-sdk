@@ -34,7 +34,17 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
-DEFAULT_PATHS = ["src", "tests", "docs", "examples", "README.md", "AGENTS.md", "CLAUDE.md"]
+DEFAULT_PATHS = [
+    "src",
+    "tests",
+    "docs",
+    "examples",
+    "website",
+    "README.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+]
+_SKIP_DIR_NAMES = frozenset({"node_modules", "dist", "generated", "__pycache__"})
 
 EFFECT_BUILDERS = [
     "add_air_experience", "add_army_experience", "add_bunker", "add_civilian_factory",
@@ -111,6 +121,8 @@ PROSE = [
     (re.compile(r"\bhoi4\.script\.(effect_block|scope_block)\b"), "name removed from hoi4.script"),
     (re.compile(r"\bValidationError\b"), "renamed to ValidationIssue"),
     (re.compile(r"\b(" + "|".join(sorted(REMOVED_FUNCTIONS)) + r")\b"), "removed module function"),
+    (re.compile(r"\bsuppress_warnings\s*="), "renamed to suppress="),
+    (re.compile(r"\breport\.missing_requirements\b"), "renamed to report.unmet_requirements"),
 ]
 
 
@@ -123,6 +135,8 @@ def sources(paths: list[Path]) -> Iterator[tuple[Path, int, str, bool]]:
         for path in files:
             if path.name == "CHANGELOG.md" or path.resolve() == Path(__file__).resolve():
                 continue
+            if any(part in _SKIP_DIR_NAMES for part in path.parts):
+                continue
             if path.suffix == ".py":
                 text = path.read_text(encoding="utf-8")
                 yield path, 1, text, True
@@ -133,6 +147,9 @@ def sources(paths: list[Path]) -> Iterator[tuple[Path, int, str, bool]]:
                 yield path, 1, text, False
                 for block in re.finditer(r"```python\n(.*?)```", text, re.S):
                     yield path, text[: block.start()].count("\n") + 2, block.group(1), True
+            elif path.suffix in (".ts", ".tsx"):
+                text = path.read_text(encoding="utf-8")
+                yield path, 1, text, False
 
 
 def python_prose(code: str) -> Iterator[tuple[int, str]]:

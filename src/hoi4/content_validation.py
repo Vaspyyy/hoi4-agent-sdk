@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import re
 
 from .bookmarks import (
     Bookmark,
@@ -15,32 +14,52 @@ from .dynamic_modifiers import DynamicModifier
 from .ideologies import Ideology, VANILLA_AI_BEHAVIORS
 from .parser import ParseError
 from .patching import top_level_assignments
+from .paths import SCRIPT_ID_RE
 from .script import validate_script_syntax
 from .types import ValidationIssue
 
 
-_SCRIPT_ID = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]*$")
+_SCRIPT_ID = SCRIPT_ID_RE
 
 
 def validate_ideology(ideology: Ideology) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     location = str(ideology.path) if ideology.path else None
     if not _SCRIPT_ID.fullmatch(ideology.id):
-        issues.append(_error(f"Invalid ideology ID '{ideology.id}'", "invalid_ideology_id", location))
-    if len(ideology.color) != 3:
+        issues.append(
+            _error(
+                f"Invalid ideology ID '{ideology.id}'",
+                "invalid_ideology_id",
+                location,
+                ideology_id=ideology.id,
+            )
+        )
+    color = ideology.color
+    if not isinstance(color, (tuple, list)) or len(color) != 3:
         issues.append(
             _error(
                 f"Ideology '{ideology.id}' colour must contain exactly three RGB channels",
                 "invalid_ideology_color",
                 location,
+                ideology_id=ideology.id,
             )
         )
-    elif any(channel < 0 or channel > 255 for channel in ideology.color):
+    elif any(isinstance(channel, bool) or not isinstance(channel, int) for channel in color):
+        issues.append(
+            _error(
+                f"Ideology '{ideology.id}' colour channels must be integers in 0..255",
+                "invalid_ideology_color",
+                location,
+                ideology_id=ideology.id,
+            )
+        )
+    elif any(channel < 0 or channel > 255 for channel in color):
         issues.append(
             _error(
                 f"Ideology '{ideology.id}' has a colour channel outside 0..255",
                 "invalid_ideology_color",
                 location,
+                ideology_id=ideology.id,
             )
         )
     subtype_ids = [subtype.name for subtype in ideology.types]
@@ -51,6 +70,7 @@ def validate_ideology(ideology: Ideology) -> list[ValidationIssue]:
                     f"Ideology '{ideology.id}' has invalid subtype ID '{subtype_id}'",
                     "invalid_subideology_id",
                     location,
+                    ideology_id=ideology.id,
                 )
             )
     duplicates = sorted({value for value in subtype_ids if subtype_ids.count(value) > 1})
@@ -60,6 +80,7 @@ def validate_ideology(ideology: Ideology) -> list[ValidationIssue]:
                 f"Ideology '{ideology.id}' repeats subtype '{duplicate}'",
                 "duplicate_subideology_id",
                 location,
+                ideology_id=ideology.id,
             )
         )
     if ideology.ai_behavior and ideology.ai_behavior not in VANILLA_AI_BEHAVIORS:
@@ -68,6 +89,7 @@ def validate_ideology(ideology: Ideology) -> list[ValidationIssue]:
                 f"Ideology '{ideology.id}' has unknown AI behavior '{ideology.ai_behavior}'",
                 "invalid_ideology_ai_behavior",
                 location,
+                ideology_id=ideology.id,
             )
         )
     return issues
@@ -84,6 +106,7 @@ def validate_dynamic_modifier(
                 f"Invalid dynamic modifier ID '{modifier.id}'",
                 "invalid_dynamic_modifier_id",
                 location,
+                dynamic_modifier_id=modifier.id,
             )
         )
     for field_name in ("enable", "remove_trigger"):
@@ -93,6 +116,7 @@ def validate_dynamic_modifier(
                     f"Dynamic modifier '{modifier.id}' {field_name}: {syntax_issue}",
                     "invalid_dynamic_modifier_script",
                     location,
+                    dynamic_modifier_id=modifier.id,
                 )
             )
     return issues
@@ -108,6 +132,7 @@ def validate_bookmark(bookmark: Bookmark) -> list[ValidationIssue]:
                 f"Bookmark '{bookmark.name}' has invalid date '{bookmark.date}': {date_error}",
                 "invalid_bookmark_date",
                 location,
+                bookmark_name=bookmark.name,
             )
         )
     effect_issues = validate_script_syntax(bookmark.effect)
@@ -117,6 +142,7 @@ def validate_bookmark(bookmark: Bookmark) -> list[ValidationIssue]:
                 f"Bookmark '{bookmark.name}' effect: {syntax_issue}",
                 "invalid_bookmark_effect",
                 location,
+                bookmark_name=bookmark.name,
             )
         )
     weather_effect_found = False
@@ -134,6 +160,7 @@ def validate_bookmark(bookmark: Bookmark) -> list[ValidationIssue]:
                 f"Bookmark '{bookmark.name}' must set randomize_weather in its effect block",
                 "bookmark_randomize_weather_missing",
                 location,
+                bookmark_name=bookmark.name,
             )
         )
     tags = [country.tag for country in bookmark.countries]
@@ -144,6 +171,8 @@ def validate_bookmark(bookmark: Bookmark) -> list[ValidationIssue]:
                     f"Bookmark '{bookmark.name}' has invalid country tag '{tag}'",
                     "invalid_bookmark_country_tag",
                     location,
+                    country_tag=tag,
+                    bookmark_name=bookmark.name,
                 )
             )
     if bookmark.default_country and bookmark.default_country not in tags:
@@ -155,6 +184,7 @@ def validate_bookmark(bookmark: Bookmark) -> list[ValidationIssue]:
                 ),
                 severity="warning",
                 code="bookmark_default_country_missing",
+                bookmark_name=bookmark.name,
                 file_path=location,
             )
         )
@@ -168,6 +198,8 @@ def validate_bookmark(bookmark: Bookmark) -> list[ValidationIssue]:
                     f"Bookmark country '{country.tag}' required DLC list: {error}",
                     "invalid_bookmark_required_dlc",
                     location,
+                    country_tag=country.tag,
+                    bookmark_name=bookmark.name,
                 )
             )
             required_dlc = []
@@ -185,6 +217,8 @@ def validate_bookmark(bookmark: Bookmark) -> list[ValidationIssue]:
                     ),
                     severity="warning",
                     code="duplicate_bookmark_country_variant",
+                    country_tag=country.tag,
+                    bookmark_name=bookmark.name,
                     file_path=location,
                 )
             )
@@ -195,6 +229,8 @@ def validate_bookmark(bookmark: Bookmark) -> list[ValidationIssue]:
                     f"Bookmark country '{country.tag}' availability: {syntax_issue}",
                     "invalid_bookmark_available",
                     location,
+                    country_tag=country.tag,
+                    bookmark_name=bookmark.name,
                 )
             )
     return issues
@@ -208,5 +244,23 @@ def _validate_date(value: str) -> str | None:
     return None
 
 
-def _error(message: str, code: str, file_path: str | None) -> ValidationIssue:
-    return ValidationIssue(message=message, severity="error", code=code, file_path=file_path)
+def _error(
+    message: str,
+    code: str,
+    file_path: str | None,
+    *,
+    country_tag: str | None = None,
+    ideology_id: str | None = None,
+    dynamic_modifier_id: str | None = None,
+    bookmark_name: str | None = None,
+) -> ValidationIssue:
+    return ValidationIssue(
+        message=message,
+        severity="error",
+        code=code,
+        file_path=file_path,
+        country_tag=country_tag,
+        ideology_id=ideology_id,
+        dynamic_modifier_id=dynamic_modifier_id,
+        bookmark_name=bookmark_name,
+    )

@@ -394,6 +394,7 @@ _COMMON = {
     "national_focus": _focuses,
     "decisions": _decisions,
     "ideas": _ideas,
+    "national_ideas": _ideas,
     "on_actions": _on_actions,
     "scripted_effects": _scripted_effects,
     "scripted_triggers": _scripted_triggers,

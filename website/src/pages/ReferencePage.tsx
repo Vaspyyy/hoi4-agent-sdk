@@ -8,6 +8,8 @@ import { CodeBlock } from "../components/CodeBlock";
 
 const CATALOGS = catalogsJson as CatalogsPayload;
 const { layers: LAYERS, methods: METHODS } = layersJson as LayersPayload;
+const EFFECT_COUNT = CATALOGS.effects.reduce((sum, cat) => sum + cat.items.length, 0);
+const MODIFIER_COUNT = CATALOGS.modifiers.reduce((sum, cat) => sum + cat.items.length, 0);
 
 type RefTab = "methods" | "definitions" | "validation" | "catalogs" | "tech";
 
@@ -23,7 +25,7 @@ export function ReferencePage() {
   const [layerFilter, setLayerFilter] = useState(searchParams.get("layer") || "all");
   const [expandedMethod, setExpandedMethod] = useState<string | null>(null);
   const [selectedDef, setSelectedDef] = useState(CATALOGS.definitions[0]?.name || "scripted_effect");
-  const [valSeverity, setValSeverity] = useState<"all" | "error" | "warning">("all");
+  const [valSeverity, setValSeverity] = useState<"all" | "error" | "warning" | "info">("all");
   const [valCategory, setValCategory] = useState("all");
   const [catalogKind, setCatalogKind] = useState<"effects" | "modifiers">("effects");
   const [selectedTech, setSelectedTech] = useState("infantry_weapons");
@@ -134,7 +136,7 @@ export function ReferencePage() {
           Validation Codes <span className="mono" style={{ opacity: 0.72 }}>{CATALOGS.validationCodes.length}</span>
         </button>
         <button type="button" className={`ref-tab-btn ${tab === "catalogs" ? "active" : ""}`} onClick={() => switchTab("catalogs")}>
-          Effects &amp; Modifiers <span className="mono" style={{ opacity: 0.72 }}>115</span>
+          Effects &amp; Modifiers <span className="mono" style={{ opacity: 0.72 }}>{EFFECT_COUNT + MODIFIER_COUNT}</span>
         </button>
         <button type="button" className={`ref-tab-btn ${tab === "tech" ? "active" : ""}`} onClick={() => switchTab("tech")}>
           Tech Categories <span className="mono" style={{ opacity: 0.72 }}>{CATALOGS.technologyCategories.length}</span>
@@ -148,7 +150,7 @@ export function ReferencePage() {
             <input
               type="text"
               className="ref-search"
-              placeholder="Search 257 Mod methods by name, argument, or docstring…"
+              placeholder={`Search ${METHODS.length} Mod methods by name, argument, or docstring…`}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -242,7 +244,7 @@ export function ReferencePage() {
               <input
                 type="text"
                 className="ref-search"
-                placeholder="Search 36 common/ definition kinds (scripted_effect, mio, technology…)"
+                placeholder={`Search ${CATALOGS.definitions.length} common/ definition kinds (scripted_effect, mio, technology…)`}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
@@ -331,19 +333,20 @@ mod.save(require_changes=True)`}
             <input
               type="text"
               className="ref-search"
-              placeholder="Search 163 validation codes (e.g. hull, recruit, localization, scope…)"
+              placeholder={`Search ${CATALOGS.validationCodes.length} validation codes (e.g. hull, recruit, localization, scope…)`}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
             <select
               className="ref-select"
               value={valSeverity}
-              onChange={(e) => setValSeverity(e.target.value as "all" | "error" | "warning")}
+              onChange={(e) => setValSeverity(e.target.value as "all" | "error" | "warning" | "info")}
               aria-label="Filter by severity"
             >
               <option value="all">All severities ({CATALOGS.validationCodes.length})</option>
               <option value="error">Errors only ({CATALOGS.validationCodes.filter((v) => v.severity === "error").length})</option>
               <option value="warning">Suppressible warnings ({CATALOGS.validationCodes.filter((v) => v.severity === "warning").length})</option>
+              <option value="info">Suppressible advice ({CATALOGS.validationCodes.filter((v) => v.severity === "info").length})</option>
             </select>
             <select
               className="ref-select"
@@ -367,7 +370,15 @@ mod.save(require_changes=True)`}
                 <div style={{ flex: 1, minWidth: 260 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span className="mono" style={{ fontWeight: 600, fontSize: 13.5 }}>{v.code}</span>
-                    <span className={`tag ${v.severity === "warning" ? "tag-amber" : "tag-accent"}`}>
+                    <span
+                      className={`tag ${
+                        v.severity === "warning"
+                          ? "tag-amber"
+                          : v.severity === "info"
+                          ? "tag-blue"
+                          : "tag-accent"
+                      }`}
+                    >
                       {v.severity}
                     </span>
                     <span className="tag">{v.category}</span>
@@ -380,7 +391,7 @@ mod.save(require_changes=True)`}
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
-                    onClick={() => copyText(v.code, `suppress_warnings=["${v.code}"]`)}
+                    onClick={() => copyText(v.code, `suppress=["${v.code}"]`)}
                   >
                     {copiedKey === v.code ? <Check size={12} /> : <Copy size={12} />}
                     {copiedKey === v.code ? "Copied" : "Copy suppress"}
@@ -402,14 +413,14 @@ mod.save(require_changes=True)`}
                 className={`install-tab ${catalogKind === "effects" ? "active" : ""}`}
                 onClick={() => setCatalogKind("effects")}
               >
-                Curated Effects (53)
+                Curated Effects ({EFFECT_COUNT})
               </button>
               <button
                 type="button"
                 className={`install-tab ${catalogKind === "modifiers" ? "active" : ""}`}
                 onClick={() => setCatalogKind("modifiers")}
               >
-                Curated Modifiers (62)
+                Curated Modifiers ({MODIFIER_COUNT})
               </button>
             </div>
             <input
@@ -518,7 +529,7 @@ mod.save(require_changes=True)`}
               <input
                 type="text"
                 className="ref-search"
-                placeholder="Search 133 HOI4 1.19 technology bonus categories…"
+                placeholder={`Search ${CATALOGS.technologyCategories.length} HOI4 1.19 technology bonus categories…`}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
@@ -548,14 +559,14 @@ mod.save(require_changes=True)`}
             </h2>
             <p style={{ margin: "0 0 14px", fontSize: 13.8, color: "var(--ink-secondary)" }}>
               Verified against HOI4 1.19&apos;s generated technology documentation. Pass directly to{" "}
-              <code>Mod.effect_add_tech_bonus()</code>.
+              <code>effects.add_tech_bonus()</code>.
             </p>
             <CodeBlock
               language="python"
               title="tech_bonus.py"
-              code={`from hoi4 import Mod
+              code={`from hoi4 import effects
 
-reward = Mod.effect_add_tech_bonus(
+reward = effects.add_tech_bonus(
     "${selectedTech}_bonus",
     category="${selectedTech}",
     uses=1,
