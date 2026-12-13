@@ -56,7 +56,7 @@ const SCENARIOS: PatchScenario[] = [
     spanBytes: "sync_body(history): 2 spans",
     unchangedPct: "94.1%",
     commentsPreserved: "2 / 2 intact",
-    pythonCall: `mod.patch_state_history(115, owner="SIC", add_cores=["SIC"])`,
+    pythonCall: `mod.update_state(115, owner="SIC", add_cores=["SIC"])`,
     note: "Multi-pair victory_points and buildings comments survive untouched; only history statements change.",
     lines: [
       { num: 1, kind: "same", raw: "state = {" },

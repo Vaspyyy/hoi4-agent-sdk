@@ -11,20 +11,26 @@ from pathlib import Path
 from .types import ValidationIssue
 
 _RECORD_RE = re.compile(
-    r"^\[(?P<time>\d{2}:\d{2}:\d{2})\]"
+    r"^\[(?P<time>[0-9]{2}:[0-9]{2}:[0-9]{2})\]"
     r"\[(?P<game_date>[^\]]+)\]"
     r"\[(?P<source>[^\]]+)\]:\s*(?P<message>.*)$"
 )
 _FILE_RE = re.compile(
     r"\b(?:in\s+)?file\s*:\s*"
     r'(?:"(?P<quoted_path>[^"\r\n]+)"|(?P<plain_path>.+?))'
-    r"(?=\s+(?:near\s+)?line\s*:?\s*\d+|[\r\n]|$)",
+    r"(?=\s+(?:near\s+)?line\s*:?\s*[0-9]+|[\r\n]|$)",
     re.IGNORECASE,
 )
-_LINE_RE = re.compile(r"(?:near\s+)?line\s*:?\s*(\d+)", re.IGNORECASE)
+_LINE_RE = re.compile(r"(?:near\s+)?line\s*:?\s*([0-9]+)", re.IGNORECASE)
+_PATH_SEGMENT = r"[^\s:'\"\[\]\r\n/\\](?:[^:'\"\[\]\r\n/\\]*[^\s:'\"\[\]\r\n/\\])?"
 _PATH_LINE_RE = re.compile(
-    r"['\"]?(?P<path>[A-Za-z0-9_. -]+(?:/[A-Za-z0-9_. -]+)+)"
-    r":(?P<line>\d+):",
+    rf"['\"]?(?P<path>{_PATH_SEGMENT}(?:[/\\]{_PATH_SEGMENT})+)"
+    r":(?P<line>[0-9]+):",
+)
+_NAME_GEN_RE = re.compile(
+    r"failed to generate a name for a character of origins\s+"
+    r"(?P<origin>.+?)\s+and for country\s+(?P<country>[^\r\n]+)",
+    re.IGNORECASE,
 )
 
 
@@ -174,12 +180,40 @@ def _extract_relative_path(message: str) -> str | None:
     match = _FILE_RE.search(message)
     if match is None:
         path_match = _PATH_LINE_RE.search(message)
-        return path_match.group("path") if path_match is not None else None
-    value = match.group("quoted_path") or match.group("plain_path")
+        if path_match is None:
+            return None
+        value = path_match.group("path")
+    else:
+        value = match.group("quoted_path") or match.group("plain_path")
     value = value.replace("\\", "/").strip()
     while value.startswith("./"):
         value = value[2:]
     return value
+
+
+def _normalize_country_name(name: str) -> str:
+    return " ".join(name.replace("_", " ").split()).casefold()
+
+
+def _infer_name_generation_path(
+    message: str,
+    history_by_name: dict[str, list[str]],
+) -> str | None:
+    match = _NAME_GEN_RE.search(message)
+    if match is None:
+        return None
+    for raw_name in (match.group("country"), match.group("origin")):
+        stripped = raw_name.strip()
+        candidates = [_normalize_country_name(stripped)]
+        without_period = stripped.rstrip(".")
+        if without_period != stripped:
+            candidates.append(_normalize_country_name(without_period))
+        for key in candidates:
+            paths = history_by_name.get(key)
+            if not paths:
+                continue
+            return paths[0] if len(paths) == 1 else None
+    return None
 
 
 def _parse_records(text: str, log_mtime: datetime) -> list[GameLogEntry]:
@@ -283,25 +317,24 @@ def parse_hoi4_error_log(
         for line in raw[start_offset:].decode("utf-8", errors="surrogateescape").splitlines(
             keepends=True
         ):
-            if _RECORD_RE.match(line.rstrip()):
+            candidate = line.removeprefix("\ufeff") if position == 0 else line
+            if _RECORD_RE.match(candidate.rstrip()):
                 next_offset = position
             position += len(line.encode("utf-8", errors="surrogateescape"))
 
-    records = _parse_records(
-        raw[start_offset:next_offset].decode("utf-8", errors="replace"), log_mtime
-    )
-    history_names: list[tuple[str, str]] = []
+    chunk = raw[start_offset:next_offset].decode("utf-8", errors="replace")
+    if start_offset == 0:
+        chunk = chunk.removeprefix("\ufeff")
+    records = _parse_records(chunk, log_mtime)
+    history_by_name: dict[str, list[str]] = {}
     history_dir = root / "history" / "countries"
     if history_dir.is_dir():
-        for country_path in history_dir.glob("*.txt"):
+        for country_path in sorted(history_dir.glob("*.txt")):
             match = re.match(r"[A-Z0-9]{3}\s+-\s+(.+)\.txt$", country_path.name)
             if match is not None:
-                history_names.append(
-                    (
-                        match.group(1).replace("_", " ").casefold(),
-                        country_path.relative_to(root).as_posix(),
-                    )
-                )
+                history_by_name.setdefault(
+                    _normalize_country_name(match.group(1)), []
+                ).append(country_path.relative_to(root).as_posix())
     entries: list[GameLogEntry] = []
     ignored = 0
     unscoped = 0
@@ -314,14 +347,10 @@ def parse_hoi4_error_log(
             ignored += 1
             continue
         if entry.relative_path is None:
-            inferred = next(
-                (
-                    relative
-                    for country_name, relative in history_names
-                    if country_name in entry.message.casefold()
-                    and entry.error_class == "character_name_generation"
-                ),
-                None,
+            inferred = (
+                _infer_name_generation_path(entry.message, history_by_name)
+                if entry.error_class == "character_name_generation"
+                else None
             )
             if inferred is None:
                 ignored += 1

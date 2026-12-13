@@ -6,6 +6,7 @@ from __future__ import annotations
 import inspect
 import json
 import pathlib
+import posixpath
 import re
 import sys
 import tomllib
@@ -21,7 +22,7 @@ import hoi4  # noqa: E402
 from hoi4.definitions import DEFINITION_KINDS  # noqa: E402
 from hoi4.effects_catalog import EFFECT_CATEGORIES, TECHNOLOGY_CATEGORIES  # noqa: E402
 from hoi4.modifiers_catalog import MODIFIER_CATEGORIES  # noqa: E402
-from hoi4.validation import VALIDATION_CODES, VALIDATION_WARNING_CODES  # noqa: E402
+from hoi4.validation import VALIDATION_CODES, VALIDATION_SEVERITIES  # noqa: E402
 
 
 def slugify(text: str) -> str:
@@ -262,16 +263,15 @@ def extract_catalogs() -> dict[str, Any]:
             }
         )
 
-    warning_set = set(VALIDATION_WARNING_CODES)
     validation_codes = []
     for code, desc in VALIDATION_CODES.items():
-        is_warning = code in warning_set
+        severity = VALIDATION_SEVERITIES[code]
         validation_codes.append(
             {
                 "code": code,
                 "description": desc,
-                "severity": "warning" if is_warning else "error",
-                "suppressible": is_warning,
+                "severity": severity,
+                "suppressible": severity != "error",
                 "category": classify_validation_code(code, desc),
             }
         )
@@ -387,39 +387,173 @@ def extract_releases() -> list[dict[str, Any]]:
     return releases
 
 
+REPO_BLOB_BASE = "https://github.com/Vaspyyy/hoi4-agent-sdk/blob/main"
+
+DOC_SPECS: list[dict[str, str]] = [
+    {
+        "slug": "getting-started",
+        "title": "Getting Started",
+        "group": "Overview",
+        "summary": "Installation, extras matrix, quick start, project services, and the transaction safety loop.",
+        "source": "README.md",
+        "badge": "Start here",
+    },
+    {
+        "slug": "recipes",
+        "title": "Common Recipes",
+        "group": "Guides",
+        "summary": "End-to-end recipes for countries, Wikimedia Commons sourcing, focus trees, events, civil wars, and decision chains.",
+        "source": "docs/recipes.md",
+        "badge": "11 recipes",
+    },
+    {
+        "slug": "agent-traps",
+        "title": "Common Agent Traps",
+        "group": "Guides",
+        "summary": "Hard-won Hearts of Iron IV scripting pitfalls: faction direction, picture stems, OOB DLC splits, and scope boundaries.",
+        "source": "docs/agent_traps.md",
+        "badge": "19 traps",
+    },
+    {
+        "slug": "api",
+        "title": "API Reference",
+        "group": "Reference",
+        "summary": "Complete Mod facade documentation covering countries, states, map editing, events, focuses, decisions, OOBs, and validation.",
+        "source": "docs/api.md",
+        "badge": "Full spec",
+    },
+    {
+        "slug": "models",
+        "title": "Data Models",
+        "group": "Reference",
+        "summary": "Typed dataclasses for Focus, Country, Character, OrderOfBattle, State, Decision, Event, Idea, Ideology, and reports.",
+        "source": "docs/models.md",
+        "badge": "Models",
+    },
+    {
+        "slug": "validation",
+        "title": "Validation Reference",
+        "group": "Reference",
+        "summary": "Validation stages, severities (error, warning, info), suppression syntax, and every validation finding code.",
+        "source": "docs/validation.md",
+        "badge": "Validation",
+    },
+    {
+        "slug": "catalogs",
+        "title": "Effect & Modifier Catalogs",
+        "group": "Reference",
+        "summary": "HOI4 1.19 curated effects, modifiers, and all 133 valid add_tech_bonus technology categories.",
+        "source": "docs/catalogs.md",
+        "badge": "HOI4 1.19",
+    },
+    {
+        "slug": "internals-parser",
+        "title": "Lossless Parser & Span Patching",
+        "group": "Internals",
+        "summary": "How hoi4.textio, hoi4.syntax, hoi4.patching, and sync_body achieve byte-exact source preservation.",
+        "source": "docs/internals/parser.md",
+        "badge": "Core engine",
+    },
+    {
+        "slug": "internals-layers",
+        "title": "Mod Layer Architecture",
+        "group": "Internals",
+        "summary": "How the 30-module acyclic inheritance graph replaces a 12,992-line monolith with mypy-enforced boundaries.",
+        "source": "docs/internals/mod_layers.md",
+        "badge": "30 layers",
+    },
+    {
+        "slug": "internals-sections",
+        "title": "Mod Sections & Reloading",
+        "group": "Internals",
+        "summary": "How lazy section loading, dirty tracking, partial discard, and on-disk fingerprint checks coordinate.",
+        "source": "docs/internals/mod_sections.md",
+        "badge": "Sections",
+    },
+    {
+        "slug": "internals-script-scopes",
+        "title": "Script Scopes & References",
+        "group": "Internals",
+        "summary": "How the scope walker, corpus splitter, and reference index power scope-aware script validation.",
+        "source": "docs/internals/script_scopes.md",
+        "badge": "Scopes",
+    },
+    {
+        "slug": "internals-disk-cache",
+        "title": "Disk Cache",
+        "group": "Internals",
+        "summary": "How parsed vanilla and base-mod analyses are cached across processes with fingerprint invalidation.",
+        "source": "docs/internals/disk_cache.md",
+        "badge": "Cache",
+    },
+    {
+        "slug": "contributing",
+        "title": "Contributing & Testing",
+        "group": "Project",
+        "summary": "Development environment, required checks, serializer invariants, and real-install corpus tests.",
+        "source": "CONTRIBUTING.md",
+        "badge": "Dev guide",
+    },
+]
+
+DOC_PATH_TO_URL: dict[str, str] = {
+    spec["source"]: f"/docs/{spec['slug']}" for spec in DOC_SPECS
+}
+
 LINK_REWRITES: dict[str, str] = {
-    "docs/api.md": "/docs/api",
-    "docs/models.md": "/docs/models",
-    "docs/recipes.md": "/docs/recipes",
-    "docs/catalogs.md": "/docs/catalogs",
-    "docs/agent_traps.md": "/docs/agent-traps",
-    "docs/internals/parser.md": "/docs/internals-parser",
-    "docs/internals/mod_layers.md": "/docs/internals-layers",
+    **DOC_PATH_TO_URL,
     "api.md": "/docs/api",
     "models.md": "/docs/models",
+    "validation.md": "/docs/validation",
     "recipes.md": "/docs/recipes",
     "catalogs.md": "/docs/catalogs",
     "agent_traps.md": "/docs/agent-traps",
     "internals/parser.md": "/docs/internals-parser",
     "internals/mod_layers.md": "/docs/internals-layers",
+    "internals/mod_sections.md": "/docs/internals-sections",
+    "internals/script_scopes.md": "/docs/internals-script-scopes",
+    "internals/disk_cache.md": "/docs/internals-disk-cache",
     "parser.md": "/docs/internals-parser",
     "mod_layers.md": "/docs/internals-layers",
-    "CONTRIBUTING.md": "/docs/contributing",
+    "mod_sections.md": "/docs/internals-sections",
+    "script_scopes.md": "/docs/internals-script-scopes",
+    "disk_cache.md": "/docs/internals-disk-cache",
     "../api.md": "/docs/api",
     "../models.md": "/docs/models",
+    "../validation.md": "/docs/validation",
     "../recipes.md": "/docs/recipes",
-    "LICENSE": "https://github.com/Vaspyyy/hoi4-agent-sdk/blob/main/LICENSE",
+    "LICENSE": f"{REPO_BLOB_BASE}/LICENSE",
 }
 
 
-def rewrite_doc_links(md: str) -> str:
+def rewrite_doc_links(md: str, source_path: str | None = None) -> str:
+    source_dir = posixpath.dirname(source_path) if source_path else ""
+
+    def resolve_target(base: str) -> str | None:
+        if source_path is not None:
+            joined = posixpath.normpath(
+                posixpath.join(source_dir, base) if source_dir else base
+            )
+            if joined in DOC_PATH_TO_URL:
+                return DOC_PATH_TO_URL[joined]
+            if not joined.startswith("..") and (REPO_ROOT / joined).exists():
+                return f"{REPO_BLOB_BASE}/{joined}"
+        if base in LINK_REWRITES:
+            return LINK_REWRITES[base]
+        normalized = posixpath.normpath(base)
+        if normalized in DOC_PATH_TO_URL:
+            return DOC_PATH_TO_URL[normalized]
+        if not normalized.startswith("..") and (REPO_ROOT / normalized).exists():
+            return f"{REPO_BLOB_BASE}/{normalized}"
+        return None
+
     def repl(match: re.Match[str]) -> str:
         label, target = match.group(1), match.group(2)
-        if target.startswith(("http://", "https://", "#", "mailto:")):
+        if target.startswith(("http://", "https://", "#", "mailto:", "/")):
             return match.group(0)
         base, _, anchor = target.partition("#")
-        if base in LINK_REWRITES:
-            new_target = LINK_REWRITES[base]
+        new_target = resolve_target(base)
+        if new_target is not None:
             if anchor:
                 new_target = f"{new_target}#{anchor}"
             return f"[{label}]({new_target})"
@@ -454,88 +588,13 @@ def extract_headings(md: str) -> list[dict[str, Any]]:
 
 
 def extract_docs() -> list[dict[str, Any]]:
-    doc_specs = [
-        {
-            "slug": "getting-started",
-            "title": "Getting Started",
-            "group": "Overview",
-            "summary": "Installation, extras matrix, quick start, project services, and the transaction safety loop.",
-            "source": "README.md",
-            "badge": "Start here",
-        },
-        {
-            "slug": "recipes",
-            "title": "Common Recipes",
-            "group": "Guides",
-            "summary": "End-to-end recipes for countries, Wikimedia Commons sourcing, focus trees, events, civil wars, and decision chains.",
-            "source": "docs/recipes.md",
-            "badge": "11 recipes",
-        },
-        {
-            "slug": "agent-traps",
-            "title": "Common Agent Traps",
-            "group": "Guides",
-            "summary": "Hard-won Hearts of Iron IV scripting pitfalls: faction direction, picture stems, OOB DLC splits, and scope boundaries.",
-            "source": "docs/agent_traps.md",
-            "badge": "19 traps",
-        },
-        {
-            "slug": "api",
-            "title": "API Reference",
-            "group": "Reference",
-            "summary": "Complete Mod facade documentation covering countries, states, map editing, events, focuses, decisions, OOBs, and validation.",
-            "source": "docs/api.md",
-            "badge": "Full spec",
-        },
-        {
-            "slug": "models",
-            "title": "Data Models",
-            "group": "Reference",
-            "summary": "Typed dataclasses for Focus, Country, Character, OrderOfBattle, State, Decision, Event, Idea, Ideology, and reports.",
-            "source": "docs/models.md",
-            "badge": "Models",
-        },
-        {
-            "slug": "catalogs",
-            "title": "Effect & Modifier Catalogs",
-            "group": "Reference",
-            "summary": "HOI4 1.19 curated effects, modifiers, and all 133 valid add_tech_bonus technology categories.",
-            "source": "docs/catalogs.md",
-            "badge": "HOI4 1.19",
-        },
-        {
-            "slug": "internals-parser",
-            "title": "Lossless Parser & Span Patching",
-            "group": "Internals",
-            "summary": "How hoi4.textio, hoi4.syntax, hoi4.patching, and sync_body achieve byte-exact source preservation.",
-            "source": "docs/internals/parser.md",
-            "badge": "Core engine",
-        },
-        {
-            "slug": "internals-layers",
-            "title": "Mod Layer Architecture",
-            "group": "Internals",
-            "summary": "How the 30-module acyclic inheritance graph replaces a 12,992-line monolith with mypy-enforced boundaries.",
-            "source": "docs/internals/mod_layers.md",
-            "badge": "30 layers",
-        },
-        {
-            "slug": "contributing",
-            "title": "Contributing & Testing",
-            "group": "Project",
-            "summary": "Development environment, required checks, serializer invariants, and real-install corpus tests.",
-            "source": "CONTRIBUTING.md",
-            "badge": "Dev guide",
-        },
-    ]
-
     docs_out: list[dict[str, Any]] = []
-    for spec in doc_specs:
+    for spec in DOC_SPECS:
         src_path = REPO_ROOT / spec["source"]
         raw = src_path.read_text(encoding="utf-8")
         # Strip leading H1 so the page header renders it cleanly without duplication
         body = re.sub(r"^#\s+.+\n+", "", raw, count=1)
-        body = rewrite_doc_links(body)
+        body = rewrite_doc_links(body, source_path=spec["source"])
         words = len(re.findall(r"\S+", body))
         headings = extract_headings(body)
         docs_out.append(
@@ -684,6 +743,7 @@ def main() -> None:
             "definitionKinds": len(catalogs["definitions"]),
             "validationCodes": len(catalogs["validationCodes"]),
             "warningCodes": sum(1 for v in catalogs["validationCodes"] if v["severity"] == "warning"),
+            "infoCodes": sum(1 for v in catalogs["validationCodes"] if v["severity"] == "info"),
             "errorCodes": sum(1 for v in catalogs["validationCodes"] if v["severity"] == "error"),
             "curatedEffects": sum(len(cat["items"]) for cat in catalogs["effects"]),
             "curatedModifiers": sum(len(cat["items"]) for cat in catalogs["modifiers"]),

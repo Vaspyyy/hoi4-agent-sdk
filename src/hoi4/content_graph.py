@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 
 from ._disk_cache import NAMES_ON_DISK
 from ._file_cache import cached_file_result
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from .dynamic_modifiers import DynamicModifier
     from .ideologies import Ideology
     from .layers import ContentLayers
-    from .types import Country, Decision, DecisionCategory, Event, FocusTree, Idea
+    from .types import Country, Decision, DecisionCategory, Event, Focus, FocusTree, Idea
 
 
 class LivenessSource(Protocol):
@@ -231,6 +231,92 @@ class ContentLivenessReport:
         }
 
 
+def _reachable_focus_instances(
+    trees: Iterable[FocusTree],
+) -> tuple[set[str], set[str], list[tuple[str, str | None, Path | None]]]:
+    """Compute focus reachability per tree while honoring shared-focus files.
+
+    Returns ``(reachable_ids, unreachable_ids, unreachable_entries)``, where
+    each entry is ``(focus_id, focus_tree_id, tree_path)``.
+    """
+    all_trees = list(trees)
+    shared_trees = [tree for tree in all_trees if tree.kind == "file"]
+    regular_trees = [tree for tree in all_trees if tree.kind != "file"]
+
+    shared_focuses: dict[str, tuple[Focus, Path | None]] = {}
+    for tree in shared_trees:
+        for focus in tree.focuses:
+            shared_focuses[focus.id] = (focus, tree.path)
+    shared_reachable = {
+        focus_id
+        for focus_id, (focus, _) in shared_focuses.items()
+        if not focus.prerequisites
+    }
+    changed = True
+    while changed:
+        changed = False
+        for focus_id, (focus, _) in shared_focuses.items():
+            if focus_id in shared_reachable:
+                continue
+            if all(
+                any(
+                    parent not in shared_focuses or parent in shared_reachable
+                    for parent in group
+                )
+                for group in focus.prerequisites
+            ):
+                shared_reachable.add(focus_id)
+                changed = True
+
+    reachable_ids: set[str] = set(shared_reachable)
+    unreachable_ids: set[str] = set()
+    unreachable_entries: list[tuple[str, str | None, Path | None]] = []
+
+    for focus_id, (_, path) in sorted(shared_focuses.items()):
+        if focus_id not in shared_reachable:
+            unreachable_ids.add(focus_id)
+            unreachable_entries.append((focus_id, None, path))
+
+    for tree in sorted(regular_trees, key=lambda item: item.id):
+        tree_focuses = {focus.id: focus for focus in tree.focuses}
+        tree_reachable = {
+            focus_id
+            for focus_id, focus in tree_focuses.items()
+            if not focus.prerequisites
+        }
+        changed = True
+        while changed:
+            changed = False
+            for focus_id, focus in tree_focuses.items():
+                if focus_id in tree_reachable:
+                    continue
+                if all(
+                    any(
+                        (
+                            parent in tree_reachable
+                            if parent in tree_focuses
+                            else (
+                                parent in shared_reachable
+                                if parent in shared_focuses
+                                else True
+                            )
+                        )
+                        for parent in group
+                    )
+                    for group in focus.prerequisites
+                ):
+                    tree_reachable.add(focus_id)
+                    changed = True
+        reachable_ids.update(tree_reachable)
+        for focus_id in sorted(tree_focuses):
+            if focus_id not in tree_reachable:
+                unreachable_ids.add(focus_id)
+                unreachable_entries.append((focus_id, tree.id, tree.path))
+
+    unreachable_entries.sort(key=lambda item: (item[0], item[1] or ""))
+    return reachable_ids, unreachable_ids, unreachable_entries
+
+
 def analyze_content_liveness(
     mod: LivenessSource,
     *,
@@ -239,32 +325,21 @@ def analyze_content_liveness(
 ) -> ContentLivenessReport:
     """Analyze reachability and use across the mod's semantic content graph."""
 
-    all_focuses = {
-        focus.id: (focus, tree.path)
-        for tree in mod._focus_trees.values()
-        for focus in tree.focuses
-    }
-    reachable = {
-        focus_id
-        for focus_id, (focus, _) in all_focuses.items()
-        if not focus.prerequisites
-    }
-    changed = True
-    while changed:
-        changed = False
-        for focus_id, (focus, _) in all_focuses.items():
-            if focus_id in reachable:
-                continue
-            if all(
-                any(parent not in all_focuses or parent in reachable for parent in group)
-                for group in focus.prerequisites
-            ):
-                reachable.add(focus_id)
-                changed = True
-    unreachable = set(all_focuses) - reachable
+    reachable, unreachable, unreachable_entries = _reachable_focus_instances(
+        mod._focus_trees.values()
+    )
 
-    corpus = mod._reference_corpus() + _country_history_references(mod)
+    base_corpus = mod._reference_corpus()
+    rendered_countries = {
+        owner.id.upper()
+        for found in base_corpus
+        if found.own
+        for owner in found.owners
+        if owner.kind == "country_history"
+    }
+    corpus = base_corpus + _country_history_references(mod, skip_tags=rendered_countries)
     defined_at = _definition_sites(corpus)
+    focus_sites_by_path = _focus_sites_by_path(corpus)
 
     # Events: fired by an effect, an on-action or a border war anywhere in the
     # mod or the game. A name the game builds while running is a pattern. The
@@ -347,9 +422,12 @@ def analyze_content_liveness(
         return (str(fallback) if fallback is not None else None), None
 
     findings: list[ValidationIssue] = []
-    for focus_id in sorted(unreachable):
-        focus, path = all_focuses[focus_id]
-        file_path, line = site("focus", focus_id, path)
+    for focus_id, focus_tree_id, path in unreachable_entries:
+        if path is not None:
+            file_path: str | None = str(path)
+            line = focus_sites_by_path.get((str(path), focus_id))
+        else:
+            file_path, line = site("focus", focus_id, None)
         findings.append(
             ValidationIssue(
                 message=(
@@ -359,6 +437,7 @@ def analyze_content_liveness(
                 severity="warning",
                 code="unreachable_focus",
                 focus_id=focus_id,
+                focus_tree_id=focus_tree_id,
                 file_path=file_path,
                 line=line,
             )
@@ -454,7 +533,11 @@ def _script_fragments(mod: LivenessSource) -> list[str]:
     its countries: a key named anywhere there is used.
     """
 
-    fragments = [text for _, _, text in mod._own_script_texts(("common", "events", "history"))]
+    own_scripts = mod._own_script_texts(("common", "events", "history"))
+    fragments = [text for _, _, text in own_scripts]
+    rendered_history_paths = {
+        path for path, relative, _ in own_scripts if relative.startswith("history/countries/")
+    }
     interface = mod.mod_root / "interface"
     if interface.is_dir():
         for path in sorted(interface.rglob("*.gui")):
@@ -463,21 +546,36 @@ def _script_fragments(mod: LivenessSource) -> list[str]:
             except (OSError, ValueError):
                 continue
     for country in mod._countries.values():
+        if (
+            (country.touched_fields - {"*"})
+            and country.history_path is not None
+            and country.history_path in rendered_history_paths
+        ):
+            continue
         fragments.append(country.raw_history)
     return fragments
 
 
-def _country_history_references(mod: LivenessSource) -> list[FileReferences]:
+def _country_history_references(
+    mod: LivenessSource,
+    *,
+    skip_tags: Collection[str] = (),
+) -> list[FileReferences]:
     """The in-memory history of the mod's countries, read like a history file.
 
     A country's history is only written back on save, and not every field of
     ``raw_history`` is kept by the writer, so it is read from the model too.
+    Countries whose modeled fields were updated via ``update_country()`` are
+    already represented with their current rendered history in ``_reference_corpus()``
+    and are skipped here so stale ``raw_history`` entries do not linger.
     """
 
     found: list[FileReferences] = []
     characters = mod._character_scope_names()
     for country in mod._countries.values():
         if not country.raw_history.strip():
+            continue
+        if (country.touched_fields - {"*"}) and country.tag.upper() in skip_tags:
             continue
         owner = fragment_owner(
             country.raw_history, "country_history", country.tag, COUNTRY, characters=characters
@@ -541,6 +639,21 @@ def _first_sites(
     return sites
 
 
+def _focus_sites_by_path(
+    corpus: list[FileReferences],
+) -> dict[tuple[str, str], int]:
+    """Where each mod file defines each focus: ``{(file, focus_id): line}``."""
+
+    sites: dict[tuple[str, str], int] = {}
+    for found in corpus:
+        if not found.own:
+            continue
+        for owner in found.owners:
+            if owner.kind == "focus":
+                sites.setdefault((found.path, owner.id), owner.line)
+    return sites
+
+
 def _definition_sites(
     corpus: list[FileReferences],
 ) -> dict[tuple[str, str], tuple[str | None, int | None]]:
@@ -573,6 +686,42 @@ def _authored_localization_keys(mod: LivenessSource) -> set[str]:
     entries, _ = parse_localization_dir(mod.mod_root / "localisation" / "english")
     authored = set(entries) | mod._dirty_loc_keys
     return {key.split(":", 1)[0] for key in authored if key in mod._loc_entries}
+
+
+def _strategic_region_localization_keys(mod: LivenessSource) -> set[str]:
+    """Localization keys named by ``strategic_region = { name = ... }`` in the mod."""
+
+    keys: set[str] = set()
+    regions_dir = mod.mod_root / "map" / "strategicregions"
+    pending_map = getattr(mod, "_map_file_updates", None)
+    pending_texts: dict[Path, str | None] = (
+        pending_map if isinstance(pending_map, dict) else {}
+    )
+    paths: set[Path] = set(regions_dir.glob("*.txt")) if regions_dir.is_dir() else set()
+    paths.update(
+        path
+        for path in pending_texts
+        if isinstance(path, Path) and path.parent == regions_dir and path.suffix == ".txt"
+    )
+    for path in sorted(paths):
+        if path in pending_texts:
+            text = pending_texts[path]
+            if text is None:
+                continue
+        else:
+            try:
+                text = read_text(path)
+            except (OSError, ValueError):
+                continue
+        try:
+            root = parse(text).root
+        except ValueError:
+            continue
+        for block in root.blocks("strategic_region", fold=True):
+            name = block.scalar("name", fold=True)
+            if name:
+                keys.add(name)
+    return keys
 
 
 def _known_localization_uses(mod: LivenessSource) -> set[str]:
@@ -610,13 +759,16 @@ def _known_localization_uses(mod: LivenessSource) -> set[str]:
         result.update((ideology.id, f"{ideology.id}_desc"))
         for subtype in ideology.types:
             result.update((subtype.name, f"{subtype.name}_desc"))
+    result.update(_strategic_region_localization_keys(mod))
     known_tags = set(mod._vanilla_tags) | set(mod._countries)
     for key in mod._loc_entries:
         normalized = key.split(":", 1)[0]
         prefix = normalized.split("_", 1)[0]
         if prefix in known_tags:
             result.add(normalized)
-        if normalized.startswith(("FACTION_NAME_", "STATE_", "VICTORY_POINTS_")):
+        if normalized.startswith(
+            ("FACTION_NAME_", "STATE_", "STRATEGICREGION_", "VICTORY_POINTS_")
+        ):
             result.add(normalized)
     return {key for key in result if key}
 

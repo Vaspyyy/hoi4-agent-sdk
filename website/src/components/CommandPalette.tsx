@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Search, ArrowRight, X } from "lucide-react";
+import metaJson from "../generated/meta.json";
 import searchData from "../generated/search-index.json";
-import type { SearchItem } from "../types/sdk";
+import type { SdkMeta, SearchItem } from "../types/sdk";
 
+const META = metaJson as SdkMeta;
 const ITEMS = searchData as SearchItem[];
 const KINDS = ["All", "Doc", "Section", "Method", "Layer", "Definition", "Validation", "Release"] as const;
 
@@ -93,7 +95,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
             ref={inputRef}
             className="cmd-input"
             type="text"
-            placeholder="Search docs, 257 Mod methods, 30 layers, 163 validation codes, releases…"
+            placeholder={`Search docs, ${META.stats.modMethods} Mod methods, ${META.stats.layerModules} layers, ${META.stats.validationCodes} validation codes, releases…`}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />

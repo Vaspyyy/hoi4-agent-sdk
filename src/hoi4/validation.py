@@ -720,7 +720,7 @@ def validate_country_history_references(
             value = item.scalar
             if value is None:
                 continue
-            if item.name == "capital" and value.isdigit():
+            if item.name == "capital" and value.isascii() and value.isdigit():
                 state_id = int(value)
                 if state_id in known_state_ids:
                     continue
@@ -919,17 +919,31 @@ def validate_country(
             )
         )
 
-    total_pop = sum(country.popularities.values())
-    if total_pop > 0 and total_pop != 100:
+    if any(
+        isinstance(value, bool) or not isinstance(value, (int, float))
+        for value in country.popularities.values()
+    ):
         errors.append(
             ValidationIssue(
-                message=f"Country '{country.tag}' popularities sum to {total_pop}, expected 100",
+                message=f"Country '{country.tag}' has non-numeric popularity values",
                 severity="warning",
                 code="country_popularity_sum",
                 country_tag=country.tag,
                 file_path=file_path,
             )
         )
+    else:
+        total_pop = sum(country.popularities.values())
+        if total_pop > 0 and total_pop != 100:
+            errors.append(
+                ValidationIssue(
+                    message=f"Country '{country.tag}' popularities sum to {total_pop}, expected 100",
+                    severity="warning",
+                    code="country_popularity_sum",
+                    country_tag=country.tag,
+                    file_path=file_path,
+                )
+            )
 
     if country.ruling_party not in valid_parties:
         errors.append(
@@ -1312,7 +1326,8 @@ def validate_focus_tree(
             state_scopes = [
                 item
                 for item, parents in parse_script(script).root.walk()
-                if item.name.isdigit()
+                if item.name.isascii()
+                and item.name.isdigit()
                 and item.block is not None
                 and not (parents and parents[-1].name.lower() == "random_list")
             ]

@@ -21,7 +21,6 @@ from typing import Literal, TypeVar
 from collections.abc import Callable
 
 from .mod import Mod
-from .idea_icons import DEFAULT_IDEA_ICON
 from .game_log import GameLogReport, parse_hoi4_error_log
 from .localisation import DEFAULT_LOCALISATION_LANGUAGE
 from .types import Focus, LoadDiagnostic, ValidationIssue
@@ -194,6 +193,12 @@ class _Probe:
     mutate: Callable[[Mod], str | None]
 
 
+_HUNK_HEADER_RE = re.compile(
+    r"^@@ -(?P<old_start>[0-9]+)(?:,(?P<old_count>[0-9]+))? "
+    r"\+(?P<new_start>[0-9]+)(?:,(?P<new_count>[0-9]+))? @@"
+)
+
+
 def measure_unified_diff(diff: str) -> DiffStats:
     """Count changed lines, files, and hunks in a unified diff string."""
 
@@ -201,7 +206,26 @@ def measure_unified_diff(diff: str) -> DiffStats:
     deletions = 0
     hunks = 0
     files: list[str] = []
+    old_remaining = 0
+    new_remaining = 0
     for line in diff.splitlines():
+        if old_remaining > 0 or new_remaining > 0:
+            if line.startswith("\\"):
+                continue
+            if line.startswith("-") and old_remaining > 0:
+                deletions += 1
+                old_remaining -= 1
+                continue
+            if line.startswith("+") and new_remaining > 0:
+                additions += 1
+                new_remaining -= 1
+                continue
+            if (line.startswith(" ") or line == "") and old_remaining > 0 and new_remaining > 0:
+                old_remaining -= 1
+                new_remaining -= 1
+                continue
+            old_remaining = 0
+            new_remaining = 0
         if line.startswith("+++ "):
             filename = line[4:].strip()
             if filename.startswith("b/"):
@@ -212,6 +236,12 @@ def measure_unified_diff(diff: str) -> DiffStats:
             continue
         elif line.startswith("@@"):
             hunks += 1
+            match = _HUNK_HEADER_RE.match(line)
+            if match is not None:
+                old_count = match.group("old_count")
+                new_count = match.group("new_count")
+                old_remaining = int(old_count) if old_count is not None else 1
+                new_remaining = int(new_count) if new_count is not None else 1
         elif line.startswith("+"):
             additions += 1
         elif line.startswith("-"):
@@ -275,9 +305,9 @@ def _increment_number(value: object) -> str | int | float:
     if isinstance(value, float):
         return value + 0.01
     text = str(value).strip()
-    if re.fullmatch(r"[+-]?\d+", text):
+    if re.fullmatch(r"[+-]?[0-9]+", text):
         return str(int(text) + 1)
-    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\d*\.\d+)", text):
+    if re.fullmatch(r"[+-]?(?:[0-9]+\.[0-9]*|[0-9]*\.[0-9]+)", text):
         return str(float(text) + 0.01)
     return f"{text}_sdk_gate"
 
@@ -347,9 +377,17 @@ def _probe_idea(mod: Mod) -> str | None:
         value = _increment_number(idea.modifier[key])
         mod.update_idea(idea_id, modifier={key: value}, merge_modifier=True)
         return f"{idea_id}.modifier.{key}"
-    icon = idea.icon or DEFAULT_IDEA_ICON
-    mod.update_idea(idea_id, icon=f"{icon}_sdk_gate")
-    return f"{idea_id}.icon"
+    if idea.research_bonus:
+        key = sorted(idea.research_bonus)[0]
+        updated = dict(idea.research_bonus)
+        updated[key] = _increment_number(updated[key])
+        mod.update_idea(idea_id, research_bonus=updated)
+        return f"{idea_id}.research_bonus.{key}"
+    new_cost: str | int | float = (
+        -1 if idea.removal_cost is None else _increment_number(idea.removal_cost)
+    )
+    mod.update_idea(idea_id, removal_cost=new_cost)
+    return f"{idea_id}.removal_cost"
 
 
 def _probe_on_action(mod: Mod) -> str | None:

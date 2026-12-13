@@ -280,8 +280,8 @@ MODIFIER_ARGUMENTS = frozenset({"custom_modifier_tooltip", "icon", "attacker_mod
 #: Keywords that look like country tags. ``ALL`` and ``ANY`` are not keywords
 #: of the game, so they are tags when a mod defines them.
 _KEYWORDS = frozenset({"AND", "NOT"})
-_TAG_RE = re.compile(r"^[A-Z][A-Z0-9]{2}$")
-_NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_TAG_RE = re.compile(r"^(?=.*[A-Z])[A-Z0-9]{3}$")
+_NUMBER_RE = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?$")
 
 
 # ── where each kind of block starts ───────────────────────────────
@@ -705,7 +705,7 @@ class _Walker:
         """The scope a key leads to, ``None`` when unknown, ``_NOT_A_SCOPE`` if it is no scope."""
 
         if _NUMBER_RE.match(key):
-            return "STATE" if key.isdigit() else _NOT_A_SCOPE
+            return "STATE" if (key.isascii() and key.isdigit()) else _NOT_A_SCOPE
         parts = key.split(".")
         if any(not part for part in parts):
             return _NOT_A_SCOPE
@@ -740,11 +740,11 @@ class _Walker:
                     return None
                 # ``state:123.owner``: the links behind a typed prefix still count.
                 current, depth, typed = target, -1, True
+            elif part.isascii() and part.isdigit() and position == 0:
+                current = "STATE"
+                depth = -1
             elif _TAG_RE.match(part) and part not in _KEYWORDS:
                 current = "COUNTRY"
-                depth = -1
-            elif part.isdigit() and position == 0:
-                current = "STATE"
                 depth = -1
             elif folded in self.characters:
                 current = "CHARACTER"

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import warnings
 from itertools import pairwise
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 from .effects_catalog import TECHNOLOGY_CATEGORIES
 from .paths import require_country_tag, require_script_id
@@ -394,18 +394,19 @@ def swap_idea(old: str, new: str, target: str | None = None) -> str:
     return scope_block(require_country_tag(target), effect) if target else effect
 
 
-def upgrade_idea_chain(ideas: list[str], target: str | None = None) -> str:
+def upgrade_idea_chain(ideas: Iterable[str], target: str | None = None) -> str:
     """Return a conditional chain that swaps each staged idea for the next one."""
-    if len(ideas) < 2:
+    resolved_ideas = list(ideas)
+    if len(resolved_ideas) < 2:
         raise ValueError("effects.upgrade_idea_chain() requires at least two idea IDs")
-    ideas = [require_script_id(idea, label="idea ID") for idea in ideas]
+    resolved_ideas = [require_script_id(idea, label="idea ID") for idea in resolved_ideas]
     effects: list[str] = []
-    for old, new in reversed(list(pairwise(ideas))):
+    for old, new in reversed(list(pairwise(resolved_ideas))):
         effects.append(
             f"if = {{ limit = {{ has_idea = {old} }} {swap_idea(old, new)} }}"
         )
-    missing_checks = " ".join(f"NOT = {{ has_idea = {idea} }}" for idea in ideas)
-    effects.append(f"if = {{ limit = {{ {missing_checks} }} add_ideas = {ideas[0]} }}")
+    missing_checks = " ".join(f"NOT = {{ has_idea = {idea} }}" for idea in resolved_ideas)
+    effects.append(f"if = {{ limit = {{ {missing_checks} }} add_ideas = {resolved_ideas[0]} }}")
     body = "\n".join(effects)
     return scope_block(require_country_tag(target), body) if target else body
 
@@ -655,7 +656,7 @@ def _revolt_payload(
     equipment: dict[str, int] | None,
     technologies: dict[str, int] | None,
     division_template: str,
-    units: list[str] | None,
+    units: Sequence[str] | None,
 ) -> list[str]:
     scoped: list[str] = []
     if manpower:
@@ -673,22 +674,24 @@ def _revolt_payload(
 
 def spawn_revolution(
     tag: str,
-    state_ids: list[int],
+    state_ids: Iterable[int],
     *,
     overlord: str | None = None,
     manpower: int = 0,
     equipment: dict[str, int] | None = None,
     technologies: dict[str, int] | None = None,
     division_template: str = "",
-    units: list[str] | None = None,
+    units: Iterable[str] | None = None,
     faction_leader: str | None = None,
     war_goal_type: str = "annex_everything",
 ) -> str:
     """Return effects that set up ``tag`` as a revolt in ``state_ids``."""
     tag = require_country_tag(tag)
-    if not state_ids:
+    resolved_state_ids = list(state_ids)
+    if not resolved_state_ids:
         raise ValueError("effects.spawn_revolution() requires at least one state ID")
-    if not any([manpower, equipment, technologies, division_template, units]):
+    resolved_units = list(units) if units is not None else None
+    if not any([manpower, equipment, technologies, division_template, resolved_units]):
         warnings.warn(
             "effects.spawn_revolution() called without manpower, equipment, technologies, templates, or units; "
             "the revolt may spawn as an unplayable shell.",
@@ -696,7 +699,7 @@ def spawn_revolution(
             stacklevel=2,
         )
     effects: list[str] = []
-    for state_id in state_ids:
+    for state_id in resolved_state_ids:
         effects.append(transfer_state_with_core(state_id, tag))
     effects.extend(
         _revolt_payload(
@@ -705,7 +708,7 @@ def spawn_revolution(
             equipment=equipment,
             technologies=technologies,
             division_template=division_template,
-            units=units,
+            units=resolved_units,
         )
     )
     if faction_leader:
@@ -717,27 +720,29 @@ def spawn_revolution(
 
 def convert_existing_or_spawn_revolt(
     tag: str,
-    state_ids: list[int],
+    state_ids: Iterable[int],
     *,
     overlord: str | None = None,
     manpower: int = 0,
     equipment: dict[str, int] | None = None,
     technologies: dict[str, int] | None = None,
     division_template: str = "",
-    units: list[str] | None = None,
+    units: Iterable[str] | None = None,
     faction_leader: str | None = None,
     war_goal_type: str = "annex_everything",
 ) -> str:
     """Return effects that use ``tag`` if it exists and otherwise spawn it as a revolt."""
     tag = require_country_tag(tag)
-    if not state_ids:
+    resolved_state_ids = list(state_ids)
+    if not resolved_state_ids:
         raise ValueError(
             "effects.convert_existing_or_spawn_revolt() requires at least one state ID"
         )
+    resolved_units = list(units) if units is not None else None
     existing_effects: list[str] = []
     if overlord:
         existing_effects.append(end_puppet(tag, overlord))
-    for state_id in state_ids:
+    for state_id in resolved_state_ids:
         existing_effects.append(transfer_state_with_core(state_id, tag))
     existing_effects.extend(
         _revolt_payload(
@@ -746,7 +751,7 @@ def convert_existing_or_spawn_revolt(
             equipment=equipment,
             technologies=technologies,
             division_template=division_template,
-            units=units,
+            units=resolved_units,
         )
     )
     if faction_leader:
@@ -756,13 +761,13 @@ def convert_existing_or_spawn_revolt(
 
     spawned = spawn_revolution(
         tag,
-        state_ids,
+        resolved_state_ids,
         overlord=overlord,
         manpower=manpower,
         equipment=equipment,
         technologies=technologies,
         division_template=division_template,
-        units=units,
+        units=resolved_units,
         faction_leader=faction_leader,
         war_goal_type=war_goal_type,
     )

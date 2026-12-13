@@ -41,7 +41,7 @@ STATE = "STATE"
 CHARACTER = "CHARACTER"
 UNKNOWN = "UNKNOWN"
 
-TAG_RE = re.compile(r"^[A-Z][A-Z0-9]{2}$")
+TAG_RE = re.compile(r"^(?=.*[A-Z])[A-Z0-9]{3}$")
 DYNAMIC_TAG_RE = re.compile(r"^D[0-9]{2}$")
 # Parts of a name the game fills in while running.
 _DYNAMIC_PART_RE = re.compile(
@@ -504,7 +504,7 @@ def definitions_of(doc: Document, relative: str) -> Definitions:
         return found
     if top != "common":
         return found
-    if sub == "ideas":
+    if sub in {"ideas", "national_ideas"}:
         for category in _nested(doc.root, 2):
             assert category.block is not None
             for idea in category.block.assignments():
