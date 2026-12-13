@@ -20,6 +20,7 @@ from __future__ import annotations
 import dataclasses
 from collections import defaultdict
 from collections.abc import Iterable
+from pathlib import Path
 
 from .._disk_cache import NAMES_ON_DISK
 from ..oob import (
@@ -105,7 +106,7 @@ def _division_template_names(text: str) -> frozenset[str]:
         return frozenset()
     names: set[str] = set()
     for item, _ in parse(text).root.walk():
-        if item.name == "division_template" and item.block is not None:
+        if item.name.lower() == "division_template" and item.block is not None:
             name = item.block.scalar("name")
             if name:
                 names.add(name)
@@ -126,10 +127,11 @@ def _oob_lines(oob: OrderOfBattle) -> _OobLines:
     for item in doc.root.assignments("division_template"):
         if item.op == "=" and item.block is not None:
             lines.templates.append(line(item.start))
-    units = doc.root.block("units")
-    if units is not None:
-        fleet_index = 0
-        for item in units.assignments():
+    fleet_index = 0
+    for units_item in doc.root.assignments("units"):
+        if units_item.op != "=" or units_item.block is None:
+            continue
+        for item in units_item.block.assignments():
             if item.op != "=" or item.block is None:
                 continue
             if item.name == "division":
@@ -153,9 +155,10 @@ def _oob_lines(oob: OrderOfBattle) -> _OobLines:
                         ship_index += 1
                     task_force_index += 1
                 fleet_index += 1
-    air = doc.root.block("air_wings")
-    if air is not None:
-        for base in air.assignments():
+    for air_item in doc.root.assignments("air_wings"):
+        if air_item.op != "=" or air_item.block is None:
+            continue
+        for base in air_item.block.assignments():
             if not base.name.isdigit() or base.block is None:
                 continue
             for wing in base.block.assignments():
@@ -272,10 +275,17 @@ class OobValidationLayer(StatesLayer, EquipmentLayer):
         cached = self._oobs.get(name)
         if cached is not None:
             return cached
-        for view in self._data_views():
-            path = view.file(f"history/units/{name}.txt")
-            if path is not None:
-                return load_oob_file(path, name=name)
+        relative = Path("history/units") / f"{name}.txt"
+        mod_path = self.mod_root / relative
+        if (
+            not self._oob_is_pending_deleted(name)
+            and not self._oob_path_is_pending_deleted(mod_path)
+            and mod_path.is_file()
+        ):
+            return load_oob_file(mod_path, name=name)
+        inherited = self._inherited_oob_file(relative)
+        if inherited is not None:
+            return load_oob_file(inherited, name=name)
         return None
 
     # ── The validation phase ───────────────────────────────────

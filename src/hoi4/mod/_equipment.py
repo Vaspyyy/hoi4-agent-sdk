@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import dataclasses
 import re
+from pathlib import Path
 from typing import Literal, cast
 from collections.abc import Sequence
 
 from .._disk_cache import PAIRS_ON_DISK
+from ..layers import replace_paths
 from ..oob import (
     EquipmentVariant,
     find_equipment_variants,
+    normalize_dlc_names,
 )
 from ..patching import (
     AssignmentSpan,
@@ -31,10 +34,10 @@ def _special_project_unlocks(text: str) -> tuple[tuple[str, str], ...]:
     for project in parse(text).root.assignments():
         if project.block is None:
             continue
-        for output in project.block.assignments("project_output"):
+        for output in project.block.assignments("project_output", fold=True):
             if output.block is None:
                 continue
-            for enabled in output.block.assignments("enable_equipments"):
+            for enabled in output.block.assignments("enable_equipments", fold=True):
                 if enabled.block is None:
                     continue
                 for equipment in enabled.block.values():
@@ -70,13 +73,114 @@ class _HistoryVariantOccurrence:
 class EquipmentLayer(CatalogsLayer):
     """Equipment-variant and technology history analysis."""
 
+    def _oob_is_pending_deleted(self, name: str) -> bool:
+        """Whether ``delete_oob(name)`` staged the removal of the mod's OOB."""
+
+        return name in self._dirty_oobs and name not in self._oobs
+
+    def _oob_path_is_pending_deleted(self, path: Path) -> bool:
+        """Whether ``path`` is queued for deletion by pending OOB edits."""
+
+        return path in self._dirty_oob_files and not any(
+            oob.path == path for oob in self._oobs.values()
+        )
+
+    def _oob_replace_path_hides(self, relative: Path) -> bool:
+        """Whether the mod's ``replace_path`` hides ``relative`` from lower layers."""
+
+        if self._content_layers is not None:
+            return self._content_layers.inherited(relative) is None
+        hidden = self._scan_cache.get("mod_replace_paths")
+        if hidden is None:
+            try:
+                hidden = {path.as_posix() for path in replace_paths(self.mod_root)}
+            except (OSError, ValueError):
+                hidden = set()
+            self._scan_cache["mod_replace_paths"] = hidden
+        return any(relative.is_relative_to(Path(path)) for path in hidden)
+
+    def _oob_file_hidden(self, relative: Path) -> bool:
+        """Whether the mod hides an inherited OOB file (on disk, staged or by replace_path)."""
+
+        mod_file = self.mod_root / relative
+        if self._oob_path_is_pending_deleted(mod_file):
+            return self._oob_replace_path_hides(relative)
+        return self._mod_hides_inherited(relative) or (
+            bool(self._dirty) and self._file_is_staged(mod_file)
+        )
+
+    def _inherited_oob_file(self, relative: Path) -> Path | None:
+        """The inherited OOB file at ``relative`` when visible under mod rules."""
+
+        if self._base_content is None or self._oob_file_hidden(relative):
+            return None
+        if self._content_layers is not None:
+            return self._content_layers.inherited(relative)
+        return self._base_content.file(relative)
+
+    @staticmethod
+    def _modular_chassis_dlc(equipment_type: str) -> str | None:
+        """The DLC required for a modular ship hull or airframe chassis, if any."""
+
+        if equipment_type.startswith("ship_hull_"):
+            return "Man the Guns"
+        if "airframe" in equipment_type:
+            return "By Blood Alone"
+        return None
+
+    def _equipment_chassis_unlocks(self) -> dict[str, tuple[str, ...]]:
+        """Return technology and special-project unlocks for every equipment type."""
+
+        unlock_map = dict(self._equipment_unlock_technologies())
+        for equipment, projects in self._special_project_unlocks().items():
+            unlock_map[equipment] = tuple(
+                dict.fromkeys((*unlock_map.get(equipment, ()), *projects))
+            )
+        return unlock_map
+
+    def _missing_chassis_unlocks(
+        self,
+        equipment_type: str,
+        condition: _ScriptCondition,
+        grants: Sequence[_HistoryTechnologyGrant],
+        unlock_map: dict[str, tuple[str, ...]],
+        *,
+        before_offset: int | None = None,
+    ) -> tuple[str, ...]:
+        """Return required enabling unlocks when ``equipment_type`` is not covered."""
+
+        dlc = self._modular_chassis_dlc(equipment_type)
+        if dlc is None:
+            return ()
+        unlocks = unlock_map.get(equipment_type, ())
+        if not unlocks:
+            return ()
+        # Hulls and airframes only exist with their DLC, so only the
+        # paths where it is active can miss the chassis technology.
+        required, excluded = condition
+        effective_condition: _ScriptCondition = ((*required, ("dlc", dlc)), excluded)
+        available_conditions: list[_ScriptCondition] = [
+            grant.condition
+            for grant in grants
+            if grant.technology in unlocks
+            and (
+                before_offset is None
+                or grant.offset < before_offset
+                or grant.offset < 0
+            )
+        ]
+        if self._script_conditions_are_covered(
+            effective_condition,
+            available_conditions,
+        ):
+            return ()
+        return unlocks
+
     def _validate_equipment_variant_unlocks(
         self,
         country: Country,
     ) -> list[ValidationIssue]:
-        unlock_map = self._equipment_unlock_technologies()
-        for equipment, projects in self._special_project_unlocks().items():
-            unlock_map[equipment] = (*unlock_map.get(equipment, ()), *projects)
+        unlock_map = self._equipment_chassis_unlocks()
         grants, occurrences = self._history_equipment_operations(country.raw_history)
         grants.extend(
             self._modeled_technology_grants_missing_from_history(country, grants)
@@ -85,29 +189,14 @@ class EquipmentLayer(CatalogsLayer):
         reported_offsets: set[int] = set()
         for occurrence in occurrences:
             variant = occurrence.variant
-            if variant.equipment_type.startswith("ship_hull_"):
-                dlc = "Man the Guns"
-            elif "airframe" in variant.equipment_type:
-                dlc = "By Blood Alone"
-            else:
-                continue
-            # Hulls and airframes only exist with their DLC, so only the
-            # paths where it is active can miss the chassis technology.
-            required, excluded = occurrence.condition
-            condition: _ScriptCondition = ((*required, ("dlc", dlc)), excluded)
-            unlocks = unlock_map.get(variant.equipment_type, ())
+            unlocks = self._missing_chassis_unlocks(
+                variant.equipment_type,
+                occurrence.condition,
+                grants,
+                unlock_map,
+                before_offset=occurrence.offset,
+            )
             if not unlocks:
-                continue
-            available_conditions: list[_ScriptCondition] = [
-                grant.condition
-                for grant in grants
-                if grant.technology in unlocks
-                and (grant.offset < occurrence.offset or grant.offset < 0)
-            ]
-            if self._script_conditions_are_covered(
-                condition,
-                available_conditions,
-            ):
                 continue
             if occurrence.offset in reported_offsets:
                 continue
@@ -275,6 +364,15 @@ class EquipmentLayer(CatalogsLayer):
                 result = combine(result, term)
             return result
 
+        def has_limit_block(fragment: str) -> bool:
+            return any(
+                sub.key.lower() == "limit"
+                and sub.is_block
+                and sub.body_start is not None
+                and sub.body_end is not None
+                for sub in top_level_assignments(fragment)
+            )
+
         def process_conditional(
             child: str,
             child_offset: int,
@@ -322,12 +420,20 @@ class EquipmentLayer(CatalogsLayer):
                 if key == "else" and item.is_block:
                     if item.body_start is None or item.body_end is None:
                         continue
-                    walk(
-                        child[item.body_start : item.body_end],
-                        child_offset + item.body_start,
-                        remaining,
-                    )
-                    remaining = false_formula
+                    else_body = child[item.body_start : item.body_end]
+                    if has_limit_block(else_body):
+                        remaining = process_conditional(
+                            else_body,
+                            child_offset + item.body_start,
+                            remaining,
+                        )
+                    else:
+                        walk(
+                            else_body,
+                            child_offset + item.body_start,
+                            remaining,
+                        )
+                        remaining = false_formula
                     continue
                 process_span(child, item, child_offset, positive)
             return remaining
@@ -350,10 +456,11 @@ class EquipmentLayer(CatalogsLayer):
                 return
             child = fragment[span.body_start : span.body_end]
             child_offset = base_offset + span.body_start
-            if span.key.lower() == "if":
+            key = span.key.lower()
+            if key == "if":
                 process_conditional(child, child_offset, conditions)
                 return
-            if span.key == "set_technology":
+            if key == "set_technology":
                 for technology in top_level_assignments(child):
                     if technology.is_block:
                         continue
@@ -371,11 +478,11 @@ class EquipmentLayer(CatalogsLayer):
                             )
                         )
                 return
-            if span.key == "complete_special_project":
+            if key == "complete_special_project":
                 # A finished special project unlocks the equipment it
                 # enables, like a technology; recorded as ``sp:<project>``.
                 for field in top_level_assignments(child):
-                    if field.key != "project" or field.is_block:
+                    if field.key.lower() != "project" or field.is_block:
                         continue
                     project = child[field.value_start : field.value_end]
                     project = project.strip().strip('"').removeprefix("sp:")
@@ -388,7 +495,7 @@ class EquipmentLayer(CatalogsLayer):
                             )
                         )
                 return
-            if span.key == "create_equipment_variant":
+            if key == "create_equipment_variant":
                 parsed = find_equipment_variants(fragment[span.start : span.end])
                 if parsed:
                     for condition in conditions:
@@ -421,7 +528,43 @@ class EquipmentLayer(CatalogsLayer):
             base_offset: int,
             conditions: _ScriptFormula,
         ) -> None:
+            pending_else: _ScriptFormula | None = None
             for span in top_level_assignments(fragment):
+                key = span.key.lower()
+                if (
+                    span.is_block
+                    and span.body_start is not None
+                    and span.body_end is not None
+                ):
+                    child = fragment[span.body_start : span.body_end]
+                    child_offset = base_offset + span.body_start
+                    if key == "if":
+                        pending_else = (
+                            process_conditional(child, child_offset, conditions)
+                            if conditions
+                            else false_formula
+                        )
+                        continue
+                    if key == "else_if" and pending_else is not None:
+                        pending_else = (
+                            process_conditional(child, child_offset, pending_else)
+                            if pending_else
+                            else false_formula
+                        )
+                        continue
+                    if key == "else" and pending_else is not None:
+                        if has_limit_block(child):
+                            pending_else = (
+                                process_conditional(child, child_offset, pending_else)
+                                if pending_else
+                                else false_formula
+                            )
+                        else:
+                            if pending_else:
+                                walk(child, child_offset, pending_else)
+                            pending_else = None
+                        continue
+                pending_else = None
                 process_span(
                     fragment,
                     span,
@@ -453,9 +596,11 @@ class EquipmentLayer(CatalogsLayer):
         required_dlc: Sequence[str],
         excluded_dlc: Sequence[str],
     ) -> _ScriptCondition:
+        required = normalize_dlc_names(required_dlc, field="required_dlc")
+        excluded = normalize_dlc_names(excluded_dlc, field="excluded_dlc")
         return (
-            tuple(("dlc", value) for value in required_dlc),
-            tuple(("dlc", value) for value in excluded_dlc),
+            tuple(("dlc", value) for value in required),
+            tuple(("dlc", value) for value in excluded),
         )
 
     @staticmethod
