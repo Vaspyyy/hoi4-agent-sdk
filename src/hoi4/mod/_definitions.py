@@ -56,7 +56,7 @@ class DefinitionsLayer(CoreLayer):
                 ``.txt`` file, or an id in the file is defined elsewhere or
                 twice.
         """
-        from ..definitions import DEFINITION_KINDS
+        from ..definitions import DEFINITION_KINDS, definition_spans, in_domain
         from ..parser import parse_pdx
 
         relative = relative_content_path(relative_path)
@@ -88,7 +88,7 @@ class DefinitionsLayer(CoreLayer):
             raise ValueError("Source must be a .txt file")
         source_bytes = source.read_bytes()
         text = decode_text(source_bytes)
-        parsed = parse_pdx(text)
+        parse_pdx(text)
         target = resolve_mod_output_path(self.mod_root, relative)
         if (target.exists() or target in self._script_file_updates) and not overwrite:
             raise FileExistsError(f"Script target already exists: {relative}")
@@ -102,31 +102,71 @@ class DefinitionsLayer(CoreLayer):
                 raise ValueError("Imported idea file contains duplicate IDs")
             for idea in ideas:
                 existing = self._ideas.get(idea.id)
-                if existing is not None and existing.path != target:
-                    raise ValueError(f"Imported idea {idea.id!r} conflicts with an already loaded definition")
+                if existing is not None:
+                    existing_path = existing.path or (
+                        self.mod_root / "common" / "ideas" / "mod_ideas.txt"
+                    )
+                    if resolve_mod_output_path(self.mod_root, existing_path) != target:
+                        raise ValueError(
+                            f"Imported idea {idea.id!r} conflicts with an already loaded definition"
+                        )
+            # Dirty idea files and pending script replacements are represented by
+            # the live models in ``self._ideas``, not their untouched disk bytes.
+            replaced_idea_files = set(self._dirty_idea_files)
+            for dirty_idea_id in self._dirty_ideas:
+                dirty_idea = self._ideas.get(dirty_idea_id)
+                if dirty_idea is not None:
+                    replaced_idea_files.add(
+                        dirty_idea.path or (self.mod_root / "common" / "ideas" / "mod_ideas.txt")
+                    )
+            replaced_idea_files.update(self._script_file_updates)
+            replaced_idea_files = {
+                resolve_mod_output_path(self.mod_root, path) for path in replaced_idea_files
+            }
             for directory in ("common/ideas", "common/national_ideas"):
                 for other_relative, other_source in self.content_files(directory).items():
                     if Path(other_relative) == relative or other_source.suffix != ".txt":
                         continue
+                    other_target = resolve_mod_output_path(self.mod_root, other_relative)
+                    if other_target == target or other_target in replaced_idea_files:
+                        continue
                     overlap = set(ids) & scan_idea_ids_file(other_source)
                     if overlap:
-                        raise ValueError(f"Imported idea IDs conflict with {other_relative}: {sorted(overlap)}")
-        elif relative.parent in {Path("common/scripted_triggers"), Path("common/scripted_effects")}:
-            ids = [node.key for node in parsed.children if node.key is not None]
-            if len(ids) != len(set(ids)):
-                raise ValueError("Imported script contains duplicate IDs")
-            candidates = {
-                resolve_mod_output_path(self.mod_root, rel): path.read_text(encoding="utf-8-sig")
-                for rel, path in self.content_files(relative.parent).items()
-                if path.suffix == ".txt"
-            }
-            candidates.update({path: body for path, body in self._script_file_updates.items()
-                               if path.parent == target.parent})
-            for other_target, body in candidates.items():
-                if other_target != target:
-                    other_ids = {node.key for node in parse_pdx(body).children}
-                    if set(ids) & other_ids:
-                        raise ValueError(f"Imported script IDs conflict with {other_target.name}")
+                        raise ValueError(
+                            f"Imported idea IDs conflict with {other_relative}: {sorted(overlap)}"
+                        )
+        else:
+            definition_kind = next(
+                (kind for kind in DEFINITION_KINDS.values() if in_domain(kind, relative)),
+                None,
+            )
+            if definition_kind is not None:
+                ids = [
+                    definition_id
+                    for definition_id, _ in definition_spans(text, definition_kind)
+                ]
+                if len(ids) != len(set(ids)):
+                    raise ValueError("Imported script contains duplicate IDs")
+                if ids:
+                    id_set = set(ids)
+                    for other_rel, (_, other_text, _) in self._definition_texts(
+                        definition_kind, note_reads=False
+                    ).items():
+                        other_target = resolve_mod_output_path(self.mod_root, other_rel)
+                        if other_target == target:
+                            continue
+                        other_ids = {
+                            definition_id
+                            for definition_id, _ in definition_spans(
+                                other_text, definition_kind
+                            )
+                        }
+                        overlap = id_set & other_ids
+                        if overlap:
+                            label = definition_kind.name.replace("_", " ")
+                            raise ValueError(
+                                f"Imported {label} conflicts with {other_rel}: {sorted(overlap)}"
+                            )
         # Mutation starts only after every parse/path/collision check succeeds.
         if idea_domain:
             replaced = {key for key, idea in self._ideas.items() if idea.path == target}
@@ -156,7 +196,13 @@ class DefinitionsLayer(CoreLayer):
         from ..definitions import DEFINITION_KINDS
         return dict(DEFINITION_KINDS)
 
-    def _definition_texts(self, kind: DefinitionKind, *, include_vanilla: bool = True) -> dict[str, tuple[Path, str, bool]]:
+    def _definition_texts(
+        self,
+        kind: DefinitionKind,
+        *,
+        include_vanilla: bool = True,
+        note_reads: bool = True,
+    ) -> dict[str, tuple[Path, str, bool]]:
         """Map effective relative files of ``kind`` to (source, text, pending)."""
 
         from ..definitions import in_domain
@@ -173,7 +219,9 @@ class DefinitionsLayer(CoreLayer):
                 continue
             try:
                 # What is read here is what an edit of the file builds on.
-                files[relative] = (source, self._keep_source(source, read_text(source)), False)
+                loaded = read_text(source)
+                text = self._keep_source(source, loaded) if note_reads else loaded
+                files[relative] = (source, text, False)
             except (OSError, UnicodeDecodeError):
                 continue
         for target, text in self._script_file_updates.items():

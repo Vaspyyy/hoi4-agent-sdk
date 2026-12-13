@@ -414,6 +414,10 @@ def expand_replace_paths(
     some content registries in subdirectories. This does not change layer
     resolution rules or modify source content. Stable order supports rebuilds.
     """
+    if isinstance(paths, (str, bytes, os.PathLike)):
+        raise ValueError("paths must be a sequence of relative paths")
+    if isinstance(content_roots, (str, bytes, os.PathLike)):
+        raise ValueError("content_roots must be a sequence of directory paths")
     roots = tuple(Path(root).expanduser().resolve() for root in content_roots)
     result: dict[str, None] = {}
     for value in paths:

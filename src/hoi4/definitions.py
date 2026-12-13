@@ -25,16 +25,19 @@ from .parser import parse_pdx
 from .patching import (
     AssignmentSpan,
     _dedent_block_body,
+    _fill_empty_body,
     _indent,
     _line_ending,
     _render_block_body_like,
+    _replace_span,
+    _sync_or_spread,
     append_assignment,
-    block_bodies_equivalent,
     replace_assignment,
     replace_assignment_body,
+    same_block_body,
     top_level_assignments,
 )
-from .syntax import quote, require_entry, require_well_formed
+from .syntax import Assignment, Block, Tagged, parse, quote, require_entry, require_well_formed
 
 DEFINITION_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*")
 
@@ -239,16 +242,36 @@ def definition_spans(text: str, kind: DefinitionKind) -> list[tuple[str, Assignm
     return result
 
 
+def _strip_entry_id(body: str, id_field: str) -> str:
+    """Remove the first scalar ``id_field`` assignment together with its inline comment."""
+
+    doc = parse(body)
+    items = doc.root.items
+    for position, item in enumerate(items):
+        if type(item) is not Assignment or item.op != "=" or item.name != id_field:
+            continue
+        if type(item.value) in (Block, Tagged):
+            continue
+        full_end = item.end
+        next_start = items[position + 1].start if position + 1 < len(items) else len(body)
+        for comment_start, comment_end in doc.comments:
+            if comment_start < item.end:
+                continue
+            if comment_start >= next_start or "\n" in body[item.end : comment_start]:
+                break
+            full_end = comment_start + len(body[comment_start:comment_end].rstrip())
+            break
+        return _replace_span(body, item.start, full_end, None)
+    return body
+
+
 def definition_body(text: str, kind: DefinitionKind, span: AssignmentSpan) -> str:
     """Return the editable body, omitting the identifier field of entry blocks."""
 
     assert span.body_start is not None and span.body_end is not None
     body = text[span.body_start : span.body_end]
     if kind.entry_key is not None:
-        for child in top_level_assignments(body):
-            if child.key == kind.id_field and not child.is_block:
-                body = replace_assignment(body, child, None)
-                break
+        body = _strip_entry_id(body, kind.id_field)
     return _dedent_block_body(body)
 
 
@@ -292,21 +315,29 @@ def _render_assignment(key: str, body: str) -> str:
 def upsert_definition(text: str, kind: DefinitionKind, definition_id: str, body: str) -> str:
     """Create or replace one definition, editing only its own bytes."""
 
-    full = _full_body(kind, definition_id, body)
+    cleaned = _dedent_block_body(body)
+    full = _full_body(kind, definition_id, cleaned)
+    keep: tuple[str, ...] = (kind.id_field,) if kind.entry_key is not None else ()
     newline = _line_ending(text) if text else "\n"
     for existing_id, span in definition_spans(text, kind):
         if existing_id != definition_id:
             continue
         assert span.body_start is not None and span.body_end is not None
         current = text[span.body_start : span.body_end]
-        if block_bodies_equivalent(current, full):
+        target_body = cleaned if keep else full
+        if same_block_body(current, target_body, keep=keep):
             return text
+        if full and not current.strip() and "\n" in current:
+            return replace_assignment_body(
+                text, span, _fill_empty_body(current, full, newline)
+            )
         line_start = text.rfind("\n", 0, span.start) + 1
         indent_match = re.match(r"[ \t]*", text[line_start : span.start])
         indent = indent_match.group(0) if indent_match else ""
-        return replace_assignment_body(
-            text, span, _render_block_body_like(current, full, newline, indent)
-        )
+        synced = _sync_or_spread(current, target_body, indent, False, newline, keep=keep)
+        if synced is None:
+            synced = _render_block_body_like(current, full, newline, indent)
+        return replace_assignment_body(text, span, synced)
     if kind.container is not None:
         containers = _container_spans(text, kind)
         if containers:

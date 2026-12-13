@@ -14,6 +14,8 @@ SCRIPT_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 
 
 def require_country_tag(tag: str) -> str:
+    if tag is None:
+        raise TypeError("Country tag cannot be None")
     normalized = str(tag).upper()
     if not COUNTRY_TAG_RE.fullmatch(normalized):
         raise ValueError(f"Invalid country tag {tag!r}; expected exactly 3 alphanumeric characters")
@@ -21,6 +23,8 @@ def require_country_tag(tag: str) -> str:
 
 
 def require_event_namespace(namespace: str) -> str:
+    if namespace is None:
+        raise TypeError("Event namespace cannot be None")
     value = str(namespace)
     if not EVENT_NAMESPACE_RE.fullmatch(value):
         raise ValueError(
@@ -31,6 +35,8 @@ def require_event_namespace(namespace: str) -> str:
 
 
 def require_script_id(value: str, *, label: str = "identifier") -> str:
+    if value is None:
+        raise TypeError(f"{label} cannot be None")
     text = str(value)
     if not SCRIPT_ID_RE.fullmatch(text):
         raise ValueError(
