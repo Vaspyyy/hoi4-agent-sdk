@@ -1,5 +1,6 @@
 """Regression tests for map subsystem issues (#73, #100, #134, #143 map part,
-#183, #211, #231, #260, #264, #273, #275, #280, #295, #351, #365, #366).
+#182 map part, #183, #211, #231, #260, #264, #273, #275, #280, #295, #351,
+#353 map part, #365, #366).
 """
 
 from __future__ import annotations
@@ -761,3 +762,104 @@ def test_issue_365_generated_centers_and_supply_nodes_stay_on_land(tmp_path: Pat
     ).read_text(encoding="utf-8")
     export_railways_txt(direct / "railways.txt", provinces, territories, {(1, 2), (2, 3)})
     assert (direct / "railways.txt").read_text(encoding="utf-8") == "1 2 2 3\n"
+
+
+# ── Issue #353: country tag registration subpaths under common/ ──────
+
+
+def test_issue_353_load_country_colors_preserves_subpaths_under_common(
+    tmp_path: Path,
+) -> None:
+    vanilla = tmp_path / "game"
+    mod_root = tmp_path / "mod"
+
+    _write(
+        vanilla,
+        "common/country_tags/00_countries.txt",
+        (
+            'ABC = "countries/europe/Authorland.txt"\n'
+            'WIN = "countries\\europe\\Backslash.txt"\n'
+            'ALT = "custom_countries/Alt.txt"\n'
+            'ESC = "../outside.txt"\n'
+        ),
+    )
+    # Wrong flat file with the same basename must not be picked up.
+    _write(vanilla, "common/countries/Authorland.txt", "color = { 1 1 1 }\n")
+    _write(vanilla, "common/countries/europe/Authorland.txt", "color = { 42 84 168 }\n")
+    _write(vanilla, "common/countries/europe/Backslash.txt", "color = { 10 20 30 }\n")
+    _write(vanilla, "common/custom_countries/Alt.txt", "color = { 70 80 90 }\n")
+    _write(vanilla, "outside.txt", "color = { 255 0 0 }\n")
+
+    colors = load_country_colors(vanilla)
+    assert colors == {
+        "ABC": (42, 84, 168),
+        "WIN": (10, 20, 30),
+        "ALT": (70, 80, 90),
+    }
+
+    # Mod overrides inherited subdirectory definition without shipping its own tag file.
+    _write(mod_root, "common/countries/europe/Authorland.txt", "color = { 99 88 77 }\n")
+    merged = load_country_colors(mod_root, vanilla)
+    assert merged["ABC"] == (99, 88, 77)
+    assert merged["WIN"] == (10, 20, 30)
+    assert merged["ALT"] == (70, 80, 90)
+
+    # replace_path on the subdirectory hides vanilla definitions in that directory only.
+    replaced = tmp_path / "mod_replaced"
+    _write(replaced, "descriptor.mod", 'replace_path = "common/countries/europe"\n')
+    replaced_colors = load_country_colors(replaced, vanilla)
+    assert "ABC" not in replaced_colors
+    assert "WIN" not in replaced_colors
+    assert replaced_colors["ALT"] == (70, 80, 90)
+
+
+# ── Issue #182 (_map.py half): _state_ids & index cache invalidation ─
+
+
+def test_issue_182_create_split_and_move_update_state_ids_and_clear_index_cache(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        "map/definition.csv",
+        (
+            "1;1;1;1;land;false;plains;1\n"
+            "2;2;2;2;land;false;plains;1\n"
+            "3;3;3;3;land;false;plains;1\n"
+            "4;4;4;4;land;false;plains;1\n"
+        ),
+    )
+    setup = Mod(tmp_path)
+    setup.create_state([1, 2], owner="TST", cores=["TST"], name="Core Land")
+    setup.create_country("TST", "Testland", capital=1)
+    setup.save(require_changes=True)
+
+    mod = Mod(tmp_path)
+    # Warm state_index cache for both include_vanilla values.
+    assert [entry["id"] for entry in mod.state_index(include_vanilla=True)] == [1]
+    assert [entry["id"] for entry in mod.state_index(include_vanilla=False)] == [1]
+    assert True in mod._state_index_cache and False in mod._state_index_cache
+
+    with mod.transaction():
+        created = mod.create_state([3], owner="TST", cores=["TST"], name="New Bavaria")
+        assert created.id in mod._state_ids
+        assert created.id in mod.list_states()
+        assert mod._state_index_cache == {}
+
+        # Warm cache again, then split_state should also update _state_ids and clear cache.
+        mod.state_index(include_vanilla=True)
+        assert mod._state_index_cache != {}
+        split = mod.split_state(1, [2], name="Split Capital")
+        assert split.id in mod._state_ids
+        assert split.id in mod.list_states()
+        assert mod._state_index_cache == {}
+
+        # Warm cache again, then move_provinces should also clear cache.
+        mod.state_index(include_vanilla=True)
+        assert mod._state_index_cache != {}
+        mod.move_provinces([4], created.id, reassign_map_buildings=False)
+        assert mod._state_index_cache == {}
+
+    # Transaction rollback restores _state_ids cleanly.
+    assert mod._state_ids == [1]
+    assert mod.list_states() == [1]

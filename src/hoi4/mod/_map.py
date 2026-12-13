@@ -207,6 +207,8 @@ class MapLayer(StatesLayer, CatalogsLayer):
         snapshot = self._snapshot()
         try:
             self._states[new_id] = state
+            if new_id not in self._state_ids:
+                self._state_ids.append(new_id)
             self._state_source_paths[new_id] = target_path
             self._deleted_state_ids.discard(new_id)
             self._state_index_cache.clear()
@@ -220,6 +222,7 @@ class MapLayer(StatesLayer, CatalogsLayer):
                 reassign_map_buildings=reassign_map_buildings,
             )
             self.set_loc(f"STATE_{new_id}", name.strip(), path=loc_path)
+            self._state_index_cache.clear()
         except Exception:
             self._restore(snapshot)
             raise
@@ -985,6 +988,7 @@ class MapLayer(StatesLayer, CatalogsLayer):
             target.buildings = append_province_buildings(target.buildings, moved_blocks)
         self._dirty_states.add(target.id)
         self._dirty.add("states")
+        self._state_index_cache.clear()
 
         reassigned = 0
         if reassign_map_buildings:

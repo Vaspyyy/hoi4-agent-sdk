@@ -76,6 +76,18 @@ def _is_hidden(relative: Path, hidden_paths: tuple[Path, ...]) -> bool:
     return any(relative.is_relative_to(hidden) for hidden in hidden_paths)
 
 
+def _country_definition_relative(declared: str) -> Path | None:
+    """Resolve a tag-file target relative to ``common/``."""
+
+    cleaned = declared.replace("\\", "/").lstrip("/")
+    if not cleaned:
+        return None
+    relative = Path(cleaned)
+    if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+        return None
+    return Path("common") / relative
+
+
 def load_map_state_data(
     mod_root: Path,
     hoi4_install: Path | None = None,
@@ -161,10 +173,9 @@ def load_country_colors(
 
     result: dict[str, tuple[int, int, int]] = {}
     for tag, relative in tag_to_file.items():
-        filename = Path(relative.replace("\\", "/")).name
-        if not filename:
+        rel_path = _country_definition_relative(relative)
+        if rel_path is None:
             continue
-        rel_path = Path("common") / "countries" / filename
         mod_country = mod_root / rel_path
         country_path: Path | None = None
         if mod_country.is_file():
