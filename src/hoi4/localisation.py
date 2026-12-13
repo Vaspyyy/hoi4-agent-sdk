@@ -15,8 +15,30 @@ from ._disk_cache import DiskAnalysis, string_map
 from ._file_cache import cached_file_result
 from .textio import decode_text, read_text, write_text
 
-YML_ENTRY_RE = re.compile(r'^\s*([^:#\s]+)\s*:\s*(?:\d+\s*)?\s*"')
+YML_ENTRY_RE = re.compile(r'^\s*([^:#\s][^:\s]*)\s*:\s*(?:\d+\s*)?\s*"')
 _HEADER_RE = re.compile(r"^\s*l_([A-Za-z_]+)\s*:\s*(?:#.*)?$")
+_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+_VALID_LOC_KEY_RE = re.compile(r'^[^:#\s"\x00-\x1f][^:\s"\x00-\x1f]*$')
+
+
+def _split_lines(text: str, *, keepends: bool = False) -> list[str]:
+    """Split text strictly on CRLF, LF, or CR, matching ``hoi4.textio``."""
+    if not text:
+        return []
+    if keepends:
+        return _LINE_RE.findall(text)
+    return [line.rstrip("\r\n") for line in _LINE_RE.findall(text)]
+
+
+def _is_replace_loc_path(relative: Path) -> bool:
+    """Whether ``relative`` (below ``localisation/<language>``) is under ``replace/``."""
+    return "replace" in (part.lower() for part in relative.parts[:-1])
+
+
+def _localisation_sort_key(relative: Path) -> tuple[bool, str, str]:
+    """Sort normal files before ``replace/`` overrides, deterministically."""
+    posix = relative.as_posix()
+    return (_is_replace_loc_path(relative), posix.lower(), posix)
 
 #: Languages HOI4 loads, in the game's own folder/header spelling. Files live
 #: at ``localisation/<language>/*_l_<language>.yml`` with a ``l_<language>:``
@@ -55,7 +77,7 @@ def localisation_header_language(text: str) -> str | None:
     Only the first non-blank, non-comment line is considered, matching how
     HOI4 reads the header. ``None`` means that line is not a header.
     """
-    for line in text.lstrip("﻿").splitlines():
+    for line in _split_lines(text.lstrip("\ufeff")):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -88,6 +110,38 @@ def localisation_file_name(stem: str, language: str) -> str:
 
 def normalize_localization_key(key: str) -> str:
     return re.sub(r":\d+$", "", str(key).strip())
+
+
+def is_valid_localization_key(key: str) -> bool:
+    """Return whether ``key`` can round-trip cleanly as a HOI4 ``.yml`` key."""
+    if not isinstance(key, str) or any(ch in key for ch in ("\r", "\n", "\x00")):
+        return False
+    normalized = normalize_localization_key(key)
+    return bool(normalized) and _VALID_LOC_KEY_RE.fullmatch(normalized) is not None
+
+
+def require_localization_key(key: str) -> str:
+    """Validate and normalize a HOI4 localisation key for writing.
+
+    Keys must be representable on a single ``.yml`` line and readable back by
+    :data:`YML_ENTRY_RE`: non-empty, not starting with ``#``, and containing no
+    whitespace, colons (outside a trailing ``:<digits>`` version suffix),
+    double quotes, line breaks, or control characters.
+    """
+    if key is None:
+        raise TypeError("Localisation key cannot be None")
+    raw = str(key)
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError(
+            f"Invalid localisation key {key!r}: keys cannot contain line breaks or NUL characters"
+        )
+    normalized = normalize_localization_key(raw)
+    if not normalized or not _VALID_LOC_KEY_RE.fullmatch(normalized):
+        raise ValueError(
+            f"Invalid localisation key {key!r}: keys must be non-empty, cannot start with '#', "
+            "and cannot contain whitespace, ':', '\"', or control characters"
+        )
+    return normalized
 
 
 def _escape_localization_value(value: str) -> str:
@@ -149,7 +203,11 @@ def parse_localization_dir(
 
     if not loc_dir.exists():
         return {}, {}
-    return parse_localization_files(loc_dir.rglob("*.yml"), file_entries=file_entries)
+    files = sorted(
+        loc_dir.rglob("*.yml"),
+        key=lambda path: _localisation_sort_key(path.relative_to(loc_dir)),
+    )
+    return parse_localization_files(files, file_entries=file_entries)
 
 
 def parse_localization_files(
@@ -200,7 +258,7 @@ def localisation_keys_in(text: str) -> frozenset[str]:
     """
 
     found: set[str] = set()
-    for line in text.splitlines():
+    for line in _split_lines(text):
         match = YML_ENTRY_RE.match(line)
         if match is not None:
             found.add(normalize_localization_key(match.group(1)))
@@ -217,7 +275,7 @@ def _read_localization(path: Path) -> str:
 
 def _localization_entries(txt: str) -> dict[str, str]:
     out: dict[str, str] = {}
-    for line in txt.splitlines():
+    for line in _split_lines(txt):
         if not line or line.strip().startswith("#"):
             continue
         # Headers have no quoted value; l_-prefixed entry keys are valid.
@@ -238,12 +296,12 @@ def serialize_localization_file(
     *,
     language: str = DEFAULT_LOCALISATION_LANGUAGE,
 ) -> str:
+    validated = {require_localization_key(key): entries[key] for key in entries}
     if original:
-        return _patch_localization_text(entries, original)
+        return _patch_localization_text(validated, original)
     lines = [f"l_{normalize_localisation_language(language)}:"]
-    for key in sorted(entries):
-        normalized = normalize_localization_key(key)
-        lines.append(f' {normalized}:0 "{_escape_localization_value(entries[key])}"')
+    for key in sorted(validated):
+        lines.append(f' {key}:0 "{_escape_localization_value(validated[key])}"')
     lines.append("")
     return "\n".join(lines)
 
@@ -275,8 +333,8 @@ def _read_existing(path: Path) -> dict[str, str]:
 
 
 def _patch_localization_text(entries: dict[str, str], original: str) -> str:
-    desired = {normalize_localization_key(key): str(value) for key, value in entries.items()}
-    lines = original.splitlines(keepends=True)
+    desired = {require_localization_key(key): str(value) for key, value in entries.items()}
+    lines = _split_lines(original, keepends=True)
     occurrences: dict[str, list[int]] = {}
     matches: dict[int, re.Match[str]] = {}
     for index, line in enumerate(lines):
