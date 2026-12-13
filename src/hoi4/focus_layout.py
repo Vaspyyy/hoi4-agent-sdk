@@ -23,10 +23,18 @@ class FocusPositions:
             )
 
 
+def _is_int_coord(value: object) -> bool:
+    """Whether ``value`` is a plain integer coordinate (excluding ``bool``)."""
+
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def resolve_focus_positions(tree: FocusTree) -> FocusPositions:
     """Resolve local anchor chains iteratively; absent/shared anchors stay unknown."""
     result = FocusPositions()
-    focuses = {focus.id: focus for focus in tree.focuses}
+    focuses: dict[str, Focus] = {}
+    for focus in tree.focuses:
+        focuses.setdefault(focus.id, focus)
     for focus in tree.focuses:
         if focus.id in result.positions or focus.id in result.unresolved:
             continue
@@ -48,9 +56,21 @@ def resolve_focus_positions(tree: FocusTree) -> FocusPositions:
             indices[current] = len(chain)
             chain.append(current)
             node = focuses[current]
+            if not _is_int_coord(node.x) or not _is_int_coord(node.y):
+                reason = (
+                    f"focus '{current}' has non-integer coordinates "
+                    f"(x={node.x!r}, y={node.y!r})"
+                )
+                break
             if not node.relative_position_id:
                 result.positions[current] = (node.x, node.y)
                 chain.pop()
+                break
+            if not isinstance(node.relative_position_id, str):
+                reason = (
+                    f"focus '{current}' has non-string relative_position_id "
+                    f"{node.relative_position_id!r}"
+                )
                 break
             current = node.relative_position_id
         for focus_id in reversed(chain):
@@ -79,6 +99,7 @@ def _moves(value: str | None) -> bool:
 
 _COMMENT_RE = re.compile(r'("[^"\n]*")|#[^\n]*')
 _OPERATOR_RE = re.compile(r"\s*([={}<>])\s*")
+_INTEGER_RE = re.compile(r"[+-]?[0-9]+")
 
 
 def _condition(text: str) -> str:
@@ -331,7 +352,7 @@ def continuous_focus_position_issue(
     if tree.kind == "file" or not tree.continuous_focus_position or layout.unresolved:
         return ""
     raw_y = parse(tree.continuous_focus_position).root.scalar("y", fold=True)
-    if raw_y is None or not raw_y.lstrip("-").isdigit():
+    if raw_y is None or not _INTEGER_RE.fullmatch(raw_y):
         return ""
     max_y = max((pos[1] for pos in layout.positions.values()), default=0)
     min_y = (max_y + 1) * 100 + padding

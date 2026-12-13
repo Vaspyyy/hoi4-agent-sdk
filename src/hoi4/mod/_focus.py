@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import weakref
 from pathlib import Path
 from typing import Any, Unpack
 from collections.abc import Sequence
@@ -32,6 +33,35 @@ from ._shared import (
 
 # Tree-level fields of a real ``focus_tree``; a file container has none.
 _TREE_ONLY_FIELDS = frozenset({"default", "continuous_focus_position", "shared_focuses"})
+
+# Absolute coordinates placed by ``auto_layout_branch()``, keyed by object id
+# with a weakref so ``Focus.__dict__`` stays untouched and entries clear on GC.
+_AUTO_LAYOUT_POSITIONS: dict[int, tuple[weakref.ref[Focus], str, int, int]] = {}
+
+
+def _mark_auto_layout_position(focus: Focus, tree_id: str, x: int, y: int) -> None:
+    """Record absolute coordinates set by ``auto_layout_branch`` for ``tree_id``."""
+    key = id(focus)
+
+    def _cleanup(ref: weakref.ref[Focus], k: int = key) -> None:
+        entry = _AUTO_LAYOUT_POSITIONS.get(k)
+        if entry is not None and entry[0] is ref:
+            _AUTO_LAYOUT_POSITIONS.pop(k, None)
+
+    _AUTO_LAYOUT_POSITIONS[key] = (weakref.ref(focus, _cleanup), tree_id, x, y)
+
+
+def _consume_auto_layout_position(focus: Focus, tree_id: str) -> tuple[int, int] | None:
+    """Return and clear recorded auto-layout coordinates if ``focus`` still holds them."""
+    entry = _AUTO_LAYOUT_POSITIONS.pop(id(focus), None)
+    if entry is None:
+        return None
+    ref, recorded_tree_id, x, y = entry
+    if ref() is not focus or recorded_tree_id != tree_id:
+        return None
+    if focus.x != x or focus.y != y:
+        return None
+    return (x, y)
 
 
 def _require_focus_kind(tree: FocusTree, kind: str) -> None:
@@ -107,6 +137,34 @@ class FocusLayer(ContextLayer):
         """The mod's focus tree ``tree_id``, which an edit may change."""
         return self._mod_definition("focus_tree", self._focus_trees, tree_id)
 
+    def _focus_file_is_mod_owned(self, path: Path) -> bool:
+        """Whether ``path`` is already an existing or staged mod focus file."""
+        return (
+            path.exists()
+            or path in self._original_files
+            or any(tree.path == path for tree in self._focus_trees.values())
+        )
+
+    def _default_focus_file(self, tag: str) -> Path:
+        """The mod output file a new focus tree of ``tag`` goes to.
+
+        ``common/national_focus/<TAG>_focus.txt``, unless the game or a base
+        mod has a file of that name that the mod has neither on disk nor staged:
+        a new mod file there would replace the inherited file as a whole.
+        """
+        focus_dir = self.mod_root / "common" / "national_focus"
+        candidate = focus_dir / f"{tag}_focus.txt"
+        if self._focus_file_is_mod_owned(candidate):
+            return candidate
+        if not self._inherits_file(candidate.relative_to(self.mod_root)):
+            return candidate
+        candidate = focus_dir / f"{tag}_mod_focus.txt"
+        while not self._focus_file_is_mod_owned(candidate) and self._inherits_file(
+            candidate.relative_to(self.mod_root)
+        ):
+            candidate = candidate.with_name(f"{candidate.stem}_mod.txt")
+        return candidate
+
     def create_focus_tree(
         self, tree_id: str, tag: str, *, overwrite: bool = False
     ) -> FocusTree:
@@ -116,7 +174,9 @@ class FocusLayer(ContextLayer):
             The new tree.
 
         Raises:
-            AlreadyExistsError: The tree exists and ``overwrite`` is false.
+            AlreadyExistsError: The tree exists in the mod and ``overwrite`` is false.
+            ReadOnlyError: The tree is defined only by the game or a base mod
+                and ``overwrite`` is false.
             NotFoundError: A game install is configured and no one defines ``tag``.
         """
         tree_id = require_script_id(tree_id, label="focus tree ID")
@@ -128,18 +188,19 @@ class FocusLayer(ContextLayer):
                 hint="Use overwrite=True to replace it or update_focus_tree()/add_focus() "
                 "to patch it.",
             )
+        if existing is None and not overwrite:
+            self._refuse_inherited("focus_tree", tree_id)
         tag = self._require_country_reference(tag)
         path = (
             existing.path
             if existing is not None and existing.path is not None
-            else self.mod_root / "common" / "national_focus" / f"{tag}_focus.txt"
+            else self._default_focus_file(tag)
         )
         tree = FocusTree(id=tree_id, country_tag=tag, path=path, touched=True)
         self._focus_trees[tree_id] = tree
         # The loader has read this file if it is there; noted all the same,
         # like every target an edit names.
         self._note_target(path)
-        self._original_files.setdefault(path, "")
         self._dirty.add("focus")
         self._dirty_focus_trees.add(tree_id)
         return tree
@@ -152,7 +213,8 @@ class FocusLayer(ContextLayer):
 
         Raises:
             TypeError: A field name is unknown; nothing changed.
-            ValueError: The tree exists for another country.
+            ValueError: The tree exists for another country, or ``path`` escapes
+                the mod root.
         """
         kwargs: dict[str, Any] = dict(fields)
         existing = self.get_focus_tree(tree_id, include_vanilla=False, default=None)
@@ -173,8 +235,21 @@ class FocusLayer(ContextLayer):
                     "create a new tree instead."
                 )
             return self.update_focus_tree(tree_id, **kwargs) if kwargs else existing
-        tree = self.create_focus_tree(tree_id, tag)
-        return self.update_focus_tree(tree_id, **kwargs) if kwargs else tree
+        tree_id = require_script_id(tree_id, label="focus tree ID")
+        tag = self._require_country_reference(tag)
+        target_path = (
+            self._output_path(kwargs.pop("path"))
+            if "path" in kwargs
+            else self._default_focus_file(tag)
+        )
+        tree = FocusTree(id=tree_id, country_tag=tag, path=target_path, touched=True)
+        if kwargs:
+            _set_fields(tree, kwargs, allow_path=True, method="ensure_focus_tree")
+        self._focus_trees[tree_id] = tree
+        self._note_target(target_path)
+        self._dirty.add("focus")
+        self._dirty_focus_trees.add(tree_id)
+        return tree
 
     def delete_focus_tree(self, tree_id: str) -> None:
         """Stage the deletion of a focus tree.
@@ -248,6 +323,7 @@ class FocusLayer(ContextLayer):
         tree = self._mod_focus_tree(tree_id)
         _require_focus_kind(tree, focus.kind)
         _require_new_focus_ids(tree, [focus])
+        _AUTO_LAYOUT_POSITIONS.pop(id(focus), None)
         focus.touched = True
         tree.focuses.append(focus)
         tree.touched = True
@@ -459,25 +535,39 @@ class FocusLayer(ContextLayer):
 
         Raises:
             NotFoundError: The tree or the anchor focus does not exist.
+            ValueError: Focus positions needed for layout cannot be resolved.
         """
         tree = self.get_focus_tree(tree_id)
         anchor = self._require_focus(tree, anchor_focus_id) if anchor_focus_id else None
         if not focuses:
             return []
-        if x is None:
+        if x is None or y_start is None:
+            layout = resolve_focus_positions(tree)
             if anchor is not None:
-                x = anchor.x
+                if anchor.id not in layout.positions:
+                    layout.require_complete()
+                anchor_x, anchor_y = layout.positions[anchor.id]
+                if x is None:
+                    x = anchor_x
+                if y_start is None:
+                    y_start = anchor_y + spacing_y
             else:
-                x = max((focus.x for focus in tree.focuses), default=0) + 2
-        if y_start is None:
-            if anchor is not None:
-                y_start = anchor.y + spacing_y
-            else:
-                y_start = max((focus.y for focus in tree.focuses), default=-1) + spacing_y
+                if tree.focuses and not layout.positions:
+                    layout.require_complete()
+                if x is None:
+                    x = max((pos[0] for pos in layout.positions.values()), default=0) + 2
+                if y_start is None:
+                    y_start = (
+                        max((pos[1] for pos in layout.positions.values()), default=-1)
+                        + spacing_y
+                    )
+        assert x is not None and y_start is not None
         previous = anchor_focus_id
         for index, focus in enumerate(focuses):
             focus.x = x
             focus.y = y_start + index * spacing_y
+            focus.relative_position_id = ""
+            _mark_auto_layout_position(focus, tree_id, focus.x, focus.y)
             if chain_prerequisites and previous and not focus.prerequisites:
                 focus.prerequisites = [[previous]]
             previous = focus.id
@@ -510,10 +600,19 @@ class FocusLayer(ContextLayer):
         _require_focus_kind(tree, focus.kind)
         anchor = self._require_focus(tree, anchor_focus_id)
         _require_new_focus_ids(tree, [focus])
+        laid_out = _consume_auto_layout_position(focus, tree_id)
         if add_prerequisite and not focus.prerequisites:
             focus.prerequisites = [[anchor_focus_id]]
         if relative_position and not focus.relative_position_id:
-            focus.relative_position_id = anchor_focus_id
+            if laid_out is not None:
+                layout = resolve_focus_positions(tree)
+                anchor_pos = layout.positions.get(anchor_focus_id)
+                if anchor_pos is not None:
+                    focus.x = laid_out[0] - anchor_pos[0]
+                    focus.y = laid_out[1] - anchor_pos[1]
+                    focus.relative_position_id = anchor_focus_id
+            else:
+                focus.relative_position_id = anchor_focus_id
         focus.touched = True
         tree.focuses.insert(tree.focuses.index(anchor) + 1, focus)
         self._dirty.add("focus")
@@ -549,8 +648,6 @@ class FocusLayer(ContextLayer):
         for focus in focuses:
             if chain_prerequisites and not focus.prerequisites:
                 focus.prerequisites = [[previous]]
-            if not focus.relative_position_id:
-                focus.relative_position_id = previous
             self.insert_focus_after(tree_id, previous, focus, add_prerequisite=False)
             previous = focus.id
         return focuses
@@ -664,8 +761,17 @@ class FocusLayer(ContextLayer):
         target_state = (
             state_id or context.get("capital") or (context.get("states") or [{}])[0].get("id") or 1
         )
-        y_base = max((focus.y for focus in current), default=-1) + 1
-        x_base = 0 if not current else max(focus.x for focus in current) + 2
+        if anchor_focus_id:
+            x_base, y_base = 0, 1
+        elif existing is not None and current:
+            layout = resolve_focus_positions(existing)
+            if layout.positions:
+                x_base = max(pos[0] for pos in layout.positions.values()) + 2
+                y_base = max(pos[1] for pos in layout.positions.values()) + 1
+            else:
+                x_base, y_base = 0, 0
+        else:
+            x_base, y_base = 0, 0
         prefix = tag
         focuses = [
             Focus(
