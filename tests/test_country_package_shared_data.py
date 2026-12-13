@@ -178,43 +178,57 @@ def reference_disconnected(
     minimum_land_provinces: int,
     allowed_state_ids: set[int],
 ) -> tuple[TerritoryComponent, ...]:
-    """``find_country_territory_components`` as it was, after reading the map."""
+    """Province-level reference implementation for ``find_country_territory_components``."""
 
     owned_states = {state.id: state for state in states if state.owner == country_tag}
     if capital_state_id not in owned_states:
         return ()
-    province_to_state: dict[int, int] = {}
+    province_states: dict[int, set[int]] = {}
     state_land_provinces: dict[int, set[int]] = {}
     for state_id, state in owned_states.items():
         owned_land = {province_id for province_id in state.provinces if province_id in land}
         state_land_provinces[state_id] = owned_land
         for province_id in owned_land:
-            province_to_state[province_id] = state_id
-    state_graph: dict[int, set[int]] = {state_id: set() for state_id in owned_states}
-    for province_id, neighbours in graph.items():
-        left_state = province_to_state.get(province_id)
-        if left_state is None:
-            continue
-        for neighbour in neighbours:
-            right_state = province_to_state.get(neighbour)
-            if right_state is None or right_state == left_state:
-                continue
-            state_graph[left_state].add(right_state)
-            state_graph[right_state].add(left_state)
+            province_states.setdefault(province_id, set()).add(state_id)
+    owned_provinces = set(province_states)
+    owned_graph = {
+        province_id: graph.get(province_id, set()) & owned_provinces
+        for province_id in owned_provinces
+    }
+    components = _connected_components(owned_graph)
+    capital_state = owned_states[capital_state_id]
+    capital_land = state_land_provinces[capital_state_id]
+    capital_component: set[int] | None = None
+    if capital_land:
+        order: dict[int, int] = {}
+        for position, province_id in enumerate(capital_state.provinces):
+            if province_id in capital_land:
+                order.setdefault(province_id, position)
+        matching = [component for component in components if component & capital_land]
+        if matching:
+            capital_component = min(
+                matching,
+                key=lambda comp: (
+                    -len(comp & capital_land),
+                    min(order[province_id] for province_id in comp & capital_land),
+                ),
+            )
     result: list[TerritoryComponent] = []
-    for state_ids in _connected_components(state_graph):
-        province_ids = sorted(
-            {p for state_id in state_ids for p in state_land_provinces.get(state_id, ())}
-        )
-        if capital_state_id in state_ids or len(province_ids) < minimum_land_provinces:
+    for component in components:
+        if component is capital_component or len(component) < minimum_land_provinces:
             continue
-        if set(state_ids) <= allowed_state_ids:
+        state_ids = {
+            state_id
+            for province_id in component
+            for state_id in province_states[province_id]
+        }
+        if state_ids <= allowed_state_ids:
             continue
         result.append(
             TerritoryComponent(
                 state_ids=tuple(sorted(state_ids)),
-                province_ids=tuple(province_ids),
-                land_province_count=len(province_ids),
+                province_ids=tuple(sorted(component)),
+                land_province_count=len(component),
             )
         )
     return tuple(sorted(result, key=lambda c: (c.state_ids, c.province_ids)))

@@ -157,7 +157,7 @@ class MapLayer(StatesLayer, CatalogsLayer):
         if not re.fullmatch(r"[A-Za-z0-9_]+", state_category or ""):
             raise ValueError(f"Invalid state_category {state_category!r}")
         manpower_text = str(manpower).strip()
-        if not manpower_text.isdigit():
+        if not (manpower_text.isascii() and manpower_text.isdigit()):
             raise ValueError(f"manpower must be a non-negative integer, got {manpower!r}")
         province_list = self._normalize_province_ids(provinces)
         effective_ids = set(self._effective_state_provinces()[0])
@@ -207,6 +207,8 @@ class MapLayer(StatesLayer, CatalogsLayer):
         snapshot = self._snapshot()
         try:
             self._states[new_id] = state
+            if new_id not in self._state_ids:
+                self._state_ids.append(new_id)
             self._state_source_paths[new_id] = target_path
             self._deleted_state_ids.discard(new_id)
             self._state_index_cache.clear()
@@ -220,6 +222,7 @@ class MapLayer(StatesLayer, CatalogsLayer):
                 reassign_map_buildings=reassign_map_buildings,
             )
             self.set_loc(f"STATE_{new_id}", name.strip(), path=loc_path)
+            self._state_index_cache.clear()
         except Exception:
             self._restore(snapshot)
             raise
@@ -595,9 +598,12 @@ class MapLayer(StatesLayer, CatalogsLayer):
         ):
             raise ValueError(f"Railway level must be 1-{MAX_RAILWAY_LEVEL}, got {level!r}")
         text, matches = self._match_railways(railway)
+        updated = text
         for item in matches:
-            text = set_railway_level_text(text, item.index, level)
-        self._queue_map_text(RAILWAYS_FILE, text)
+            updated = set_railway_level_text(updated, item.index, level)
+        if updated == text:
+            return
+        self._queue_map_text(RAILWAYS_FILE, updated)
 
     def list_map_buildings(self, state_id: int | None = None) -> list[MapBuilding]:
         """Return the building positions of the effective ``map/buildings.txt``, in file order.
@@ -763,6 +769,8 @@ class MapLayer(StatesLayer, CatalogsLayer):
         return self._keep_source(source, read_text(source))
 
     def _queue_map_text(self, relative: str, text: str) -> None:
+        if relative not in self._map_file_updates and text == self._map_text(relative):
+            return
         # The map file this edit replaces, as it is now.
         self._note_target(resolve_mod_output_path(self.mod_root, relative))
         self._map_file_updates[relative] = text
@@ -891,7 +899,7 @@ class MapLayer(StatesLayer, CatalogsLayer):
         state_provinces = self._effective_state_provinces()[0]
         owners: dict[int, list[int]] = {}
         for state_id, members in state_provinces.items():
-            for province in members:
+            for province in dict.fromkeys(members):
                 owners.setdefault(province, []).append(state_id)
         plan: dict[int, list[int]] = {}
         for province in provinces:
@@ -957,8 +965,10 @@ class MapLayer(StatesLayer, CatalogsLayer):
             kept_buildings, blocks = split_province_buildings(source.buildings, moving)
             if blocks:
                 source.buildings = kept_buildings
-                moved_blocks.extend(blocks.values())
-                moved_building_provinces.extend(blocks)
+                moved_blocks.extend(block for _, block in blocks)
+                for province_id, _ in blocks:
+                    if province_id not in moved_building_provinces:
+                        moved_building_provinces.append(province_id)
             dated = dated_history_province_references(source.history, moving)
             if dated:
                 report_warnings.append(
@@ -978,6 +988,7 @@ class MapLayer(StatesLayer, CatalogsLayer):
             target.buildings = append_province_buildings(target.buildings, moved_blocks)
         self._dirty_states.add(target.id)
         self._dirty.add("states")
+        self._state_index_cache.clear()
 
         reassigned = 0
         if reassign_map_buildings:

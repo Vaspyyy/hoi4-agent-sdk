@@ -9,6 +9,7 @@ lists inside state files) are edited at token level within the relevant block.
 
 from __future__ import annotations
 
+import math
 import re
 import textwrap
 from itertools import pairwise
@@ -30,9 +31,13 @@ BUILDINGS_FILE = "map/buildings.txt"
 STRATEGIC_REGIONS_DIR = "map/strategicregions"
 
 MAX_RAILWAY_LEVEL = 5
-_DATE_KEY_RE = re.compile(r"^\d+\.\d+\.\d+$")
-_BUILDING_STATE_RE = re.compile(r"^(﻿?[ \t]*)(\d+)([ \t]*;)")
-_RAILWAY_LEVEL_RE = re.compile(r"^(﻿?[ \t]*)(\d+)")
+_DATE_KEY_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+_BUILDING_STATE_RE = re.compile(r"^(﻿?[ \t]*)([0-9]+)([ \t]*;)")
+_RAILWAY_LEVEL_RE = re.compile(r"^(﻿?[ \t]*)([0-9]+)")
+
+
+def _is_ascii_digits(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit()
 
 
 @dataclass(frozen=True)
@@ -135,7 +140,7 @@ def parse_supply_nodes(text: str) -> list[tuple[int, int]]:
     result: list[tuple[int, int]] = []
     for index, line in enumerate(split_lines(text)):
         tokens = _line_content(line).split()
-        if len(tokens) >= 2 and tokens[0].isdigit() and tokens[1].isdigit():
+        if len(tokens) >= 2 and _is_ascii_digits(tokens[0]) and _is_ascii_digits(tokens[1]):
             result.append((index, int(tokens[1])))
     return result
 
@@ -162,7 +167,7 @@ def parse_railways(text: str) -> tuple[list[Railway], list[int]]:
         if not content:
             continue
         tokens = content.split()
-        if not all(token.isdigit() for token in tokens) or len(tokens) < 2:
+        if not all(_is_ascii_digits(token) for token in tokens) or len(tokens) < 2:
             malformed.append(index)
             continue
         level, count = int(tokens[0]), int(tokens[1])
@@ -201,20 +206,30 @@ def parse_map_buildings(text: str) -> tuple[list[MapBuilding], list[int]]:
             malformed.append(index)
             continue
         try:
-            buildings.append(
-                MapBuilding(
-                    state_id=int(fields[0]),
-                    building=fields[1],
-                    x=float(fields[2]),
-                    y=float(fields[3]),
-                    z=float(fields[4]),
-                    rotation=float(fields[5]),
-                    adjacent_sea_province=int(fields[6]),
-                    index=index,
-                )
-            )
+            state_id = int(fields[0])
+            x = float(fields[2])
+            y = float(fields[3])
+            z = float(fields[4])
+            rotation = float(fields[5])
+            adjacent_sea_province = int(fields[6])
         except ValueError:
             malformed.append(index)
+            continue
+        if not all(math.isfinite(value) for value in (x, y, z, rotation)):
+            malformed.append(index)
+            continue
+        buildings.append(
+            MapBuilding(
+                state_id=state_id,
+                building=fields[1],
+                x=x,
+                y=y,
+                z=z,
+                rotation=rotation,
+                adjacent_sea_province=adjacent_sea_province,
+                index=index,
+            )
+        )
     return buildings, malformed
 
 
@@ -250,12 +265,16 @@ def _int_atoms(body: str) -> list[Scalar]:
 
     return [
         item for item in parse(body).root.values()
-        if not item.quoted and item.value.isdigit()
+        if not item.quoted and _is_ascii_digits(item.value)
     ]
 
 
 def _block_ints(block: Block) -> list[int]:
-    return [int(item.value) for item in block.values() if not item.quoted and item.value.isdigit()]
+    return [
+        int(item.value)
+        for item in block.values()
+        if not item.quoted and _is_ascii_digits(item.value)
+    ]
 
 
 def list_ints(body: str) -> list[int]:
@@ -281,7 +300,7 @@ def remove_list_tokens(body: str, values: Iterable[int]) -> str:
         removed = (
             type(item) is Scalar
             and not item.quoted
-            and item.value.isdigit()
+            and _is_ascii_digits(item.value)
             and int(item.value) in targets
         )
         if not removed:
@@ -389,23 +408,25 @@ def join_victory_points(existing: str, extra: str) -> str:
 def split_province_buildings(
     buildings: str,
     provinces: Iterable[int],
-) -> tuple[str, dict[int, str]]:
+) -> tuple[str, list[tuple[int, str]]]:
     """Remove ``<province> = { ... }`` blocks for ``provinces``.
 
-    Returns the remaining (dedented) buildings body and the removed blocks,
-    each as dedented source text.
+    Returns the remaining (dedented) buildings body and the removed
+    ``(province_id, block_text)`` pairs in their original source order,
+    each block as dedented source text.
     """
 
     targets = set(provinces)
-    moved: dict[int, str] = {}
+    moved: list[tuple[int, str]] = []
     result = buildings
     spans = top_level_assignments(buildings)
     for span in reversed(spans):
-        if not span.is_block or not span.key.isdigit() or int(span.key) not in targets:
+        if not span.is_block or not _is_ascii_digits(span.key) or int(span.key) not in targets:
             continue
-        moved[int(span.key)] = _dedent_assignment(buildings, span)
+        moved.append((int(span.key), _dedent_assignment(buildings, span)))
         result = replace_assignment(result, span, None)
-    return textwrap.dedent(result).strip(), dict(sorted(moved.items()))
+    moved.reverse()
+    return textwrap.dedent(result).strip(), moved
 
 
 def _dedent_assignment(text: str, span: AssignmentSpan) -> str:
@@ -442,7 +463,7 @@ def dated_history_province_references(history: str, provinces: Iterable[int]) ->
             inner_body = body[inner.body_start : inner.body_end]
             if inner.key == "buildings":
                 for item in top_level_assignments(inner_body):
-                    if item.key.isdigit() and int(item.key) in targets:
+                    if _is_ascii_digits(item.key) and int(item.key) in targets:
                         found.add(int(item.key))
             elif inner.key == "victory_points":
                 values = list_ints(inner_body)
@@ -470,7 +491,7 @@ def _region_spans(text: str) -> list[tuple[AssignmentSpan, int | None]]:
         for inner in top_level_assignments(body):
             if inner.key == "id" and not inner.is_block:
                 raw = _unquote(body[inner.value_start : inner.value_end])
-                if raw.isdigit():
+                if _is_ascii_digits(raw):
                     region_id = int(raw)
                 break
         result.append((span, region_id))
@@ -637,7 +658,7 @@ def validate_map_consistency(
 
     province_states: dict[int, list[int]] = {}
     for state_id, provinces in sorted(state_provinces.items()):
-        for province in provinces:
+        for province in dict.fromkeys(provinces):
             province_states.setdefault(province, []).append(state_id)
     for province, owners in sorted(province_states.items()):
         if len(owners) > 1:
@@ -723,7 +744,7 @@ def validate_map_consistency(
                         file_path=region.path,
                     )
                 )
-            for province in region.provinces:
+            for province in dict.fromkeys(region.provinces):
                 province_regions.setdefault(province, []).append(region.id)
         for province, region_ids in sorted(province_regions.items()):
             if len(region_ids) > 1:

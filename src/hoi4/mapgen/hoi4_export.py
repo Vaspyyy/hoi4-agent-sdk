@@ -122,7 +122,9 @@ def _integer_id(value: object) -> int:
         return value
     if isinstance(value, float):
         return int(value)
-    digits = "".join(character for character in str(value) if character.isdigit())
+    digits = "".join(
+        character for character in str(value) if character.isascii() and character.isdigit()
+    )
     if not digits:
         raise ValueError(f"ID has no numeric component: {value!r}")
     return int(digits)
@@ -385,15 +387,60 @@ def export_strategic_regions(
     return result
 
 
+def _water_province_ids(province_data: list[dict[str, Any]] | None) -> set[int]:
+    if not province_data:
+        return set()
+    return {
+        _integer_id(item["province_id"])
+        for item in province_data
+        if item.get("province_type") in {"ocean", "sea", "lake"}
+    }
+
+
+def _territory_center_province(
+    territory: dict[str, Any], water_ids: set[int]
+) -> int | None:
+    for value in territory.get("province_ids", []):
+        province_id = _integer_id(value)
+        if province_id not in water_ids:
+            return province_id
+    return None
+
+
+def _coastal_sea_neighbors(
+    province_data: list[dict[str, Any]],
+    adjacencies: set[tuple[int, int]],
+) -> dict[int, int]:
+    sea_ids = {
+        _integer_id(item["province_id"])
+        for item in province_data
+        if item.get("province_type") in {"ocean", "sea"}
+    }
+    land_ids = {
+        _integer_id(item["province_id"])
+        for item in province_data
+        if item.get("province_type", "land") == "land"
+    }
+    neighbors: dict[int, int] = {}
+    for first, second in sorted(adjacencies):
+        if first in land_ids and second in sea_ids:
+            neighbors.setdefault(first, second)
+        elif second in land_ids and first in sea_ids:
+            neighbors.setdefault(second, first)
+    return neighbors
+
+
 def export_states(
     territory_data: list[dict[str, Any]],
     mod_root: str | Path,
     coastal: set[int] | None = None,
+    province_data: list[dict[str, Any]] | None = None,
 ) -> list[Path]:
     """Write a valid state for every generated land territory."""
     state_dir = Path(mod_root) / "history" / "states"
     state_dir.mkdir(parents=True, exist_ok=True)
     coastal = coastal or set()
+    water_ids = _water_province_ids(province_data)
     written: list[Path] = []
     categories = (
         (300, "megalopolis"),
@@ -415,8 +462,9 @@ def export_states(
         category = next(name for threshold, name in categories if len(provinces) >= threshold)
         province_list = " ".join(str(value) for value in sorted(provinces))
         history: list[str] = []
-        if provinces:
-            history.append(f"\t\tvictory_points = {{ {provinces[0]} 1 }}")
+        center = _territory_center_province(territory, water_ids)
+        if center is not None:
+            history.append(f"\t\tvictory_points = {{ {center} 1 }}")
         history.append("\t\tbuildings = {")
         history.append(f"\t\t\tinfrastructure = {min(5, len(provinces) // 8)}")
         for province_id in provinces:
@@ -452,16 +500,20 @@ def export_buildings_txt(
     territory_data: list[dict[str, Any]],
     path: str | Path,
     coastal: set[int] | None = None,
+    adjacent_sea: dict[int, int] | None = None,
 ) -> None:
     coastal = coastal or set()
+    adjacent_sea = adjacent_sea or {}
+    water_ids = _water_province_ids(province_data)
     province_to_state: dict[int, int] = {}
     capitals: set[int] = set()
     for territory in territory_data:
         if territory.get("territory_type", "land") in {"ocean", "sea", "lake"}:
             continue
         province_ids = [int(value) for value in territory.get("province_ids", [])]
-        if province_ids:
-            capitals.add(province_ids[0])
+        center = _territory_center_province(territory, water_ids)
+        if center is not None:
+            capitals.add(center)
         for province_id in province_ids:
             province_to_state[province_id] = int(territory["territory_id"])
     lines: list[str] = []
@@ -474,11 +526,12 @@ def export_buildings_txt(
             continue
         x, y = float(province.get("x", 0)), float(province.get("y", 0))
         if province_id in capitals:
-            lines.append(f"{state_id};arms_factory;{x:.2f};10.00;{y:.2f};0.00;{province_id}")
-            lines.append(f"{state_id};industrial_complex;{x:.2f};10.00;{y:.2f};0.00;{province_id}")
+            lines.append(f"{state_id};arms_factory;{x:.2f};10.00;{y:.2f};0.00;0")
+            lines.append(f"{state_id};industrial_complex;{x:.2f};10.00;{y:.2f};0.00;0")
         if province_id in coastal:
-            lines.append(f"{state_id};naval_base_spawn;{x:.2f};10.00;{y:.2f};0.00;{province_id}")
-            lines.append(f"{state_id};coastal_bunker;{x:.2f};10.00;{y:.2f};0.00;{province_id}")
+            sea_province = adjacent_sea.get(province_id, 0)
+            lines.append(f"{state_id};naval_base_spawn;{x:.2f};10.00;{y:.2f};0.00;{sea_province}")
+            lines.append(f"{state_id};coastal_bunker;{x:.2f};10.00;{y:.2f};0.00;0")
     _write(path, "\n".join(lines) + ("\n" if lines else ""))
 
 
@@ -487,12 +540,12 @@ def export_supply_nodes(
     territory_data: list[dict[str, Any]],
     path: str | Path,
 ) -> None:
-    del province_data
+    water_ids = _water_province_ids(province_data)
     centers = sorted(
-        int(territory["province_ids"][0])
+        center
         for territory in territory_data
-        if territory.get("province_ids")
-        and territory.get("territory_type", "land") not in {"ocean", "sea", "lake"}
+        if territory.get("territory_type", "land") not in {"ocean", "sea", "lake"}
+        and (center := _territory_center_province(territory, water_ids)) is not None
     )
     _write(path, "".join(f"1 {province_id}\n" for province_id in centers))
 
@@ -546,10 +599,12 @@ def export_railways_txt(
             continue
         territory_id = int(territory["territory_id"])
         province_ids = [int(value) for value in territory.get("province_ids", [])]
-        if province_ids:
-            centers[territory_id] = province_ids[0]
+        center = _territory_center_province(territory, water)
+        if center is not None:
+            centers[territory_id] = center
         for province_id in province_ids:
-            province_to_territory[province_id] = territory_id
+            if province_id not in water:
+                province_to_territory[province_id] = territory_id
     territory_pairs = {
         tuple(sorted((province_to_territory[a], province_to_territory[b])))
         for a, b in adjacencies
@@ -646,6 +701,11 @@ def _export_localisation(
         f' STRATEGICREGION_{item["territory_id"]}:0 "Region {item["territory_id"]}"'
         for item in territory_data
     ]
+    land_territories = [
+        item
+        for item in territory_data
+        if item.get("territory_type", "land") not in {"ocean", "sea", "lake"}
+    ]
     _write(
         localisation_dir / "generated_provinces_l_english.yml",
         "\n".join(province_lines) + "\n",
@@ -656,6 +716,21 @@ def _export_localisation(
         "\n".join(region_lines) + "\n",
         bom=True,
     )
+    if land_territories:
+        state_lines = ["l_english:"] + [
+            f' STATE_{item["territory_id"]}:0 "State {item["territory_id"]}"'
+            for item in land_territories
+        ]
+        _write(
+            localisation_dir / "generated_states_l_english.yml",
+            "\n".join(state_lines) + "\n",
+            bom=True,
+        )
+        _write(
+            localisation_dir / "generated_supply_areas_l_english.yml",
+            'l_english:\n SUPPLYAREA_1:0 "Supply Area 1"\n',
+            bom=True,
+        )
 
 
 def _write_map_text_files(
@@ -696,7 +771,10 @@ def _write_map_text_files(
     _write(map_dir / "weatherpositions.txt", weather)
     export_railways_txt(map_dir / "railways.txt", province_data, territory_data, adjacencies)
     export_supply_nodes(province_data, territory_data, map_dir / "supply_nodes.txt")
-    export_buildings_txt(province_data, territory_data, map_dir / "buildings.txt", coastal)
+    adjacent_sea = _coastal_sea_neighbors(province_data, adjacencies)
+    export_buildings_txt(
+        province_data, territory_data, map_dir / "buildings.txt", coastal, adjacent_sea
+    )
     _write(map_dir / "unitstacks.txt", "")
     _write(map_dir / "colors.txt", "color = { 86 124 27 }\n")
     _write(map_dir / "cities.txt", 'types_source = "map/cities.bmp"\n')
@@ -855,7 +933,7 @@ def export_all_map_files(
         progress.advance()
         check_cancelled(cancel_fn)
 
-        states = export_states(territories, root, coastal)
+        states = export_states(territories, root, coastal, provinces)
         progress.advance()
         check_cancelled(cancel_fn)
 
