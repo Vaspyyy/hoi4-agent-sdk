@@ -613,3 +613,74 @@ def test_375_moving_into_existing_file_and_inline_opening_statement(tmp_path: Pa
     assert _indent_of(moved, "modifier = {") == 3
     assert _indent_of(moved, "stability_factor = 0.1") == 4
     assert not parse(moved).problems
+
+
+# ── #338: create_idea / ensure_idea / create_dynamic_modifier reject None ──
+
+
+@pytest.mark.parametrize(
+    ("method", "field", "call"),
+    [
+        (
+            "create_idea",
+            "icon",
+            lambda mod: mod.create_idea("zz_i10", icon=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_idea",
+            "category",
+            lambda mod: mod.create_idea("zz_i11", category=None),  # type: ignore[arg-type]
+        ),
+        (
+            "ensure_idea",
+            "icon",
+            lambda mod: mod.ensure_idea("zz_i12", icon=None),  # type: ignore[arg-type]
+        ),
+        (
+            "ensure_idea",
+            "category",
+            lambda mod: mod.ensure_idea("zz_i13", category=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_dynamic_modifier",
+            "icon",
+            lambda mod: mod.create_dynamic_modifier("zz_dm1", icon=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_dynamic_modifier",
+            "enable",
+            lambda mod: mod.create_dynamic_modifier("zz_dm2", enable=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_dynamic_modifier",
+            "remove_trigger",
+            lambda mod: mod.create_dynamic_modifier("zz_dm3", remove_trigger=None),  # type: ignore[arg-type]
+        ),
+    ],
+)
+def test_338_idea_and_dynamic_modifier_creators_reject_none_before_mutation(
+    tmp_path: Path, method: str, field: str, call
+) -> None:
+    mod = Mod(tmp_path)
+    with pytest.raises(TypeError, match=rf"{method}\(\): {field} cannot be None"):
+        call(mod)
+    assert mod.preview() == ""
+    assert mod.list_ideas() == []
+    assert mod.list_dynamic_modifiers() == []
+
+
+def test_338_idea_and_dynamic_modifier_creators_allow_nullable_and_unset_defaults(
+    tmp_path: Path,
+) -> None:
+    mod = Mod(tmp_path)
+    idea = mod.create_idea("zz_ok", modifier=None, removal_cost=None, path=None)
+    assert idea.modifier == {}
+    assert idea.removal_cost is None
+    ensured = mod.ensure_idea("zz_ok2", modifier=None, removal_cost=None, path=None)
+    assert ensured.modifier == {}
+    dm = mod.create_dynamic_modifier(
+        "zz_dm_ok", modifier=None, attacker_modifier=None, path=None
+    )
+    assert dm.modifier == {}
+    assert dm.attacker_modifier is None
+    mod.save(require_changes=True)

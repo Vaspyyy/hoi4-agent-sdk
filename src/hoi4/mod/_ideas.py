@@ -23,6 +23,7 @@ from ._shared import MISSING, _D, _Missing
 from ._shared import (
     _check_field_names,
     _check_fields,
+    _check_model_lists,
     _create_arguments,
     _set_fields,
 )
@@ -142,6 +143,7 @@ class IdeasLayer(CountriesLayer):
                 outside the mod.
         """
         idea_id = require_script_id(idea_id, label="idea ID")
+        _check_model_lists("create_idea", Idea, {"icon": icon, "category": category})
         existing = self._ideas.get(idea_id)
         if existing is not None and not overwrite:
             raise AlreadyExistsError(
@@ -196,6 +198,11 @@ class IdeasLayer(CountriesLayer):
             return self.update_idea(idea_id, merge_modifier=merge_modifier, **kwargs)
         _check_field_names(
             "ensure_idea", kwargs, _create_arguments(self.create_idea, skip={"idea_id"})
+        )
+        _check_model_lists(
+            "ensure_idea",
+            Idea,
+            {key: value for key, value in kwargs.items() if key != "modifier"},
         )
         return self.create_idea(idea_id, **kwargs)
 

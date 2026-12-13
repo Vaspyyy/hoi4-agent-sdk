@@ -22,6 +22,7 @@ from ._core import CoreLayer
 from ._shared import MISSING, _D, _Missing
 from ._shared import (
     _check_fields,
+    _check_model_lists,
     _set_fields,
 )
 
@@ -86,6 +87,11 @@ class DynamicModifiersLayer(CoreLayer):
         modifier_id = require_script_id(
             modifier_id,
             label="dynamic modifier ID",
+        )
+        _check_model_lists(
+            "create_dynamic_modifier",
+            DynamicModifier,
+            {"icon": icon, "enable": enable, "remove_trigger": remove_trigger},
         )
         existing = self._dynamic_modifiers.get(modifier_id)
         if existing is not None and not overwrite:
