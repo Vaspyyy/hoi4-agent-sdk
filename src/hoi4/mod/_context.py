@@ -6,15 +6,16 @@ import copy
 import dataclasses
 import os
 from heapq import nlargest
+from pathlib import Path
 from typing import Any
 from collections.abc import Sequence
 
-from ..focus import load_focus_trees
+from .._disk_cache import NAMES_ON_DISK
 from ..idea_icons import (
     IDEA_SPRITE_PREFIX,
     normalize_idea_icon,
 )
-from ..ideas import read_ideas_file
+from ..localisation import DEFAULT_LOCALISATION_LANGUAGE
 from ..map_topology import (
     ProvinceOwnership,
     TerritoryComponent,
@@ -26,16 +27,68 @@ from ..paths import (
     require_country_tag,
 )
 from ..states import (
-    read_state,
+    build_state_index,
 )
-from ..textio import read_text
+from ..syntax import parse
 from ..types import (
+    FocusTree,
+    Idea,
     State,
 )
 from ..errors import not_found
-from ._catalogs import CatalogsLayer
+from ._catalogs import CatalogsLayer, _idea_ids
 from ._shared import MISSING, _D, _Missing
 from ._states import StatesLayer
+
+
+def _state_tags(text: str) -> frozenset[str]:
+    """Owner and core tags of one state file, as ``read_state()`` reads them."""
+
+    state_block = next(
+        (
+            item.block
+            for item in parse(text).root.assignments("state")
+            if item.op == "=" and item.block is not None
+        ),
+        None,
+    )
+    if state_block is None:
+        return frozenset()
+    history = state_block.block("history")
+    if history is None:
+        return frozenset()
+    tags: set[str] = set()
+    owner = history.scalar("owner")
+    if owner:
+        tags.add(owner.upper())
+    for item in history.assignments("add_core_of"):
+        if item.scalar:
+            tags.add(item.scalar.upper())
+    return frozenset(tags)
+
+
+def _focus_tree_tags(text: str) -> frozenset[str]:
+    """Country tags selected by ``focus_tree`` blocks of a focus file."""
+
+    tags: set[str] = set()
+    for item in parse(text).root.assignments("focus_tree"):
+        if item.op != "=" or item.block is None:
+            continue
+        selector = item.block.block("country")
+        if selector is None:
+            continue
+        found = [
+            (entry.start, entry.scalar)
+            for entry, _ in selector.walk()
+            if entry.name in ("tag", "original_tag")
+            and entry.scalar is not None
+            and len(entry.scalar) == 3
+            and entry.scalar.isalnum()
+            and entry.scalar.isupper()
+        ]
+        if found:
+            tags.add(min(found)[1])
+    return frozenset(tags)
 
 COMMON_FOCUS_ICONS: tuple[str, ...] = (
     "GFX_goal_generic_construct_civ_factory",
@@ -91,7 +144,28 @@ class ContextLayer(StatesLayer, CatalogsLayer):
             if default is not MISSING:
                 return default
             raise not_found("country", tag, self._country_tag_candidates(), plural="countries")
-        if not copy_states and not self._dirty and tag in self._country_context_cache:
+        states_dir = self.mod_root / "history" / "states"
+        stamp = states_dir.stat().st_mtime_ns if states_dir.is_dir() else None
+        if stamp != self._writable_state_directory_stamp:
+            paths = {
+                entry["id"]: Path(entry["path"])
+                for entry in build_state_index(states_dir)
+            }
+            self._state_source_paths = {
+                sid: path
+                for sid, path in self._state_source_paths.items()
+                if not path.is_relative_to(states_dir)
+            }
+            self._state_source_paths.update(paths)
+            self._writable_state_directory_stamp = stamp
+            self._reload_on_discard.add("states")
+            self._country_context_cache.clear()
+        if (
+            not copy_states
+            and not self._dirty
+            and not self._reload_on_discard
+            and tag in self._country_context_cache
+        ):
             return copy.deepcopy(self._country_context_cache[tag])
         country = self.get_country(tag)
         context: dict[str, Any] = {
@@ -108,78 +182,179 @@ class ContextLayer(StatesLayer, CatalogsLayer):
             "focus_trees": [],
         }
 
-        for base in reversed(self._data_views()):
-            for state_path in base.glob("history/states", "*.txt").values():
+        for state_id in sorted(self._known_state_ids()):
+            state = self._states.get(state_id)
+            if state is None:
+                source = self._state_source_paths.get(state_id)
+                if source is not None and not source.exists():
+                    source = None
+                if source is None and self._base_content is not None:
+                    source = self._inherited_state_paths().get(state_id)
+                if source is None:
+                    continue
                 try:
-                    state_text = read_text(state_path)
-                except Exception:
+                    tags = self._cached_result(
+                        "state_tags", source, _state_tags, NAMES_ON_DISK
+                    )
+                except (OSError, ValueError):
                     continue
-                if (
-                    f"owner = {tag}" not in state_text
-                    and f"add_core_of = {tag}" not in state_text
-                ):
+                if tag not in tags:
                     continue
                 try:
-                    state = read_state(state_path, text=state_text)
-                except Exception:
+                    state = self.get_state(state_id)
+                except (KeyError, OSError, ValueError):
                     continue
-                if state.owner == tag or tag in state.cores:
-                    if copy_states:
-                        try:
-                            state = self.get_state(state.id)
-                            if self._materialize_state_override(state):
-                                self._dirty.add("states")
-                                self._dirty_states.add(state.id)
-                        except KeyError:
-                            pass
-                    context["states"].append(dataclasses.asdict(state))
+            if (state.owner or "").upper() != tag and not any(
+                core.upper() == tag for core in state.cores
+            ):
+                continue
+            if copy_states and self._materialize_state_override(state):
+                self._dirty.add("states")
+                self._dirty_states.add(state.id)
+            context["states"].append(dataclasses.asdict(state))
 
+        idea_stems = {tag.lower(), f"{tag.lower()}_ideas"}
+        if country.name:
+            name_lower = country.name.lower()
+            idea_stems.add(name_lower)
+            idea_stems.add(name_lower.replace(" ", "_"))
+        if country.definition_path is not None:
+            definition_lower = country.definition_path.stem.lower()
+            idea_stems.add(definition_lower)
+            idea_stems.add(definition_lower.replace(" ", "_"))
+        tag_prefix = f"{tag}_"
+        default_idea_file = self._cached_idea_file.get(tag)
+        default_idea_resolved = (
+            default_idea_file.resolve(strict=False)
+            if default_idea_file is not None
+            else None
+        )
+        ideas_by_id: dict[str, dict[str, Any]] = {}
+        if self._base_content is not None:
+            inherited_idea_files: list[tuple[Path, Path]] = []
             for ideas_dir in ("common/ideas", "common/national_ideas"):
-                names = [f"{tag}.txt"]
-                if country.name:
-                    names.append(f"{country.name.lower().replace(' ', '_')}.txt")
-                for name in names:
-                    path = base.file(f"{ideas_dir}/{name}")
-                    if path is None:
-                        continue
+                for relative, source in self._base_content.glob(ideas_dir, "*.txt").items():
+                    if not self._mod_hides_inherited(relative):
+                        inherited_idea_files.append((relative, source))
+            inherited_idea_files.sort(key=lambda item: -self._inherited_layer(item[1]))
+            for relative, source in inherited_idea_files:
+                self._inherited_relatives.setdefault(source, relative)
+                if not self._inherited_file_visible(source):
+                    continue
+                matches_file = source.stem.lower() in idea_stems
+                if not matches_file:
                     try:
-                        ideas, _ = read_ideas_file(path)
-                    except Exception:
-                        continue
-                    for idea in ideas:
-                        context["ideas"].append(dataclasses.asdict(idea))
-
-            for path in base.glob("common/national_focus", "*.txt").values():
-                try:
-                    raw_focus_text = read_text(path)
-                except Exception:
-                    continue
-                if tag not in raw_focus_text:
-                    continue  # cheap skip: the tag is not mentioned at all
-                try:
-                    trees = load_focus_trees(path, text=raw_focus_text)
-                except Exception:
-                    continue
-                for tree in trees:
-                    if tree.country_tag == tag:
-                        context["focus_trees"].append(
-                            {
-                                "id": tree.id,
-                                "path": str(path),
-                                "focus_ids": [focus.id for focus in tree.focuses],
-                            }
+                        ids = self._cached_result(
+                            "idea_ids", source, _idea_ids, NAMES_ON_DISK
                         )
+                    except (OSError, ValueError):
+                        continue
+                    if not any(idea_id.startswith(tag_prefix) for idea_id in ids):
+                        continue
+                models: list[Idea] = self._inherited_file_models("idea", source)
+                for idea in models:
+                    if not matches_file and not idea.id.startswith(tag_prefix):
+                        continue
+                    own_idea = self._ideas.get(idea.id)
+                    if own_idea is not None:
+                        ideas_by_id[idea.id] = dataclasses.asdict(own_idea)
+                    else:
+                        ideas_by_id.setdefault(idea.id, dataclasses.asdict(idea))
+        for idea in self._ideas.values():
+            matches_mod_file = idea.path is not None and (
+                idea.path.stem.lower() in idea_stems
+                or (
+                    default_idea_resolved is not None
+                    and idea.path.resolve(strict=False) == default_idea_resolved
+                )
+            )
+            if idea.id.startswith(tag_prefix) or matches_mod_file:
+                ideas_by_id[idea.id] = dataclasses.asdict(idea)
+        context["ideas"] = list(ideas_by_id.values())
 
-        for key, value in self._loc_entries.items():
-            if key == tag or key.startswith(f"{tag}_"):
-                context["localization"][key] = value
+        focus_trees_by_id: dict[str, dict[str, Any]] = {}
+        if self._base_content is not None:
+            inherited_focus_files: list[tuple[Path, Path]] = []
+            for relative, source in self._base_content.glob(
+                "common/national_focus", "*.txt"
+            ).items():
+                if not self._mod_hides_inherited(relative):
+                    inherited_focus_files.append((relative, source))
+            inherited_focus_files.sort(key=lambda item: -self._inherited_layer(item[1]))
+            for relative, source in inherited_focus_files:
+                self._inherited_relatives.setdefault(source, relative)
+                if not self._inherited_file_visible(source):
+                    continue
+                try:
+                    tree_tags = self._cached_result(
+                        "focus_tree_tags", source, _focus_tree_tags, NAMES_ON_DISK
+                    )
+                except (OSError, ValueError):
+                    continue
+                if tag not in tree_tags:
+                    continue
+                trees: list[FocusTree] = self._inherited_file_models("focus_tree", source)
+                for tree in trees:
+                    if (
+                        tree.kind == "file"
+                        or tree.country_tag != tag
+                        or tree.id in self._focus_trees
+                    ):
+                        continue
+                    focus_trees_by_id.setdefault(
+                        tree.id,
+                        {
+                            "id": tree.id,
+                            "path": str(source),
+                            "focus_ids": [focus.id for focus in tree.focuses],
+                        },
+                    )
+        for tree in self._focus_trees.values():
+            if tree.kind != "file" and tree.country_tag == tag:
+                focus_trees_by_id[tree.id] = {
+                    "id": tree.id,
+                    "path": str(tree.path) if tree.path else "",
+                    "focus_ids": [focus.id for focus in tree.focuses],
+                }
+        context["focus_trees"] = list(focus_trees_by_id.values())
 
-        # Deduplicate repeated vanilla/mod fallback entries by stable IDs.
-        context["states"] = list({state["id"]: state for state in context["states"]}.values())
-        context["ideas"] = list({idea["id"]: idea for idea in context["ideas"]}.values())
-        if not copy_states and not self._dirty:
+        for table in (
+            self._english_game_loc(),
+            self._loc_entries,
+        ):
+            for key, value in table.items():
+                if key == tag or key.startswith(tag_prefix):
+                    context["localization"][key] = value
+
+        if not copy_states and not self._dirty and not self._reload_on_discard:
             self._country_context_cache[tag] = copy.deepcopy(context)
         return context
+
+    def _english_game_loc(self) -> dict[str, str]:
+        """The game's English localisation entries, sharing ``_game_loc_entries``."""
+        if self._content_layers is not None or self.hoi4_install is None:
+            return {}
+        cached = self._game_loc_entries.get(DEFAULT_LOCALISATION_LANGUAGE)
+        if cached is not None:
+            return cached
+        files = [
+            (relative, path)
+            for relative, path in self.content_files(
+                Path("localisation") / DEFAULT_LOCALISATION_LANGUAGE
+            ).items()
+            if path.suffix.lower() == ".yml" and not self._in_mod_root(path)
+        ]
+        files.sort(
+            key=lambda item: "replace" in (part.lower() for part in Path(item[0]).parts[2:-1])
+        )
+        cached = {}
+        for _, path in files:
+            try:
+                cached.update(self._localisation_file_entries(path))
+            except (OSError, ValueError):
+                continue
+        self._game_loc_entries[DEFAULT_LOCALISATION_LANGUAGE] = cached
+        return cached
 
     def copy_country_states_to_mod(self, tag: str) -> list[State]:
         """Queue overrides of the game's state files of every state ``tag`` owns or cores.
