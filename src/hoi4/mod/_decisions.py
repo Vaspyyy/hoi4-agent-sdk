@@ -28,6 +28,7 @@ from ._shared import (
     _check_field_names,
     _typed_dict_keys,
     _check_fields,
+    _check_model_lists,
     _create_arguments,
     _join_script_parts,
     _set_fields,
@@ -271,6 +272,11 @@ class DecisionsLayer(LocalisationLayer):
                 the mod.
         """
         category_id = require_script_id(category_id, label="decision category ID")
+        _check_model_lists(
+            "create_decision_category",
+            DecisionCategory,
+            {"icon": icon, "allowed": allowed, "visible": visible},
+        )
         existing = self._decision_categories.get(category_id)
         if existing is not None and not overwrite:
             raise AlreadyExistsError(
@@ -374,6 +380,7 @@ class DecisionsLayer(LocalisationLayer):
             kwargs,
             _create_arguments(self.create_decision_category, skip={"category_id"}),
         )
+        _check_model_lists("ensure_decision_category", DecisionCategory, kwargs)
         return self.create_decision_category(category_id, **kwargs)
 
     def update_decision_category(self, category_id: str, **fields: Unpack[DecisionCategoryFields]) -> DecisionCategory:
@@ -681,6 +688,34 @@ class DecisionsLayer(LocalisationLayer):
         """
         category_id = require_script_id(category_id, label="decision category ID")
         decision_id = self._require_new_decision_id(decision_id, overwrite=overwrite)
+        _check_model_lists(
+            "create_decision",
+            Decision,
+            {
+                "icon": icon,
+                "available": available,
+                "visible": visible,
+                "complete_effect": complete_effect,
+                "remove_effect": remove_effect,
+                "ai_will_do": ai_will_do,
+                "activation": activation,
+                "timeout_effect": timeout_effect,
+                "cancel_trigger": cancel_trigger,
+                "cancel_effect": cancel_effect,
+                "target_trigger": target_trigger,
+                "targets": targets,
+                "target_array": target_array,
+                "target_root_trigger": target_root_trigger,
+                "on_map_mode": on_map_mode,
+                "allowed": allowed,
+                "war_with_on_remove": war_with_on_remove,
+                "custom_cost_trigger": custom_cost_trigger,
+                "custom_cost_text": custom_cost_text,
+                "modifier": modifier,
+                "remove_trigger": remove_trigger,
+                "highlight_states": highlight_states,
+            },
+        )
         existing = self._decisions.get(decision_id)
         # Check every value before the first change: a call that raises
         # leaves nothing staged.
@@ -880,6 +915,7 @@ class DecisionsLayer(LocalisationLayer):
             kwargs,
             _create_arguments(self.create_decision, skip={"category_id", "decision_id"}),
         )
+        _check_model_lists("ensure_decision", Decision, kwargs)
         return self.create_decision(category_id, decision_id, **kwargs)
 
     def update_decision(self, decision_id: str, **fields: Unpack[DecisionFields]) -> Decision:
@@ -983,6 +1019,16 @@ class DecisionsLayer(LocalisationLayer):
         """
         if not steps:
             raise ValueError("create_decision_chain() requires at least one step")
+        if icon is None:
+            raise TypeError(
+                "create_decision_chain(): icon cannot be None. Pass an empty value of the "
+                "field's own type to clear it."
+            )
+        if category_icon is None:
+            raise TypeError(
+                "create_decision_chain(): category_icon cannot be None. Pass an empty value of the "
+                "field's own type to clear it."
+            )
 
         # Work out and check every step before the first change, so a call
         # that raises leaves nothing staged.
@@ -1185,6 +1231,18 @@ class DecisionsLayer(LocalisationLayer):
         _check_field_names(
             "create_targeted_decision", kwargs, _typed_dict_keys(TargetedDecisionOptions)
         )
+        _check_model_lists(
+            "create_targeted_decision",
+            Decision,
+            {
+                **kwargs,
+                "target_trigger": target_trigger,
+                "targets": targets,
+                "target_array": target_array,
+                "target_root_trigger": target_root_trigger,
+                "on_map_mode": on_map_mode,
+            },
+        )
         normalized_targets = _decision_targets(targets)
         if not (
             target_trigger.strip()
@@ -1248,6 +1306,16 @@ class DecisionsLayer(LocalisationLayer):
         # The decision is checked before the category changes, so a call
         # that raises leaves nothing staged.
         self._require_new_decision_id(decision_id, overwrite=overwrite)
+        if effect is None:
+            raise TypeError(
+                "create_recovery_decision(): effect cannot be None. Pass an empty value of the "
+                "field's own type to clear it."
+            )
+        _check_model_lists(
+            "create_recovery_decision",
+            Decision,
+            {"icon": icon, "visible": visible, "available": available},
+        )
         if path is not None:
             self._validate_decision_content_path(path)
         self._category_for_new_decisions(category_id, path=path)

@@ -1,6 +1,6 @@
 """Regression tests for decisions subsystem issues.
 
-Covers: #104, #131, #151, #162, #250, #270, #285, #300, #334, #369, #377, #401, #405.
+Covers: #104, #131, #151, #162, #250, #270, #285, #290, #300, #334, #338, #369, #377, #401, #405.
 """
 
 from __future__ import annotations
@@ -12,6 +12,13 @@ from pathlib import Path
 import pytest
 
 from hoi4 import AlreadyExistsError, Mod, NotFoundError, ReadOnlyError
+from hoi4.decisions import (
+    load_decision_categories_file,
+    load_decisions_file,
+    serialize_decision,
+    serialize_decision_categories_file,
+    serialize_decisions_file,
+)
 from hoi4.types import Decision
 
 
@@ -807,3 +814,220 @@ def test_decision_content_path_in_categories_dir_is_rejected_for_inherited_categ
     assert mod.get_decision("van_rec", default=None) is None
     assert mod.get_decision_category("new_recovery_cat", default=None) is None
     assert mod.preview() == ""
+
+
+# ── Issue #290: serializing/moving loaded decisions keeps single-level indent ──
+
+
+def test_290_serialize_loaded_decision_and_category_do_not_double_indent(
+    tmp_path: Path,
+) -> None:
+    dec_path = _write(
+        tmp_path,
+        "common/decisions/a.txt",
+        "my_cat = {\n"
+        "\tmy_dec = {\n"
+        "\t\ticon = generic\n"
+        "\t\tcomplete_effect = {\n"
+        "\t\t\tadd_pp = 1\n"
+        "\t\t}\n"
+        "\t}\n"
+        "}\n",
+    )
+    loaded_categories = load_decisions_file(dec_path)
+    dec_lines = serialize_decision(loaded_categories[0].decisions[0]).splitlines()
+    assert dec_lines == [
+        "\tmy_dec = {",
+        "\t\ticon = generic",
+        "\t\tcomplete_effect = {",
+        "\t\t\tadd_pp = 1",
+        "\t\t}",
+        "\t}",
+    ]
+
+    rendered_file = serialize_decisions_file(loaded_categories).splitlines()
+    assert "\tmy_dec = {" in rendered_file
+    assert "\t\ticon = generic" in rendered_file
+    assert "\t\tcomplete_effect = {" in rendered_file
+    assert "\t\t\tadd_pp = 1" in rendered_file
+    assert all(line == line.rstrip(" \t") for line in rendered_file)
+
+    cat_def_path = _write(
+        tmp_path,
+        "common/decisions/categories/a.txt",
+        "my_cat = {\n"
+        "\ticon = generic\n"
+        "\tvisible = {\n"
+        "\t\talways = yes\n"
+        "\t}\n"
+        "}\n",
+    )
+    cat_def_lines = serialize_decision_categories_file(
+        load_decision_categories_file(cat_def_path)
+    ).splitlines()
+    assert cat_def_lines == [
+        "my_cat = {",
+        "\ticon = generic",
+        "\tvisible = {",
+        "\t\talways = yes",
+        "\t}",
+        "}",
+    ]
+
+
+def test_290_moving_loaded_decision_category_preserves_indentation(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        "common/decisions/a.txt",
+        "my_cat = {\n"
+        "\tmy_dec = {\n"
+        "\t\ticon = generic\n"
+        "\t\tcomplete_effect = {\n"
+        "\t\t\tadd_pp = 1\n"
+        "\t\t}\n"
+        "\t}\n"
+        "}\n",
+    )
+    mod = Mod(tmp_path)
+    mod.update_decision_category("my_cat", path="common/decisions/b.txt")
+    mod.save(require_changes=True)
+
+    saved_lines = (tmp_path / "common/decisions/b.txt").read_text(encoding="utf-8").splitlines()
+    assert "\tmy_dec = {" in saved_lines
+    assert "\t\ticon = generic" in saved_lines
+    assert "\t\tcomplete_effect = {" in saved_lines
+    assert "\t\t\tadd_pp = 1" in saved_lines
+    assert all(line == line.rstrip(" \t") for line in saved_lines)
+
+
+# ── Issue #338: decision creators and ensure_* reject None on non-nullable fields ──
+
+
+@pytest.mark.parametrize(
+    ("method", "field", "call"),
+    [
+        (
+            "create_decision_category",
+            "icon",
+            lambda mod: mod.create_decision_category("zz_c10", icon=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_decision_category",
+            "allowed",
+            lambda mod: mod.create_decision_category("zz_c11", allowed=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_decision_category",
+            "visible",
+            lambda mod: mod.create_decision_category("zz_c12", visible=None),  # type: ignore[arg-type]
+        ),
+        (
+            "ensure_decision_category",
+            "icon",
+            lambda mod: mod.ensure_decision_category("zz_c13", icon=None),  # type: ignore[arg-type]
+        ),
+        (
+            "ensure_decision_category",
+            "visible",
+            lambda mod: mod.ensure_decision_category("zz_c14", visible=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_decision",
+            "icon",
+            lambda mod: mod.create_decision("zz_cat", "zz_d10", icon=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_decision",
+            "complete_effect",
+            lambda mod: mod.create_decision("zz_cat", "zz_d11", complete_effect=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_decision",
+            "targets",
+            lambda mod: mod.create_decision("zz_cat", "zz_d12", targets=None),  # type: ignore[arg-type]
+        ),
+        (
+            "ensure_decision",
+            "icon",
+            lambda mod: mod.ensure_decision("zz_cat", "zz_d13", icon=None),  # type: ignore[arg-type]
+        ),
+        (
+            "ensure_decision",
+            "available",
+            lambda mod: mod.ensure_decision("zz_cat", "zz_d14", available=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_targeted_decision",
+            "target_trigger",
+            lambda mod: mod.create_targeted_decision(
+                "zz_cat", "zz_d15", target_trigger=None, state_target=True  # type: ignore[arg-type]
+            ),
+        ),
+        (
+            "create_targeted_decision",
+            "targets",
+            lambda mod: mod.create_targeted_decision(
+                "zz_cat", "zz_d16", targets=None, state_target=True  # type: ignore[arg-type]
+            ),
+        ),
+        (
+            "create_recovery_decision",
+            "icon",
+            lambda mod: mod.create_recovery_decision(
+                "zz_new_rec_cat", "zz_d17", effect="add_pp = 1", icon=None  # type: ignore[arg-type]
+            ),
+        ),
+        (
+            "create_recovery_decision",
+            "effect",
+            lambda mod: mod.create_recovery_decision(
+                "zz_new_rec_cat", "zz_d18", effect=None  # type: ignore[arg-type]
+            ),
+        ),
+        (
+            "create_decision_chain",
+            "icon",
+            lambda mod: mod.create_decision_chain(
+                "zz_new_chain_cat", ["zz_step_1"], icon=None  # type: ignore[arg-type]
+            ),
+        ),
+        (
+            "create_decision_chain",
+            "category_icon",
+            lambda mod: mod.create_decision_chain(
+                "zz_new_chain_cat", ["zz_step_1"], category_icon=None  # type: ignore[arg-type]
+            ),
+        ),
+    ],
+)
+def test_338_decision_creators_reject_none_for_non_nullable_fields(
+    tmp_path: Path, method: str, field: str, call
+) -> None:
+    mod = Mod(tmp_path)
+    mod.create_decision_category("zz_cat", icon="generic_crisis")
+    mod.save(require_changes=True)
+
+    reloaded = Mod(tmp_path)
+    with pytest.raises(TypeError, match=rf"{method}\(\): {field} cannot be None"):
+        call(reloaded)
+    assert reloaded.preview() == ""
+    assert reloaded.list_decision_categories() == ["zz_cat"]
+    assert reloaded.list_decisions() == []
+
+
+def test_338_decision_creators_allow_nullable_fields(tmp_path: Path) -> None:
+    mod = Mod(tmp_path)
+    mod.ensure_decision_category("zz_cat", path=None, category_path=None)  # type: ignore[arg-type]
+    dec = mod.ensure_decision(
+        "zz_cat",
+        "zz_dec",
+        cost=None,
+        days_remove=None,
+        fire_only_once=None,
+        priority=None,
+    )
+    assert dec.cost is None
+    assert dec.fire_only_once is None
+    mod.save(require_changes=True)
