@@ -493,11 +493,11 @@ def scan_mod_descriptors(
 
     if isinstance(allowed_roots, (str, bytes, os.PathLike)):
         raise ValueError("allowed_roots must be a sequence of directory paths")
+    if max_descriptor_bytes <= 0:
+        raise ValueError("max_descriptor_bytes must be positive")
     root = Path(user_mods_dir).expanduser().resolve(strict=False)
     if not root.is_dir():
         return ModDiscoveryResult((), ())
-    if max_descriptor_bytes <= 0:
-        raise ValueError("max_descriptor_bytes must be positive")
 
     permitted_roots = (
         root,

@@ -2,7 +2,7 @@
 
 Covers issues:
 #69, #106, #121, #128, #155, #156, #166, #169, #184, #197, #204, #209, #210,
-#214, #254, #259, #282, #287, #307, #335, #337, #343, #344, #387, #395, #398.
+#214, #254, #259, #282, #287, #307, #335, #337, #343, #344, #387, #389, #395, #398.
 """
 
 from __future__ import annotations
@@ -994,3 +994,25 @@ def test_validate_does_not_read_stale_disk_content_when_another_edit_has_syntax_
     )
     # Sanity check that parse_pdx is exercised on valid descriptor output too.
     assert parse_pdx('name = "ok"\n').get_value("name") == "ok"
+
+
+# ── Issue #389: Non-positive max_descriptor_bytes rejected even for missing dir ──
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_issue_389_scan_mod_descriptors_validates_limit_before_missing_dir(
+    tmp_path: Path, limit: int
+) -> None:
+    existing = tmp_path / "mods"
+    existing.mkdir()
+    with pytest.raises(ValueError, match="max_descriptor_bytes"):
+        scan_mod_descriptors(existing, max_descriptor_bytes=limit)
+
+    missing = tmp_path / "missing-mods"
+    with pytest.raises(ValueError, match="max_descriptor_bytes"):
+        scan_mod_descriptors(missing, max_descriptor_bytes=limit)
+
+    not_a_dir = tmp_path / "not-a-dir.txt"
+    not_a_dir.write_text("file", encoding="utf-8")
+    with pytest.raises(ValueError, match="max_descriptor_bytes"):
+        scan_mod_descriptors(not_a_dir, max_descriptor_bytes=limit)
