@@ -335,6 +335,8 @@ def _decision_category_definition_path(
     """
 
     resolved = resolve_mod_output_path(mod_root, decision_path)
+    if resolved.is_dir():
+        raise IsADirectoryError(f"Output path is a directory: {decision_path}")
     decisions_root = mod_root / "common" / "decisions"
     if resolved.parent == decisions_root / "categories":
         raise ValueError(

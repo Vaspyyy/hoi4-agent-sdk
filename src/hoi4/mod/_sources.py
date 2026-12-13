@@ -12,6 +12,11 @@ from ..characters import (
     Character,
 )
 from ..decisions import category_files, category_in_file
+from ..localisation import (
+    DEFAULT_LOCALISATION_LANGUAGE,
+    _localization_entries,
+    localisation_language_for_path,
+)
 from ..patching import (
     block_bodies_equivalent,
     set_block,
@@ -201,12 +206,19 @@ class SourcesLayer(LocalisationLayer):
         return grouped
 
     def _group_loc_by_file(self, dirty_only: bool = False) -> dict[Path, dict[str, str]]:
-        tables: list[tuple[Path, dict[str, str], dict[str, Path], set[str]]] = [
-            (self.default_loc_file, self._loc_entries, self._loc_sources, self._dirty_loc_keys)
+        tables: list[tuple[str, Path, dict[str, str], dict[str, Path], set[str]]] = [
+            (
+                DEFAULT_LOCALISATION_LANGUAGE,
+                self.default_loc_file,
+                self._loc_entries,
+                self._loc_sources,
+                self._dirty_loc_keys,
+            )
         ]
         for language in sorted(self._loaded_loc_languages):
             tables.append(
                 (
+                    language,
                     self._default_loc_file_for(language),
                     self._foreign_loc_entries.get(language, {}),
                     self._foreign_loc_sources.get(language, {}),
@@ -215,13 +227,17 @@ class SourcesLayer(LocalisationLayer):
             )
         dirty_files: set[Path] = set(self._dirty_loc_files) if dirty_only else set()
         if dirty_only:
-            for default_file, _, sources, dirty_keys in tables:
+            for _, default_file, _, sources, dirty_keys in tables:
                 for key in dirty_keys:
                     source = sources.get(key, default_file)
                     dirty_files.add(source)
 
         file_entries: dict[Path, dict[str, str]] = {path: {} for path in dirty_files}
-        for default_file, entries, sources, _ in tables:
+        table_by_language = {
+            language: (entries, dirty_keys)
+            for language, _, entries, _, dirty_keys in tables
+        }
+        for _, default_file, entries, sources, _ in tables:
             for key, value in entries.items():
                 source = sources.get(key, default_file)
                 if dirty_only and source not in dirty_files:
@@ -229,6 +245,29 @@ class SourcesLayer(LocalisationLayer):
                 if source not in file_entries:
                     file_entries[source] = {}
                 file_entries[source][key] = value
+
+        # Keep untouched keys defined on disk in a dirty file even when another
+        # file of the same language wins those keys in the effective table.
+        for source, grouped in file_entries.items():
+            original = self._original_files.get(source, "")
+            if not original:
+                continue
+            language = (
+                localisation_language_for_path(source.relative_to(self.mod_root))
+                if source.is_relative_to(self.mod_root)
+                else None
+            ) or DEFAULT_LOCALISATION_LANGUAGE
+            lang_table = table_by_language.get(language)
+            if lang_table is None:
+                continue
+            entries, dirty_keys = lang_table
+            for orig_key, orig_value in _localization_entries(original).items():
+                if (
+                    orig_key not in grouped
+                    and orig_key in entries
+                    and orig_key not in dirty_keys
+                ):
+                    grouped[orig_key] = orig_value
         return file_entries
 
     def _group_events_by_file(

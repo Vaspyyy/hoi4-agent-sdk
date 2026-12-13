@@ -37,6 +37,7 @@ from ..oob import (
     OOBReference,
     load_oob_file,
 )
+from ..script_references import event_key
 from ..states import (
     build_state_index,
     state_header_of,
@@ -72,6 +73,23 @@ _COUNTRY_LOC_ON_DISK: DiskAnalysis[dict[str, dict[str, str]]] = DiskAnalysis(
 
 class _DuplicateIdentifierError(LoadError):
     pass
+
+
+def _sorted_txt_files(directory: Path, *, exclude: Path | None = None) -> list[Path]:
+    """Every ``.txt`` file below ``directory``, top level first and sorted."""
+
+    files = [
+        path
+        for path in directory.rglob("*.txt")
+        if path.is_file() and (exclude is None or not path.is_relative_to(exclude))
+    ]
+    files.sort(
+        key=lambda path: (
+            len(path.relative_to(directory).parts),
+            path.relative_to(directory).as_posix(),
+        )
+    )
+    return files
 
 
 class LoadingLayer(CountriesLayer):
@@ -182,9 +200,11 @@ class LoadingLayer(CountriesLayer):
         from ..countries import _build_loc_cache, country_loc_entries
 
         mod_view = FolderView(self.mod_root)
-        for view in (mod_view, self._base_content):
-            if view is not None:
-                self._country_tag_mappings[view] = tag_file_mapping(view)
+        self._country_tag_mappings[mod_view] = tag_file_mapping(mod_view)
+        if self._base_content is not None:
+            self._country_tag_mappings[self._base_content] = (
+                self._inherited_country_tag_mapping()
+            )
         for view in (self._base_content, mod_view):
             if view is None:
                 continue
@@ -286,24 +306,20 @@ class LoadingLayer(CountriesLayer):
             return
         # Each file is read and parsed once, for its header and to find out
         # whether it is well formed.
-        broken: dict[Path, str] = {}
-
         def header(path: Path) -> tuple[int, str, str | None] | None:
-            text = self._read_source(path)
-            document = parse(text)
-            if document.problems:
-                broken[path] = text
+            try:
+                text = self._read_source(path)
+                document = parse(text)
+                if document.problems:
+                    require_well_formed(text)
+            except Exception as error:
+                self._record_load_error("state", path, error)
+                return None
             return state_header_of(document.root)
 
         for entry in build_state_index(states_dir, header=header):
             state_id = entry["id"]
             path = Path(entry["path"])
-            if path in broken:
-                try:
-                    require_well_formed(broken[path])
-                except Exception as error:
-                    self._record_load_error("state", path, error)
-                    continue
             first_path = self._state_source_paths.get(state_id)
             if first_path is not None:
                 self._record_duplicate_identifier(
@@ -317,7 +333,7 @@ class LoadingLayer(CountriesLayer):
         directory = self.mod_root / "common" / "characters"
         if not directory.is_dir():
             return
-        for path in sorted(directory.glob("*.txt")):
+        for path in _sorted_txt_files(directory):
             try:
                 text, _ = self._read_well_formed(path)
                 for character in load_characters_file(path, text=text):
@@ -371,7 +387,7 @@ class LoadingLayer(CountriesLayer):
         focus_dir = self.mod_root / "common" / "national_focus"
         if not focus_dir.exists():
             return
-        for f in sorted(focus_dir.glob("*.txt")):
+        for f in _sorted_txt_files(focus_dir):
             try:
                 text, document = self._read_well_formed(f)
                 self._keep_source(f, text)
@@ -414,21 +430,24 @@ class LoadingLayer(CountriesLayer):
         events_dir = self.mod_root / "events"
         if not events_dir.exists():
             return
-        for f in sorted(events_dir.glob("*.txt")):
+        seen_keys: dict[str, Path] = {}
+        for f in _sorted_txt_files(events_dir):
             try:
                 text, document = self._read_well_formed(f)
                 namespace, events = load_events_file(f, document=document)
                 self._event_file_namespaces[f] = namespace
                 for event in events:
-                    existing = self._events.get(event.id)
-                    if existing is not None:
+                    folded = event_key(event.id)
+                    first_path = seen_keys.get(folded)
+                    if first_path is not None:
                         self._record_duplicate_identifier(
                             "event",
                             event.id,
-                            existing.path or f,
+                            first_path,
                             event.path or f,
                         )
                         continue
+                    seen_keys[folded] = event.path or f
                     self._events[event.id] = event
                     self._event_namespaces[event.id] = namespace
                 self._original_files[f] = self._keep_source(f, text)
@@ -442,7 +461,7 @@ class LoadingLayer(CountriesLayer):
         on_actions_dir = self.mod_root / "common" / "on_actions"
         if not on_actions_dir.exists():
             return
-        for f in sorted(on_actions_dir.glob("*.txt")):
+        for f in _sorted_txt_files(on_actions_dir):
             try:
                 text, document = self._read_well_formed(f)
                 for action in load_on_actions_file(f, document=document):
@@ -489,7 +508,7 @@ class LoadingLayer(CountriesLayer):
         # category's blocks from every file (and from repeated blocks in one
         # file) into one category, so a later file adds to it.
         content_categories: dict[str, DecisionCategory] = {}
-        for f in sorted(decisions_dir.glob("*.txt")):
+        for f in _sorted_txt_files(decisions_dir, exclude=categories_dir):
             try:
                 text, _ = self._read_well_formed(f)
                 # A category reopened later in the same file is one category:
@@ -560,7 +579,7 @@ class LoadingLayer(CountriesLayer):
         for ideas_dir in dirs:
             if not ideas_dir.exists():
                 continue
-            for f in sorted(ideas_dir.glob("*.txt")):
+            for f in _sorted_txt_files(ideas_dir):
                 try:
                     text, document = self._read_well_formed(f)
                     self._keep_source(f, text)
@@ -602,7 +621,7 @@ class LoadingLayer(CountriesLayer):
         directory = self.mod_root / "common" / "ideologies"
         if not directory.is_dir():
             return
-        for path in sorted(directory.glob("*.txt")):
+        for path in _sorted_txt_files(directory):
             try:
                 text, document = self._read_well_formed(path)
                 self._keep_source(path, text)
@@ -627,7 +646,7 @@ class LoadingLayer(CountriesLayer):
         directory = self.mod_root / "common" / "dynamic_modifiers"
         if not directory.is_dir():
             return
-        for path in sorted(directory.glob("*.txt")):
+        for path in _sorted_txt_files(directory):
             try:
                 text, document = self._read_well_formed(path)
                 self._original_files[path] = self._keep_source(path, text)
@@ -655,7 +674,7 @@ class LoadingLayer(CountriesLayer):
         if not directory.is_dir():
             return
         sources: dict[str, Path] = {}
-        for path in sorted(directory.glob("*.txt")):
+        for path in _sorted_txt_files(directory):
             try:
                 text, _ = self._read_well_formed(path)
                 for bookmark in load_bookmarks_file(path, text=text):
@@ -677,7 +696,7 @@ class LoadingLayer(CountriesLayer):
         ideas_dir = self.mod_root / "common" / "ideas"
         if not ideas_dir.exists():
             return
-        for f in ideas_dir.glob("*.txt"):
+        for f in _sorted_txt_files(ideas_dir):
             stem = f.stem.lower()
             for tag, country in self._countries.items():
                 name_lower = country.name.lower()
