@@ -2,7 +2,7 @@
 
 Covers issues:
 #101, #141, #146, #147, #174, #185, #201, #237, #238, #262, #268, #269,
-#308, #323, #324, #372, #378, #379.
+#290, #308, #323, #324, #372, #378, #379.
 """
 
 from __future__ import annotations
@@ -20,7 +20,11 @@ from hoi4 import (
     CountryLeaderRole,
     Mod,
 )
-from hoi4.characters import load_characters_file, serialize_characters_file
+from hoi4.characters import (
+    load_characters_file,
+    serialize_character,
+    serialize_characters_file,
+)
 from hoi4.errors import NotFoundError
 from hoi4.syntax import parse
 from hoi4.validation import character_ids_in
@@ -898,3 +902,49 @@ def test_379_loader_and_serializer_handle_multiple_characters_blocks(
     assert "unknown_first = yes # keep" in final_text
     assert "GER_second" not in final_text
     assert not parse(final_text).problems
+
+
+# ── #290: serialize_character() does not double-indent loaded raw_block ──
+
+
+def test_290_serialize_loaded_character_preserves_single_level_indentation(
+    tmp_path: Path,
+) -> None:
+    char_path = _write(
+        tmp_path,
+        "common/characters/TST.txt",
+        "characters = {\n"
+        "\tTST_a = {\n"
+        "\t\tname = TST_a\n"
+        "\t\tportraits = {\n"
+        "\t\t\tcivilian = { large = GFX_a }\n"
+        "\t\t}\n"
+        "\t}\n"
+        "}\n",
+    )
+    loaded = load_characters_file(char_path)[0]
+    char_lines = serialize_character(loaded).splitlines()
+    assert char_lines == [
+        "\tTST_a = {",
+        "\t\tname = TST_a",
+        "\t\tportraits = {",
+        "\t\t\tcivilian = { large = GFX_a }",
+        "\t\t}",
+        "\t}",
+    ]
+
+    # Direct file serialization without original and appending into an existing
+    # file must also keep single-level indentation without trailing whitespace lines.
+    fresh_file_lines = serialize_characters_file([loaded]).splitlines()
+    assert "\tTST_a = {" in fresh_file_lines
+    assert "\t\tname = TST_a" in fresh_file_lines
+    assert "\t\tportraits = {" in fresh_file_lines
+    assert "\t\t\tcivilian = { large = GFX_a }" in fresh_file_lines
+    assert all(line == line.rstrip(" \t") for line in fresh_file_lines)
+
+    edited = dataclasses.replace(loaded, name="TST_renamed", touched_fields={"name"})
+    edited_lines = serialize_character(edited).splitlines()
+    assert "\t\tname = TST_renamed" in edited_lines
+    assert "\t\tportraits = {" in edited_lines
+    assert "\t\t\tcivilian = { large = GFX_a }" in edited_lines
+    assert all(line == line.rstrip(" \t") for line in edited_lines)

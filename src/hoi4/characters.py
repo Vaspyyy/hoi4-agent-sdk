@@ -241,8 +241,9 @@ def load_characters_file(
 
 
 def serialize_character(character: Character, indent: int = 1) -> str:
-    body = _patch_character_body(character.raw_block, character)
-    if not character.raw_block:
+    if character.raw_block:
+        body = _patch_character_body(_dedent_body(character.raw_block), character)
+    else:
         body = _patch_character_body("", character, all_fields=True)
     return _wrap_block(character.id, body, indent)
 
@@ -954,7 +955,7 @@ def _unquote(value: str) -> str:
 
 def _wrap_block(key: str, body: str, indent: int) -> str:
     prefix = "\t" * indent
-    inner = _indent(body, indent + 1)
+    inner = _indent(_dedent_body(body), indent + 1)
     if inner:
         return f"{prefix}{key} = {{\n{inner}\n{prefix}}}"
     return f"{prefix}{key} = {{\n{prefix}}}"
@@ -1011,9 +1012,13 @@ def _dedent_body(body: str) -> str:
 
 def _indent(text: str, level: int) -> str:
     prefix = "\t" * level
+    lines = text.splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
     return "\n".join(
-        prefix + line.rstrip() if line.strip() else ""
-        for line in text.strip().splitlines()
+        prefix + line.rstrip() if line.strip() else "" for line in lines
     )
 
 
