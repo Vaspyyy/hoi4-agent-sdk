@@ -264,7 +264,10 @@ class TestExportHelpers:
         assert "victory_points = { 1 1 }" in state
         assert "1 = {" in state and "naval_base = 1" in state
         assert (tmp_path / "map/supply_nodes.txt").read_text() == "1 1\n"
-        assert "5;arms_factory;10.50;10.00;20.30;0.00;1" in buildings
+        assert "5;arms_factory;10.50;10.00;20.30;0.00;0" in buildings
+        assert "5;industrial_complex;10.50;10.00;20.30;0.00;0" in buildings
+        assert "5;naval_base_spawn;10.50;10.00;20.30;0.00;0" in buildings
+        assert "5;coastal_bunker;10.50;10.00;20.30;0.00;0" in buildings
         assert "infrastructure" not in buildings
 
     def test_railways_never_cross_water(self, tmp_path: Path) -> None:

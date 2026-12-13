@@ -47,6 +47,7 @@ class ProvinceOwnership:
 
     land: frozenset[int]
     graph: dict[int, set[int]]
+    # Land provinces touching sea or unmapped map pixels (not inland lakes).
     coastal: frozenset[int]
     state_by_id: dict[int, State]
     # Land province -> the state that lists it (the last such state wins).
@@ -115,7 +116,7 @@ def find_country_territory_components(
     if capital_state_id not in owned_states:
         return ()
 
-    province_to_state: dict[int, int] = {}
+    province_states: dict[int, set[int]] = {}
     state_land_provinces: dict[int, set[int]] = {}
     for state_id, state in owned_states.items():
         land = {
@@ -125,37 +126,34 @@ def find_country_territory_components(
         }
         state_land_provinces[state_id] = land
         for province_id in land:
-            province_to_state[province_id] = state_id
+            province_states.setdefault(province_id, set()).add(state_id)
 
-    state_graph: dict[int, set[int]] = {
-        state_id: set() for state_id in owned_states
+    owned_provinces = set(province_states)
+    owned_graph: dict[int, set[int]] = {
+        province_id: graph.get(province_id, set()) & owned_provinces
+        for province_id in owned_provinces
     }
-    # Only the country's own provinces can start an edge between its states.
-    for province_id, left_state in province_to_state.items():
-        for neighbour in graph.get(province_id, ()):
-            right_state = province_to_state.get(neighbour)
-            if right_state is None or right_state == left_state:
-                continue
-            state_graph[left_state].add(right_state)
-            state_graph[right_state].add(left_state)
 
-    components = _connected_components(state_graph)
+    components = _connected_components(owned_graph)
+    capital_component_index = _capital_component_index(
+        owned_states[capital_state_id],
+        state_land_provinces[capital_state_id],
+        components,
+    )
     allowed = set(allowed_state_ids)
     result: list[TerritoryComponent] = []
-    for state_ids in components:
-        contains_capital = capital_state_id in state_ids
-        province_ids = sorted(
-            {
-                province_id
-                for state_id in state_ids
-                for province_id in state_land_provinces.get(state_id, ())
-            }
-        )
-        if contains_capital:
+    for index, component in enumerate(components):
+        if index == capital_component_index:
             continue
+        province_ids = sorted(component)
         if len(province_ids) < minimum_land_provinces:
             continue
-        if set(state_ids) <= allowed:
+        state_ids = {
+            state_id
+            for province_id in component
+            for state_id in province_states[province_id]
+        }
+        if state_ids <= allowed:
             continue
         result.append(
             TerritoryComponent(
@@ -174,6 +172,56 @@ def find_country_territory_components(
             ),
         )
     )
+
+
+def _capital_component_index(
+    capital_state: State,
+    capital_land: set[int],
+    components: list[set[int]],
+) -> int | None:
+    """Return the index of the component anchored by ``capital_state``."""
+
+    if not capital_land or not components:
+        return None
+    vp_province = _highest_victory_point_province(capital_state.victory_points, capital_land)
+    if vp_province is not None:
+        for index, component in enumerate(components):
+            if vp_province in component:
+                return index
+    province_order: dict[int, int] = {}
+    for position, province_id in enumerate(capital_state.provinces):
+        if province_id in capital_land:
+            province_order.setdefault(province_id, position)
+    best_index: int | None = None
+    best_key: tuple[int, int] | None = None
+    for index, component in enumerate(components):
+        overlap = component & capital_land
+        if not overlap:
+            continue
+        key = (-len(overlap), min(province_order[province_id] for province_id in overlap))
+        if best_key is None or key < best_key:
+            best_key = key
+            best_index = index
+    return best_index
+
+
+def _highest_victory_point_province(
+    victory_points: str,
+    capital_land: set[int],
+) -> int | None:
+    tokens = victory_points.split()
+    best_province: int | None = None
+    best_points = float("-inf")
+    for pair_index in range(0, len(tokens) - 1, 2):
+        try:
+            province_id = int(tokens[pair_index])
+            points = float(tokens[pair_index + 1])
+        except ValueError:
+            continue
+        if province_id in capital_land and math.isfinite(points) and points > best_points:
+            best_province = province_id
+            best_points = points
+    return best_province
 
 
 def find_enclosed_foreign_components(
@@ -366,7 +414,12 @@ def _compute_province_topology(
     land_provinces = frozenset(
         province_id
         for province_id, province_type in province_types.items()
-        if province_type == "land"
+        if province_id > 0 and province_type == "land"
+    )
+    lake_provinces = frozenset(
+        province_id
+        for province_id, province_type in province_types.items()
+        if province_id > 0 and province_type == "lake"
     )
     province_grid = _province_id_grid(np, image_module, provinces_path, definition_path)
     graph: dict[int, set[int]] = {
@@ -380,12 +433,14 @@ def _compute_province_topology(
         province_grid[:, :-1],
         province_grid[:, 1:],
         land_provinces,
+        lake_provinces,
     )
     _add_coastal_land(
         coastal_land_provinces,
         province_grid[:-1, :],
         province_grid[1:, :],
         land_provinces,
+        lake_provinces,
     )
     # HOI4's world map wraps east-to-west.
     _add_pixel_edges(graph, province_grid[:, :1], province_grid[:, -1:], land_provinces)
@@ -394,6 +449,7 @@ def _compute_province_topology(
         province_grid[:, :1],
         province_grid[:, -1:],
         land_provinces,
+        lake_provinces,
     )
     if adjacency_path is not None:
         _add_explicit_adjacencies(graph, adjacency_path, land_provinces)
@@ -447,6 +503,8 @@ class ProvinceGrid:
     grid: Any
 
     def province_at(self, x: float, z: float) -> int | None:
+        if not (math.isfinite(x) and math.isfinite(z)):
+            return None
         column = math.floor(x)
         row = self.height - 1 - math.floor(z)
         if not (0 <= column < self.width and 0 <= row < self.height):
@@ -569,19 +627,21 @@ def _add_coastal_land(
     left: Any,
     right: Any,
     land_provinces: AbstractSet[int],
+    lake_provinces: AbstractSet[int] = frozenset(),
 ) -> None:
     np = import_module("numpy")
 
-    mask = (left != right) & (left != 0) & (right != 0)
+    mask = left != right
     if not bool(np.any(mask)):
         return
+    inland = land_provinces | lake_provinces
     pairs = np.stack((left[mask], right[mask]), axis=1)
     for raw_left, raw_right in np.unique(pairs, axis=0):
         first = int(raw_left)
         second = int(raw_right)
-        if first in land_provinces and second not in land_provinces:
+        if first in land_provinces and second not in inland:
             coastal.add(first)
-        if second in land_provinces and first not in land_provinces:
+        if second in land_provinces and first not in inland:
             coastal.add(second)
 
 

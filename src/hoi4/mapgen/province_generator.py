@@ -211,9 +211,9 @@ def generate_provinces(
             entry["territory_id"] = territory["territory_id"]
         valid = (region_map >= 0) & (province_map < 0)
         province_map[valid] = region_map[valid]
-        territory["province_ids"] = list(territory.get("province_ids", [])) + [
+        territory["province_ids"] = [
             entry["province_id"] for entry in entries
-        ]
+        ] + list(territory.get("province_ids", []))
         metadata.extend(entries)
         next_index = next_value
         progress.advance()

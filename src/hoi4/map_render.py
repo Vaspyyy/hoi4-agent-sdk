@@ -22,7 +22,7 @@ from .progress import ProgressCallback as EventProgressCallback
 from .progress import report_progress
 from .states import read_state
 from .syntax import parse
-from .tags import _parse_tag_file_mapping
+from .tags import country_tag_entries
 from .textio import read_text
 
 ProgressCallback = Callable[[int, int], None]
@@ -72,13 +72,23 @@ def parse_definition_csv(path: Path) -> dict[tuple[int, int, int], int]:
     return result
 
 
+def _is_hidden(relative: Path, hidden_paths: tuple[Path, ...]) -> bool:
+    return any(relative.is_relative_to(hidden) for hidden in hidden_paths)
+
+
 def load_map_state_data(
     mod_root: Path,
     hoi4_install: Path | None = None,
 ) -> MapStateData:
-    """Load states honoring descriptor replacements and mod overrides by ID."""
+    """Load states honoring descriptor replacements, shadowed files, and mod overrides by ID."""
 
     hidden_paths = replace_paths(mod_root)
+    mod_states_dir = mod_root / "history" / "states"
+    mod_state_names = (
+        {path.name for path in mod_states_dir.glob("*.txt") if path.is_file()}
+        if mod_states_dir.is_dir()
+        else set()
+    )
     data = MapStateData()
     state_provinces: dict[int, set[int]] = {}
     for root in (hoi4_install, mod_root):
@@ -88,13 +98,16 @@ def load_map_state_data(
         if not directory.is_dir():
             continue
         for path in sorted(directory.glob("*.txt")):
-            if root != mod_root and any(
-                path.relative_to(root).is_relative_to(hidden) for hidden in hidden_paths
+            if root != mod_root and (
+                path.name in mod_state_names
+                or _is_hidden(path.relative_to(root), hidden_paths)
             ):
                 continue
             try:
                 state = read_state(path)
             except (OSError, ValueError):
+                continue
+            if state.id <= 0:
                 continue
             for province in state_provinces.get(state.id, set()):
                 if data.province_to_state.get(province) == state.id:
@@ -118,24 +131,69 @@ def load_country_colors(
     mod_root: Path,
     hoi4_install: Path | None = None,
 ) -> dict[str, tuple[int, int, int]]:
-    """Load country colours with mod definitions overriding vanilla ones."""
+    """Load country colours with HOI4 layer, ``replace_path``, and ``colors.txt`` precedence."""
+
+    hidden_paths = replace_paths(mod_root)
+    mod_tags_dir = mod_root / "common" / "country_tags"
+    mod_tag_files = (
+        sorted(path for path in mod_tags_dir.glob("*.txt") if path.is_file())
+        if mod_tags_dir.is_dir()
+        else []
+    )
+    mod_tag_names = {path.name for path in mod_tag_files}
+
+    tag_to_file: dict[str, str] = {}
+    if hoi4_install is not None:
+        vanilla_tags_dir = hoi4_install / "common" / "country_tags"
+        if vanilla_tags_dir.is_dir():
+            for path in sorted(vanilla_tags_dir.glob("*.txt")):
+                if (
+                    not path.is_file()
+                    or path.name in mod_tag_names
+                    or _is_hidden(path.relative_to(hoi4_install), hidden_paths)
+                ):
+                    continue
+                for tag, relative in country_tag_entries(read_text(path)):
+                    tag_to_file[tag] = relative
+    for path in mod_tag_files:
+        for tag, relative in country_tag_entries(read_text(path)):
+            tag_to_file[tag] = relative
 
     result: dict[str, tuple[int, int, int]] = {}
-    for root in (hoi4_install, mod_root):
-        if root is None:
+    for tag, relative in tag_to_file.items():
+        filename = Path(relative.replace("\\", "/")).name
+        if not filename:
             continue
-        countries_dir = root / "common" / "countries"
-        tags_dir = root / "common" / "country_tags"
-        for tag, relative in _parse_tag_file_mapping(tags_dir).items():
-            country_path = countries_dir / Path(relative).name
-            if not country_path.is_file():
-                continue
-            color = read_color(parse(read_text(country_path)).root)
-            if color is not None:
-                result[tag] = color
-        colors_path = countries_dir / "colors.txt"
-        if colors_path.is_file():
-            result.update(_parse_colors_file(colors_path))
+        rel_path = Path("common") / "countries" / filename
+        mod_country = mod_root / rel_path
+        country_path: Path | None = None
+        if mod_country.is_file():
+            country_path = mod_country
+        elif (
+            hoi4_install is not None
+            and not _is_hidden(rel_path, hidden_paths)
+            and (hoi4_install / rel_path).is_file()
+        ):
+            country_path = hoi4_install / rel_path
+        if country_path is None:
+            continue
+        color = read_color(parse(read_text(country_path)).root)
+        if color is not None:
+            result[tag] = color
+
+    colors_rel = Path("common") / "countries" / "colors.txt"
+    colors_path: Path | None = None
+    mod_colors = mod_root / colors_rel
+    if mod_colors.is_file():
+        colors_path = mod_colors
+    elif (
+        hoi4_install is not None
+        and not _is_hidden(colors_rel, hidden_paths)
+        and (hoi4_install / colors_rel).is_file()
+    ):
+        colors_path = hoi4_install / colors_rel
+    if colors_path is not None:
+        result.update(_parse_colors_file(colors_path))
     return result
 
 
