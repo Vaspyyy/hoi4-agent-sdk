@@ -10,8 +10,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import textwrap
 
 from ._mapping_patch import patch_scalar_entries, scalar_entries
+from .countries import set_color
 from .patching import (
     AssignmentSpan,
     append_assignment,
@@ -27,6 +29,19 @@ from .syntax import Assignment, Block, Document, parse, quote, require_entry, re
 from .textio import read_text
 
 VANILLA_AI_BEHAVIORS = ("democratic", "communist", "fascist", "neutral")
+
+
+def require_ideology_ai_behavior(value: str) -> str:
+    """Validate an ideology's ``ai_behavior`` against the game's supported flags."""
+
+    if not isinstance(value, str):
+        raise TypeError(f"ai_behavior must be a string, got {type(value).__name__}")
+    if value and value not in VANILLA_AI_BEHAVIORS:
+        allowed = ", ".join(VANILLA_AI_BEHAVIORS)
+        raise ValueError(
+            f"Unknown ideology ai_behavior {value!r}; expected '' or one of: {allowed}"
+        )
+    return value
 
 
 @dataclass
@@ -248,6 +263,14 @@ def serialize_ideology(ideology: Ideology, indent: int = 0) -> str:
 
 def _patch_field(body: str, ideology: Ideology, field_name: str) -> str:
     if field_name == "color":
+        if len(ideology.color) == 3 and all(
+            isinstance(channel, int)
+            and not isinstance(channel, bool)
+            and 0 <= channel <= 255
+            for channel in ideology.color
+        ):
+            r, g, b = ideology.color
+            return set_color(body, "color", (r, g, b))
         return set_block(body, "color", " ".join(str(value) for value in ideology.color))
     if field_name == "types":
         return _patch_types_assignment(body, ideology.types)
@@ -276,6 +299,7 @@ def _patch_field(body: str, ideology: Ideology, field_name: str) -> str:
         values = getattr(ideology, field_name)
         return set_block(body, field_name, " ".join(quote(value) for value in values) or None)
     if field_name == "ai_behavior":
+        require_ideology_ai_behavior(ideology.ai_behavior)
         for behavior in VANILLA_AI_BEHAVIORS:
             value = "yes" if ideology.ai_behavior == behavior else None
             body = set_scalar(body, f"ai_{behavior}", value)
@@ -440,17 +464,24 @@ def _patch_mapping_assignment(body: str, key: str, values: dict[str, str]) -> st
         return set_block(body, key, _mapping_body(values) or None)
     current = body[span.body_start : span.body_end]
     if not values:
-        return body if not scalar_entries(current) else set_block(body, key, None)
+        if not scalar_entries(current):
+            return body
+        patched = patch_scalar_entries(current, values)
+        if not patched.strip():
+            return replace_assignment(body, span, None)
+        return replace_assignment_body(body, span, patched)
     patched = patch_scalar_entries(current, values)
     return replace_assignment_body(body, span, patched)
 
 
 def _wrap_block(key: str, body: str, indent: int) -> str:
     prefix = "\t" * indent
-    clean = body.strip("\n")
+    clean = textwrap.dedent(body).strip("\r\n")
     if not clean.strip():
         return f"{prefix}{key} = {{ }}"
-    inner = "\n".join(prefix + "\t" + line for line in clean.splitlines())
+    if "\n" not in clean:
+        clean = clean.strip()
+    inner = "\n".join(prefix + "\t" + line if line else "" for line in clean.splitlines())
     return f"{prefix}{key} = {{\n{inner}\n{prefix}}}"
 
 

@@ -16,8 +16,11 @@ from ..paths import (
     require_country_tag,
 )
 from ..states import (
+    _state_index_entry,
     build_state_index,
+    clear_history_zone,
     history_text_sets_zone,
+    parse_state_history_fields,
     read_state,
 )
 from ..syntax import parse, repair
@@ -52,15 +55,30 @@ class StatesLayer(CountriesLayer):
             ids.update(self._inherited_state_paths())
         return sorted(ids - set(self._deleted_state_ids))
 
-    def state_index(self, *, include_vanilla: bool = True) -> list[dict[str, Any]]:
-        """Return one summary per state file, sorted by id, without loading whole states.
+    def _apply_state_index_localization(
+        self,
+        item: dict[str, Any],
+        state_localization: dict[str, str],
+    ) -> None:
+        loc_key = str(item.get("name", ""))
+        localized_name = state_localization.get(loc_key) if loc_key else None
+        if localized_name is None and loc_key:
+            localized_name = self._loc_entries.get(loc_key)
+        item["localized"] = localized_name is not None
+        if localized_name is not None:
+            item["display_name"] = localized_name
 
-        Each entry has ``id``, ``name`` (the localisation key), ``display_name``
-        (the localised name, else the name from the file name), ``file_name``,
+    def state_index(self, *, include_vanilla: bool = True) -> list[dict[str, Any]]:
+        """Return one summary per effective state, sorted by id, without loading whole states.
+
+        Includes pending in-memory state creations and edits staged before
+        ``save()`` and excludes states queued for deletion. Each entry has
+        ``id``, ``name`` (the localisation key), ``display_name`` (the
+        localised name, else the name from the file name), ``file_name``,
         ``owner`` (``None`` when unset), ``path``, ``source`` (``"mod"`` or
         ``"vanilla"``) and ``localized`` (whether the name has localisation).
         With base mods there are also ``source_path`` and ``source_layer``
-        (``"mod"``, ``"base_mod"`` or ``"vanilla"``). A mod file wins over an
+        (``"mod"``, ``"base_mod"`` or ``"vanilla"``). A mod state wins over an
         inherited one with the same id. The entries are copies.
 
         Args:
@@ -94,11 +112,7 @@ class StatesLayer(CountriesLayer):
                         else "base_mod" if original and any(original.is_relative_to(root) for root in self.base_mod_paths)
                         else "vanilla"
                     )
-                loc_key = str(item.get("name", ""))
-                localized_name = state_localization.get(loc_key)
-                item["localized"] = localized_name is not None
-                if localized_name is not None:
-                    item["display_name"] = localized_name
+                self._apply_state_index_localization(item, state_localization)
                 entries.append(item)
         by_id: dict[int, dict[str, Any]] = {}
         for entry in entries:
@@ -107,6 +121,21 @@ class StatesLayer(CountriesLayer):
                 existing["source"] == "vanilla" and entry["source"] == "mod"
             ):
                 by_id[entry["id"]] = entry
+        for state_id, state in self._states.items():
+            if state_id in self._deleted_state_ids:
+                continue
+            path = (
+                state.path
+                or self._state_source_paths.get(state_id)
+                or (self.mod_root / "history" / "states" / f"{state_id}-STATE.txt")
+            )
+            item = _state_index_entry(state_id, state.name or "", state.owner or None, path)
+            item["source"] = "mod"
+            if self._content_layers is not None:
+                item["source_path"] = str(path)
+                item["source_layer"] = "mod"
+            self._apply_state_index_localization(item, state_localization)
+            by_id[state_id] = item
         result = sorted(by_id.values(), key=lambda item: item["id"])
         self._state_index_cache[include_vanilla] = [dict(entry) for entry in result]
         return [entry for entry in result if entry["id"] not in self._deleted_state_ids]
@@ -312,6 +341,7 @@ class StatesLayer(CountriesLayer):
         self._states[state.id] = state
         self._state_source_paths[state.id] = target
         self._original_files.setdefault(target, self._read_noted_text(target))
+        self._state_index_cache.clear()
         return True
 
     def set_state_owner(
@@ -344,6 +374,7 @@ class StatesLayer(CountriesLayer):
             changed = True
         if changed:
             self._dirty.add("states")
+            self._state_index_cache.clear()
 
     def update_state(
         self,
@@ -383,32 +414,59 @@ class StatesLayer(CountriesLayer):
             values["owner"] = self._require_country_reference(values["owner"])
         if "cores" in values:
             values["cores"] = [self._require_country_reference(tag) for tag in values["cores"]]
-        current_cores = {core.upper() for core in values.get("cores", state.cores)}
+        effective_values = dict(values)
+        if "history" in values and isinstance(values["history"], str) and values["history"].strip():
+            h_owner, h_cores, h_vps, h_buildings, h_zone = parse_state_history_fields(
+                values["history"]
+            )
+            effective_values.setdefault("owner", h_owner)
+            effective_values.setdefault("cores", h_cores)
+            effective_values.setdefault("victory_points", h_vps)
+            effective_values.setdefault("buildings", h_buildings)
+            effective_values.setdefault("is_demilitarized_zone", h_zone)
+        elif "history" in values and "is_demilitarized_zone" not in effective_values:
+            # A new history says for itself whether the state is a zone.
+            effective_values["is_demilitarized_zone"] = history_text_sets_zone(values["history"])
+        current_cores = {core.upper() for core in effective_values.get("cores", state.cores)}
+        clears_new_state_zone = (
+            "is_demilitarized_zone" in values
+            and not values["is_demilitarized_zone"]
+            and not state.raw_text
+            and history_text_sets_zone(str(effective_values.get("history", state.history)))
+        )
         if (
             "victory_points" not in values
+            and not clears_new_state_zone
             # A loaded state keeps the file's spelling ("1"), a caller may pass 1.
             and all(
                 getattr(state, key) == value or str(getattr(state, key)) == str(value)
-                for key, value in values.items()
+                for key, value in effective_values.items()
             )
             and not (removed & current_cores)
             and all(tag.upper() in current_cores for tag in added)
         ):
             return state
         self._materialize_state_override(state)
-        _set_fields(state, values, method="update_state")
-        if "history" in values and "is_demilitarized_zone" not in values:
-            # A new history says for itself whether the state is a zone.
-            state.is_demilitarized_zone = history_text_sets_zone(state.history)
+        _set_fields(state, effective_values, method="update_state")
+        if (
+            "is_demilitarized_zone" in values
+            and not state.is_demilitarized_zone
+            and (not state.raw_text or "history" in values)
+            and history_text_sets_zone(state.history)
+        ):
+            state.history = clear_history_zone(state.history)
         if removed:
             state.cores = [core for core in state.cores if core.upper() not in removed]
+        existing_cores = {core.upper() for core in state.cores}
         for tag in added:
-            if tag not in state.cores:
+            if tag.upper() not in existing_cores:
                 state.cores.append(tag)
+                existing_cores.add(tag.upper())
         if "victory_points" in values:
             state._victory_points_requested = True
         self._dirty.add("states")
         self._dirty_states.add(state_id)
+        self._state_index_cache.clear()
         return state
 
     def add_state_core(self, state_id: int, tag: str) -> State:
@@ -431,6 +489,7 @@ class StatesLayer(CountriesLayer):
         state.cores.append(tag)
         self._dirty.add("states")
         self._dirty_states.add(state_id)
+        self._state_index_cache.clear()
         return state
 
     def remove_state_core(self, state_id: int, tag: str) -> None:
@@ -453,6 +512,7 @@ class StatesLayer(CountriesLayer):
         state.cores = [core for core in state.cores if core.upper() != tag]
         self._dirty.add("states")
         self._dirty_states.add(state_id)
+        self._state_index_cache.clear()
 
     def _effective_states(self) -> list[State]:
         result: list[State] = []

@@ -8,6 +8,7 @@ dictionary keyed by tag.
 from __future__ import annotations
 
 import re
+import textwrap
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,14 +16,16 @@ from pathlib import Path
 from .patching import (
     AssignmentSpan,
     append_assignment,
+    assignment_spans,
     replace_assignment,
     replace_assignment_body,
+    scalar_values_equivalent,
     set_block,
     set_scalar,
     top_level_assignments,
 )
 from .script import pdx_string, pdx_value
-from .syntax import Scalar, parse, quote, unquote
+from .syntax import Scalar, as_scalar, parse, quote, unquote
 from .textio import read_text
 
 _COUNTRY_TAG = re.compile(r"^[A-Z0-9]{3}$")
@@ -202,9 +205,70 @@ def _same_as_source(value: object, source_value: object, present: bool) -> bool:
     return value == source_value and (present or not value)
 
 
+_COUNTRY_FIELDS = frozenset(
+    {
+        "history",
+        "ideology",
+        "available",
+        "required_dlc",
+        "ideas",
+        "focuses",
+        "minor",
+    }
+)
+
+
+def _set_last_scalar(text: str, key: str, value: str | None) -> str:
+    """Update the effective last scalar assignment for ``key``, or remove all when ``None``."""
+
+    spans = assignment_spans(text, key)
+    if value is None or len(spans) <= 1:
+        return set_scalar(text, key, value)
+    scalar_spans = [span for span in spans if not span.is_block]
+    if not scalar_spans:
+        return set_scalar(text, key, value)
+    last = scalar_spans[-1]
+    rendered = as_scalar(value)
+    current = text[last.value_start : last.value_end]
+    if scalar_values_equivalent(current, rendered):
+        return text
+    return text[: last.value_start] + rendered + text[last.value_end :]
+
+
+def _set_last_block(text: str, key: str, body: str | None) -> str:
+    """Update the effective last block assignment for ``key``, or remove all when ``None``."""
+
+    spans = assignment_spans(text, key)
+    if body is None or len(spans) <= 1:
+        return set_block(text, key, body)
+    block_spans = [span for span in spans if span.is_block]
+    if not block_spans:
+        return set_block(text, key, body)
+    last = block_spans[-1]
+    line_start = text.rfind("\n", 0, last.start) + 1
+    split_at = line_start if not text[line_start : last.start].strip() else last.start
+    tail = text[split_at:]
+    patched_tail = set_block(tail, key, body)
+    if "\r\n" in text and "\r\n" not in tail and "\n" in patched_tail:
+        patched_tail = patched_tail.replace("\r\n", "\n").replace("\n", "\r\n")
+    return text[:split_at] + patched_tail
+
+
+def _set_required_dlc(body: str, rendered: str | None) -> str:
+    """Reconcile all ``required_dlc`` assignments so reload matches the model list."""
+
+    if rendered is None:
+        return set_block(body, "required_dlc", None)
+    spans = assignment_spans(body, "required_dlc")
+    for span in reversed(spans[:-1]):
+        body = replace_assignment(body, span, None)
+    return set_block(body, "required_dlc", rendered)
+
+
 def serialize_bookmark_country(country: BookmarkCountry, indent: int = 0) -> str:
-    body = _patch_country_body(country.raw_block, country)
-    if not country.raw_block:
+    if country.raw_block:
+        body = _patch_country_body(country.raw_block, country, sync_all=True)
+    else:
         body = _patch_country_body("", country, all_fields=True)
     return _wrap_block(pdx_string(country.tag), body, indent)
 
@@ -214,16 +278,9 @@ def _patch_country_body(
     country: BookmarkCountry,
     *,
     all_fields: bool = False,
+    sync_all: bool = False,
 ) -> str:
-    fields = {
-        "history",
-        "ideology",
-        "available",
-        "required_dlc",
-        "ideas",
-        "focuses",
-        "minor",
-    } if all_fields else country.touched_fields
+    fields = set(_COUNTRY_FIELDS) if (all_fields or sync_all) else country.touched_fields
     if not all_fields and body:
         source = _parse_country(country.tag, body, 0)
         present = {span.key for span in top_level_assignments(body)}
@@ -237,20 +294,24 @@ def _patch_country_body(
     for field_name in sorted(fields):
         if field_name == "history":
             value = getattr(country, field_name)
-            body = set_scalar(body, field_name, pdx_string(value) if value else None)
+            body = _set_last_scalar(body, field_name, pdx_string(value) if value else None)
         elif field_name == "required_dlc":
             values = normalize_required_dlc(country.required_dlc)
             rendered = " ".join(pdx_string(value) for value in values)
-            body = set_block(body, field_name, rendered or None)
+            body = _set_required_dlc(body, rendered or None)
         elif field_name == "ideology":
-            body = set_scalar(body, field_name, pdx_value(country.ideology) if country.ideology else None)
+            body = _set_last_scalar(
+                body, field_name, pdx_value(country.ideology) if country.ideology else None
+            )
         elif field_name == "minor":
-            body = set_scalar(body, field_name, "yes" if country.minor else None)
+            body = _set_last_scalar(body, field_name, "yes" if country.minor else None)
         elif field_name == "available":
-            body = set_block(body, field_name, country.available or None)
+            body = _set_last_block(body, field_name, country.available or None)
         elif field_name in {"ideas", "focuses"}:
             values = getattr(country, field_name)
-            body = set_block(body, field_name, " ".join(quote(value) for value in values) or None)
+            body = _set_last_block(
+                body, field_name, " ".join(quote(value) for value in values) or None
+            )
         else:
             raise ValueError(f"Unknown bookmark country field: {field_name}")
     return body
@@ -301,12 +362,14 @@ def _patch_bookmark_body(
     for field_name in sorted(fields):
         if field_name in scalar_keys:
             value = getattr(bookmark, field_name)
-            body = set_scalar(body, scalar_keys[field_name], pdx_value(value) if value else None)
+            body = _set_last_scalar(
+                body, scalar_keys[field_name], pdx_value(value) if value else None
+            )
         elif field_name == "default":
             value = None if bookmark.default is None else ("yes" if bookmark.default else "no")
-            body = set_scalar(body, "default", value)
+            body = _set_last_scalar(body, "default", value)
         elif field_name == "filters":
-            body = set_block(body, "filters", bookmark.filters or None)
+            body = _set_last_block(body, "filters", bookmark.filters or None)
         elif field_name in ("effect", "countries"):
             # Effect blocks conventionally follow the country entries. Handle
             # this after country patching so a new bookmark matches that shape.
@@ -316,7 +379,7 @@ def _patch_bookmark_body(
             raise ValueError(f"Unknown bookmark field: {field_name}")
     body = _patch_bookmark_countries(body, bookmark.countries)
     if "effect" in fields:
-        body = set_block(body, "effect", bookmark.effect or None)
+        body = _set_last_block(body, "effect", bookmark.effect or None)
     return body
 
 
@@ -537,7 +600,7 @@ def require_bookmark_date(value: str, *, label: str = "bookmark date") -> str:
 
     text = str(value)
     parts = text.split(".")
-    if len(parts) not in {3, 4} or not all(part.isdigit() for part in parts):
+    if len(parts) not in {3, 4} or not all(part.isascii() and part.isdigit() for part in parts):
         raise ValueError(f"Invalid {label} {value!r}; expected YYYY.M.D or YYYY.M.D.H")
     year, month, day = (int(part) for part in parts[:3])
     hour = int(parts[3]) if len(parts) == 4 else 0
@@ -594,8 +657,17 @@ def _unquote(value: str) -> str:
 
 def _wrap_block(key: str, body: str, indent: int) -> str:
     prefix = "\t" * indent
-    clean = body.strip("\n")
+    clean = textwrap.dedent(body).strip("\r\n")
     if not clean.strip():
         return f"{prefix}{key} = {{ }}"
-    inner = "\n".join(prefix + "\t" + line for line in clean.splitlines())
+    lines = clean.splitlines()
+    if len(lines) == 1:
+        lines = [lines[0].strip()]
+    elif (
+        not body.startswith(("\n", "\r"))
+        and lines[0][:1] == " "
+        and any(line and not line[0].isspace() for line in lines[1:])
+    ):
+        lines[0] = lines[0].lstrip(" ")
+    inner = "\n".join(prefix + "\t" + line if line else "" for line in lines)
     return f"{prefix}{key} = {{\n{inner}\n{prefix}}}"

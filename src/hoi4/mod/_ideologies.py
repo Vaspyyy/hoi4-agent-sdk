@@ -8,7 +8,7 @@ import copy
 from pathlib import Path
 
 from ..fields import IdeologyFields
-from ..ideologies import Ideology, SubIdeology
+from ..ideologies import Ideology, SubIdeology, require_ideology_ai_behavior
 from ..paths import (
     require_script_id,
 )
@@ -110,6 +110,7 @@ class IdeologiesLayer(CoreLayer):
         """
         ideology_id = require_script_id(ideology_id, label="ideology ID")
         types = _require_items("create_ideology", "types", types or [], (SubIdeology,))
+        ai_behavior = require_ideology_ai_behavior(ai_behavior)
         existing = self._ideologies.get(ideology_id)
         if existing is not None and not overwrite:
             raise AlreadyExistsError(
@@ -161,19 +162,23 @@ class IdeologiesLayer(CoreLayer):
         if forbidden:
             raise ValueError(f"Immutable/internal ideology fields: {sorted(forbidden)}")
         _check_fields("update_ideology", source, kwargs, allow_path=True)
-        ideology = source
+        if "ai_behavior" in kwargs:
+            kwargs["ai_behavior"] = require_ideology_ai_behavior(kwargs["ai_behavior"])
+        if "path" in kwargs:
+            kwargs["path"] = self._output_path(kwargs["path"])
+        old_path = existing.path if existing is not None else None
         if existing is None:
             ideology = copy.deepcopy(source)
             ideology.is_vanilla = False
             ideology.path = (
                 self.mod_root / "common" / "ideologies" / "00_mod_ideologies.txt"
             )
-            self._ideologies[ideology_id] = ideology
-        old_path = ideology.path
-        if "path" in kwargs:
-            kwargs["path"] = self._output_path(kwargs["path"])
+        else:
+            ideology = existing
         _set_fields(ideology, kwargs, allow_path=True)
         ideology.touched_fields.update(key for key in kwargs if key != "path")
+        if existing is None:
+            self._ideologies[ideology_id] = ideology
         if old_path is not None:
             self._dirty_ideology_files.add(old_path)
         if ideology.path is not None:
