@@ -82,6 +82,7 @@ _TAG_PATHS: tuple[tuple[str, str], ...] = (
 
 _SUPPORTED_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*(?:\.\*)?$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_LAUNCHER_VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))?")
 
 
 @dataclass(frozen=True)
@@ -142,9 +143,17 @@ def create_mod_structure(
         ValueError: A path is absolute, leaves ``mod_root`` or is ``mod_root``.
     """
 
+    if isinstance(directories, (str, bytes, os.PathLike)):
+        raise ValueError("directories must be a sequence of relative directory paths")
+
     root = Path(mod_root).expanduser().resolve(strict=False)
-    if root.exists() and not root.is_dir():
-        raise NotADirectoryError(f"Mod root is not a directory: {root}")
+    for ancestor in (root, *root.parents):
+        if ancestor.is_symlink() and not ancestor.is_dir():
+            raise NotADirectoryError(f"Mod root is not a directory: {ancestor}")
+        if ancestor.exists():
+            if not ancestor.is_dir():
+                raise NotADirectoryError(f"Mod root is not a directory: {ancestor}")
+            break
 
     targets: list[Path] = []
     for directory in directories:
@@ -152,8 +161,11 @@ def create_mod_structure(
         target = resolve_mod_output_path(root, relative)
         if target == root:
             raise ValueError("A mod directory must name a child of the mod root")
-        if target.exists() and not target.is_dir():
-            raise NotADirectoryError(f"Mod structure path is not a directory: {target}")
+        current = root
+        for part in target.relative_to(root).parts:
+            current = current / part
+            if (current.is_symlink() or current.exists()) and not current.is_dir():
+                raise NotADirectoryError(f"Mod structure path is not a directory: {current}")
         targets.append(target)
 
     root.mkdir(parents=True, exist_ok=True)
@@ -227,18 +239,24 @@ def detect_launcher_mod_directory(
         if xdg_data_home is not None
         else Path(os.environ.get("XDG_DATA_HOME", home_path / ".local" / "share"))
     )
-    raw = data["gameDataPath"]
-    replacements = {
-        "${LINUX_DATA_HOME}": str(data_home),
-        "$LINUX_DATA_HOME": str(data_home),
-        "${XDG_DATA_HOME}": str(data_home),
-        "$XDG_DATA_HOME": str(data_home),
-        "${HOME}": str(home_path),
-        "$HOME": str(home_path),
+    variables = {
+        "LINUX_DATA_HOME": str(data_home),
+        "XDG_DATA_HOME": str(data_home),
+        "HOME": str(home_path),
     }
-    for token, value in replacements.items():
-        raw = raw.replace(token, value)
-    if "$" in raw or "\x00" in raw:
+    unresolved = False
+
+    def _expand(match: re.Match[str]) -> str:
+        nonlocal unresolved
+        name = match.group(1) or match.group(2)
+        value = variables.get(name) if name is not None else None
+        if value is None:
+            unresolved = True
+            return match.group(0)
+        return value
+
+    raw = _LAUNCHER_VAR_RE.sub(_expand, data["gameDataPath"])
+    if unresolved or "\x00" in raw:
         return None
 
     game_data = Path(raw).expanduser()
@@ -269,6 +287,8 @@ def scan_replace_paths(
     suppresses all matching vanilla content.
     """
 
+    if isinstance(candidates, (str, bytes, os.PathLike)):
+        raise ValueError("candidates must be a sequence of relative paths")
     root = Path(mod_root).expanduser().resolve(strict=False)
     found: list[str] = []
     for candidate in candidates:
@@ -342,6 +362,10 @@ def write_mod_descriptors(
     )
     if isinstance(dependencies, (str, bytes)):
         raise ValueError("dependencies must be a sequence of mod names")
+    if isinstance(tags, (str, bytes)):
+        raise ValueError("tags must be a sequence of launcher tags")
+    if isinstance(replace_paths, (str, bytes, os.PathLike)):
+        raise ValueError("replace_paths must be a sequence of relative paths")
     selected_dependencies = _normalize_scalars(dependencies, "dependency")
     selected_tags = scan_mod_tags(root) if tags is None else _normalize_scalars(tags, "tag")
 
@@ -467,6 +491,8 @@ def scan_mod_descriptors(
         ValueError: ``max_descriptor_bytes`` is not positive.
     """
 
+    if isinstance(allowed_roots, (str, bytes, os.PathLike)):
+        raise ValueError("allowed_roots must be a sequence of directory paths")
     root = Path(user_mods_dir).expanduser().resolve(strict=False)
     if not root.is_dir():
         return ModDiscoveryResult((), ())

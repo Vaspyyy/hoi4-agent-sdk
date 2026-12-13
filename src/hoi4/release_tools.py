@@ -39,7 +39,7 @@ def changelog_section(root: str | Path, version: str) -> str:
     path = Path(root) / "CHANGELOG.md"
     text = path.read_text(encoding="utf-8")
     match = re.search(
-        rf"^## \[{re.escape(version)}\](?:\s+-[^\r\n]+)?\s*$"
+        rf"^## \[{re.escape(version)}\](?:[ \t]+-[^\r\n]+)?[ \t]*\r?$"
         rf"(?P<body>.*?)(?=^## \[|\Z)",
         text,
         flags=re.MULTILINE | re.DOTALL,

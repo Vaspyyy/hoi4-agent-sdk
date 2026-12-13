@@ -165,7 +165,13 @@ def set_block(text: str, key: str, body: str | None, *, comments: bool = False) 
 
 
 def _sync_or_spread(
-    current: str, new: str, indent: str, comments: bool, newline: str
+    current: str,
+    new: str,
+    indent: str,
+    comments: bool,
+    newline: str,
+    *,
+    keep: Collection[str] = (),
 ) -> str | None:
     """Change ``current`` in place, or after giving every statement its own line.
 
@@ -173,15 +179,21 @@ def _sync_or_spread(
     their comments, onto lines of their own.
     """
 
-    synced = sync_body(current, new, comments=comments, newline=newline)
+    synced = sync_body(current, new, comments=comments, keep=keep, newline=newline)
     if synced is None:
         spread = one_statement_per_line(current, indent, newline)
         if spread is not None and spread != current:
-            synced = sync_body(spread, new, comments=comments, newline=newline)
+            synced = sync_body(spread, new, comments=comments, keep=keep, newline=newline)
     return synced
 
 
-def same_block_body(current: str, new: str, *, comments: bool = False) -> bool:
+def same_block_body(
+    current: str,
+    new: str,
+    *,
+    comments: bool = False,
+    keep: Collection[str] = (),
+) -> bool:
     """Whether ``new`` asks for nothing that ``current`` does not already say.
 
     The two bodies have to mean the same (see :func:`block_bodies_equivalent`).
@@ -189,9 +201,19 @@ def same_block_body(current: str, new: str, *, comments: bool = False) -> bool:
     true: a ``new`` without comments says nothing about the ones in
     ``current``. A compared comment has to say the same and sit at the same
     statement, at every depth: one that moved from the end of one line to
-    another, also inside a nested block, is a change.
+    another, also inside a nested block, is a change. Statements of ``current``
+    whose key is in ``keep`` (and their trailing comments) are ignored.
     """
 
+    if keep:
+        count = comments or bool(_comment_texts(new))
+        left = _segments(current, count, keep)
+        right = _segments(new, count, ())
+        if left is not None and right is not None:
+            return [segment.meaning for segment in left] == [
+                segment.meaning for segment in right
+            ]
+        return False
     if not block_bodies_equivalent(current, new):
         return False
     wanted = _comment_texts(new)
@@ -832,13 +854,17 @@ def _render_block_body_like(
             # A multiline source can still close on its final content line.
             trailing = newline + outer_indent
 
-    indent = re.split(r"\r?\n", leading)[-1]
+    if "\n" in leading or "\r" in leading:
+        indent = re.split(r"\r?\n", leading)[-1]
+    else:
+        indent = _assignment_indent(current) or (outer_indent + "\t")
     lines = cleaned.splitlines()
     if not lines:
         return leading + trailing
     rendered = lines[0].rstrip()
     for line in lines[1:]:
-        rendered += newline + indent + line.rstrip()
+        stripped = line.rstrip()
+        rendered += newline + (indent + stripped if stripped else "")
     return leading + rendered + trailing
 
 

@@ -1,5 +1,5 @@
 from hoi4 import Mod
-from hoi4.parser import iter_assignment_blocks, parse_pdx
+from hoi4.parser import parse_pdx
 
 
 def test_runtime_exact_body_cache_keeps_evidence_and_reacts_to_edits(tmp_path, monkeypatch, patch_mod_helper):
@@ -67,7 +67,9 @@ def test_the_exact_text_caches_stay_small_over_many_edits() -> None:
     assert "text 498" in cache and "text 0" not in cache
 
 
-def test_sprite_exact_text_cache_refreshes_pending_and_disk_definitions(tmp_path, patch_mod_helper):
+def test_sprite_exact_text_cache_refreshes_pending_and_disk_definitions(tmp_path, monkeypatch):
+    import hoi4.mod._catalogs as catalogs
+
     interface = tmp_path / "interface"
     interface.mkdir()
     disk = interface / "disk.gfx"
@@ -78,15 +80,14 @@ def test_sprite_exact_text_cache_refreshes_pending_and_disk_definitions(tmp_path
         texture.write_bytes(b"test texture source")
     mod = Mod(tmp_path)
     mod.write_portrait_gfx("ABC", "leader", portrait_path="gfx/a.dds", sprite_name="GFX_PENDING")
-    actual = iter_assignment_blocks
+    actual = catalogs._sprite_textures
     parses = []
 
-    def blocks(text, key):
-        if key == "spriteType":
-            parses.append(text)
-        return actual(text, key)
+    def scan(text):
+        parses.append(text)
+        return actual(text)
 
-    patch_mod_helper(iter_assignment_blocks, blocks)
+    monkeypatch.setattr(catalogs, "_sprite_textures", scan)
     initial = mod._known_sprite_textures()
     assert initial == {"GFX_DISK": "gfx/a.dds", "GFX_PENDING": "gfx/a.dds"}
     assert mod._known_sprite_textures() == initial

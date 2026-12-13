@@ -18,18 +18,38 @@ up to the filesystem root for the config file.
 from __future__ import annotations
 
 import json
+import os
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from collections.abc import Mapping
 from typing import Any
 
 DEFAULT_CONFIG_FILENAME = ".hoi4.json"
 
 
+def _optional_path(value: object, *, label: str) -> Path | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return Path(value) if value else None
+    if isinstance(value, os.PathLike):
+        raw = os.fspath(value)
+        if isinstance(raw, str):
+            return Path(raw) if raw else None
+    raise ValueError(f"{label} must be a path string or Path, got {type(value).__name__}")
+
+
+def _require_path(value: object, *, label: str) -> Path:
+    path = _optional_path(value, label=label)
+    if path is None:
+        raise ValueError(f"{label} must be a non-empty path string or Path")
+    return path
+
+
 class Config:
     """The paths a ``.hoi4.json`` file holds: the mod, the game install and the base mods.
 
-    Raises ``ValueError`` when ``base_mod_paths`` is a single string instead
-    of a list.
+    Raises ``ValueError`` when ``base_mod_paths`` is not an ordered list of
+    paths or when any path value has the wrong type.
     """
 
     mod_path: Path | None
@@ -41,11 +61,15 @@ class Config:
         hoi4_install: str | Path | None = None,
         base_mod_paths: list[str | Path] | tuple[str | Path, ...] = (),
     ):
-        self.mod_path = Path(mod_path) if mod_path else None
-        self.hoi4_install = Path(hoi4_install) if hoi4_install else None
-        if isinstance(base_mod_paths, (str, bytes)):
+        self.mod_path = _optional_path(mod_path, label="mod_path")
+        self.hoi4_install = _optional_path(hoi4_install, label="hoi4_install")
+        if not isinstance(base_mod_paths, Iterable) or isinstance(
+            base_mod_paths, (str, bytes, bytearray, Mapping, set, frozenset)
+        ):
             raise ValueError("base_mod_paths must be an ordered list of paths")
-        self.base_mod_paths = tuple(Path(path) for path in base_mod_paths)
+        self.base_mod_paths = tuple(
+            _require_path(path, label="base_mod_paths entry") for path in base_mod_paths
+        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Config:
@@ -54,8 +78,11 @@ class Config:
         Paths are taken as they are; ``find_config()`` resolves relative ones.
 
         Raises:
-            ValueError: ``base_mod_paths`` is a string instead of a list.
+            ValueError: ``data`` is not a mapping, ``base_mod_paths`` is not a
+                list of paths, or a path value has the wrong type.
         """
+        if not isinstance(data, Mapping):
+            raise ValueError("Config data must be a mapping")
         return cls(
             mod_path=data.get("mod_path"),
             hoi4_install=data.get("hoi4_install"),

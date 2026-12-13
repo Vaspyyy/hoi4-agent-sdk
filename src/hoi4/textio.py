@@ -396,6 +396,11 @@ def _merge_lines(
                 ending = old[len(old.rstrip(b"\r\n")) :] or default_ending
             out.append(_encode_line(line[:-1], encoding, bom) + ending)
     out.extend(raw_lines[len(raw_lines) - tail :])
+    for index in range(1, len(out)):
+        # A lone CR followed by an empty LF line would coalesce into one CRLF
+        # line break on decode and drop the blank line.
+        if out[index] == b"\n" and out[index - 1].endswith(b"\r"):
+            out[index] = b"\r\n"
     return b"".join(out)
 
 
