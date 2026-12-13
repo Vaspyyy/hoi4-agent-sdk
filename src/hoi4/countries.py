@@ -12,6 +12,7 @@ A Country in HOI4 spans multiple files:
 from __future__ import annotations
 
 import colorsys
+import math
 import re
 from typing import Any
 from collections.abc import Callable
@@ -20,30 +21,33 @@ from pathlib import Path
 
 from .characters import _string_like
 from .layers import ContentView, as_view
+from .localisation import _localization_entries
 from .patching import (
     AssignmentSpan,
     append_assignment,
     replace_assignment,
     replace_assignment_body,
+    scalar_values_equivalent,
     set_block,
     set_scalar,
     top_level_assignments,
 )
 from .paths import require_country_tag, safe_file_stem
 from .script import pdx_string, pdx_value
-from .structured_patching import patch_scalar_mapping
 from .syntax import (
     Assignment,
     Block,
     Scalar,
     Tagged,
     Value,
+    as_scalar,
     parse,
     quote,
     require_entry,
     require_key,
 )
 from .tags import (
+    _country_definition_relative,
     add_country_tag,
     resolve_country_filename,
     tag_file_mapping,
@@ -69,9 +73,10 @@ RGB = tuple[int, int, int]
 
 def _number(scalar: Scalar) -> float | None:
     try:
-        return float(Decimal(scalar.value))
-    except (InvalidOperation, ValueError):
+        number = float(Decimal(scalar.value))
+    except (InvalidOperation, OverflowError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def color_from_value(value: Value) -> RGB | None:
@@ -227,21 +232,23 @@ def _mod_definition_file(
 
     Named by the mod's own tag file, else by the tag file of the game or a
     base mod: a mod file of the name they give replaces their definition
-    without a tag file of the mod's own.
+    without a tag file of the mod's own. When a tag registration in any layer
+    names a definition file, an unrelated ``common/countries/<TAG>.txt`` is
+    ignored (matching HOI4).
     """
 
     own = (tag_mappings or {}).get(mod_root)
     if own is None:
         own = tag_file_mapping(mod_root)
-    if tag not in own and hoi4_install is not None:
-        mapping = (tag_mappings or {}).get(hoi4_install)
-        if mapping is None:
-            mapping = tag_file_mapping(hoi4_install)
-        relative = mapping.get(tag)
-        if relative:
-            found = mod_root.file(Path("common") / "countries" / Path(relative).name)
-            if found is not None:
-                return found
+    declared = own.get(tag)
+    if not declared and hoi4_install is not None:
+        inherited = (tag_mappings or {}).get(hoi4_install)
+        if inherited is None:
+            inherited = tag_file_mapping(hoi4_install)
+        declared = inherited.get(tag)
+    if declared:
+        target = _country_definition_relative(declared)
+        return mod_root.file(target) if target is not None else None
     return resolve_country_filename(mod_root, tag, own)
 
 
@@ -360,15 +367,20 @@ def _read_history(
         oob = _last_assignment(root, "set_oob") or _last_assignment(root, "oob")
         if oob is not None and type(oob.value) is Scalar:
             country.oob = oob.value.value
-        technology = _last_assignment(root, "set_technology")
-        if technology is not None and type(technology.value) is Block:
-            country.technologies = {
-                item.name: int(level)
-                for item in technology.value.assignments()
-                if item.op == "="
-                and (level := item.scalar) is not None
-                and level.lstrip("-").isdigit()
-            }
+        technologies: dict[str, int] = {}
+        for technology in root.assignments("set_technology"):
+            if technology.op != "=" or type(technology.value) is not Block:
+                continue
+            for item in technology.value.assignments():
+                if (
+                    item.op == "="
+                    and item.name.lower() != "popup"
+                    and (level := item.scalar) is not None
+                    and level.lstrip("-").isdigit()
+                ):
+                    technologies[item.name] = int(level)
+        if technologies:
+            country.technologies = technologies
 
         pops = _read_popularities(txt)
         if pops:
@@ -416,30 +428,45 @@ def _read_history(
 def _read_localisation(
     country: Country, mod_root: ContentView, hoi4_install: ContentView | None
 ) -> None:
-    for base in [mod_root, hoi4_install]:
+    tag_key = country.tag
+    adj_key = f"{country.tag}_ADJ"
+    found_name = False
+    found_adj = False
+    for base in (mod_root, hoi4_install):
         if base is None:
             continue
         folder = Path("localisation") / "english"
-        candidates = [
+        all_files = base.rglob(folder, "*.yml")
+        replace_files = [
+            f
+            for relative, f in all_files.items()
+            if "replace" in (part.lower() for part in relative.parts[2:-1])
+        ]
+        priority_files = [
             found
             for name in ("countries_l_english.yml", "countries_cosmetic_l_english.yml")
             if (found := base.file(folder / name)) is not None
         ]
-        candidates.extend(
-            f for f in base.rglob(folder, "*.yml").values() if f not in candidates
-        )
+        candidates: list[Path] = []
+        seen: set[Path] = set()
+        for f in (*replace_files, *priority_files, *all_files.values()):
+            if f not in seen:
+                seen.add(f)
+                candidates.append(f)
         for f in candidates:
             raw = f.read_bytes()
             txt = decode_text(raw)
-            if f"{country.tag}:" not in txt:
+            if tag_key not in txt:
                 continue
-            for line in txt.splitlines():
-                s = line.strip()
-                if s.startswith(f"{country.tag}:"):
-                    country.name = s.split(" ", 1)[-1].strip().strip('"')
-                if s.startswith(f"{country.tag}_ADJ:"):
-                    country.adjective = s.split(" ", 1)[-1].strip().strip('"')
-            return
+            entries = _localization_entries(txt)
+            if not found_name and tag_key in entries:
+                country.name = entries[tag_key]
+                found_name = True
+            if not found_adj and adj_key in entries:
+                country.adjective = entries[adj_key]
+                found_adj = True
+            if found_name and found_adj:
+                return
 
 
 def _build_loc_cache(
@@ -470,20 +497,13 @@ def country_loc_entries(text: str) -> dict[str, dict[str, str]]:
     """``tag -> {key: text}`` of the lines of one localisation file that start with a tag."""
 
     cache: dict[str, dict[str, str]] = {}
-    for line in text.splitlines():
-        s = line.strip()
-        if not s or s.startswith(("#", "l_")):
-            continue
-        m = _COUNTRY_LOC_KEY_RE.match(s)
-        if m:
-            tag_key = m.group(1)
-            tag = tag_key[:3] if len(tag_key) >= 3 and tag_key[:3].isupper() else None
-            if tag:
-                cache.setdefault(tag, {})[tag_key] = s.split(" ", 1)[-1].strip().strip('"')
+    for tag_key, value in _localization_entries(text).items():
+        if _COUNTRY_LOC_KEY_RE.fullmatch(tag_key) and tag_key[:3].isupper():
+            cache.setdefault(tag_key[:3], {})[tag_key] = value
     return cache
 
 
-_COUNTRY_LOC_KEY_RE = re.compile(r"^\s*([A-Z0-9]{3}[A-Z0-9_]*):")
+_COUNTRY_LOC_KEY_RE = re.compile(r"^[A-Z0-9]{3}[A-Z0-9_]*$")
 
 
 def _read_loc_from_cache(country: Country, cache: dict[str, dict[str, str]]) -> None:
@@ -493,7 +513,7 @@ def _read_loc_from_cache(country: Country, cache: dict[str, dict[str, str]]) -> 
     for key, val in entries.items():
         if key == country.tag or key == f"{country.tag}:0":
             country.name = val
-        elif key.startswith(f"{country.tag}_ADJ"):
+        elif key == f"{country.tag}_ADJ" or key.startswith(f"{country.tag}_ADJ:"):
             country.adjective = val
 
 
@@ -501,17 +521,60 @@ def _read_character(
     country: Country, mod_root: ContentView, hoi4_install: ContentView | None
 ) -> None:
     _read_roster_file(country, mod_root, hoi4_install)
+    recruited = _read_recruited_character_ids(country.raw_history)
     # The mod's characters of a tag whose roster file belongs to the game or
     # a base mod live in a file of their own: a recruited leader in it is
     # the country's leader.
     extra = mod_root.file(f"common/characters/{country.tag}_mod_characters.txt")
-    if extra is None:
+    if extra is not None:
+        extra_text = read_text(extra)
+        for character_id, body in _character_definitions(extra_text):
+            if character_id in recruited and _leader_role(body) is not None:
+                if country.character_path is None:
+                    country.character_path = extra.resolve()
+                    country.raw_character = extra_text
+                country.leader = _leader_from_character(country, character_id, body)
+                return
+    if not recruited:
         return
-    recruited = _read_recruited_character_ids(country.raw_history)
-    for character_id, body in _character_definitions(read_text(extra)):
-        if character_id in recruited and _leader_role(body) is not None:
-            country.leader = _leader_from_character(country, character_id, body)
-            return
+    resolved_in_roster = (
+        country.leader is not None
+        and bool(country.leader.character_id)
+        and bool(country.raw_character)
+        and _has_character(country.raw_character, country.leader.character_id)
+    )
+    if resolved_in_roster:
+        return
+    # A recruited leader may also live in a shared or custom character file
+    # outside <TAG>_characters.txt, <TAG>.txt and <TAG>_mod_characters.txt.
+    skipped = {
+        f"common/characters/{country.tag}_characters.txt",
+        f"common/characters/{country.tag}.txt",
+        f"common/characters/{country.tag}_mod_characters.txt",
+    }
+    legacy = country.leader is not None and not country.leader.character_id
+    fallback_match: tuple[str, Block] | None = None
+    for base in (mod_root, hoi4_install):
+        if base is None:
+            continue
+        for relative, path in base.glob("common/characters", "*.txt").items():
+            if relative.as_posix() in skipped:
+                continue
+            txt = read_text(path)
+            if not any(character_id in txt for character_id in recruited):
+                continue
+            definitions = dict(_character_definitions(txt))
+            for character_id in recruited:
+                char_body = definitions.get(character_id)
+                if char_body is None:
+                    continue
+                if _leader_role(char_body) is not None:
+                    country.leader = _leader_from_character(country, character_id, char_body)
+                    return
+                if fallback_match is None and not legacy:
+                    fallback_match = (character_id, char_body)
+    if fallback_match is not None:
+        country.leader = _leader_from_character(country, fallback_match[0], fallback_match[1])
 
 
 def _leader_from_character(country: Country, selected_id: str, character_body: Block) -> Leader:
@@ -567,11 +630,11 @@ def _read_roster_file(
             if _leader_role(body) is not None
         ]
         selected_id = next((item for item in recruited if item in leader_ids), "")
+        legacy = country.leader is not None and not country.leader.character_id
         if not selected_id and country.leader and country.leader.character_id in by_id:
             selected_id = country.leader.character_id
-        if not selected_id and leader_ids:
+        if not selected_id and not legacy and leader_ids:
             selected_id = leader_ids[0]
-        legacy = country.leader is not None and not country.leader.character_id
         if not selected_id and not legacy:
             # Without any leader role: the first recruited character stands
             # in, unless an old-style leader block names the leader.
@@ -1130,20 +1193,20 @@ def serialize_country_files(
                 None if country.research_slots is None else str(country.research_slots),
             )
         if "*" in touched or "stability" in touched:
-            history = set_scalar(
+            history = _set_last_scalar(
                 history,
                 "set_stability",
                 None if country.stability is None else pdx_value(country.stability),
             )
         if "*" in touched or "war_support" in touched:
-            history = set_scalar(
+            history = _set_last_scalar(
                 history,
                 "set_war_support",
                 None if country.war_support is None else pdx_value(country.war_support),
             )
         if "*" in touched or "oob" in touched:
             history = set_scalar(history, "oob", None)
-            history = set_scalar(
+            history = _set_last_scalar(
                 history,
                 "set_oob",
                 pdx_string(country.oob) if country.oob else None,
@@ -1155,9 +1218,8 @@ def serialize_country_files(
                 recruited_characters,
             )
         if "*" in touched or "technologies" in touched:
-            history = _set_scalar_mapping_block(
+            history = patch_country_technologies(
                 history,
-                "set_technology",
                 country.technologies,
             )
         if "*" in touched or "popularities" in touched:
@@ -1167,10 +1229,7 @@ def serialize_country_files(
         if {"last_election", "election_frequency"} & touched:
             history = _patch_election(history, country, touched)
         if "*" in touched or "ideas" in touched:
-            history = set_block(
-                history, "add_ideas", "\n".join(quote(idea) for idea in country.ideas) if country.ideas else None
-            )
-            history = set_block(history, "remove_ideas", None)
+            history = _patch_assigned_ideas(history, country.ideas)
     files[hist_path] = history
 
     if country.leader and country.leader.character_id:
@@ -1200,17 +1259,24 @@ def serialize_country_files(
         # Existing character files may define advisors/generals alongside the leader.
         # Preserve them byte-for-byte unless a leader field was explicitly changed.
         character = country.raw_character
+        leader_touched = any(
+            field.startswith("leader_") or field == "*" for field in country.touched_fields
+        )
         if (
             character
-            and any(
-                field.startswith("leader_") or field == "*" for field in country.touched_fields
-            )
+            and leader_touched
             # A leader that just became a character is not in the file yet:
             # the character itself is written with the file's other characters.
             and _has_character(character, ld.character_id)
         ):
             character = _patch_character(character, ld, country.touched_fields, tag)
-        files[char_path] = character or generated_character
+        if character:
+            files[char_path] = character
+        elif (
+            (not country.touched_fields or leader_touched)
+            and not _character_defined_elsewhere(mod_root, ld.character_id, exclude=char_path)
+        ):
+            files[char_path] = generated_character
 
     return files
 
@@ -1314,26 +1380,170 @@ def _patch_repeated_scalars(text: str, key: str, values: list[str]) -> str:
     return text
 
 
-def _set_scalar_mapping_block(
-    text: str,
-    key: str,
-    values: dict[str, int],
-) -> str:
+def _set_last_scalar(text: str, key: str, value: str | None) -> str:
+    """Set the last top-level ``key = ...`` (matching ``_last_assignment`` reads)."""
+
+    if value is None:
+        return set_scalar(text, key, None)
     spans = [span for span in top_level_assignments(text) if span.key == key]
+    if len(spans) <= 1:
+        return set_scalar(text, key, value)
+    last = spans[-1]
+    rendered = as_scalar(value)
+    if last.is_block:
+        return replace_assignment(text, last, f"{key} = {rendered}")
+    current = text[last.value_start : last.value_end]
+    if scalar_values_equivalent(current, rendered):
+        return text
+    return text[: last.value_start] + rendered + text[last.value_end :]
+
+
+def _patch_assigned_ideas(history: str, ideas: list[str]) -> str:
+    """Reconcile all top-level ``add_ideas`` and ``remove_ideas`` statements."""
+
+    if not ideas:
+        history = set_block(history, "add_ideas", None)
+        return set_block(history, "remove_ideas", None)
+    add_spans = [span for span in top_level_assignments(history) if span.key == "add_ideas"]
+    first_scalar = (
+        _unquote_history_scalar(history[add_spans[0].value_start : add_spans[0].value_end])
+        if add_spans and not add_spans[0].is_block
+        else None
+    )
+    for span in reversed(add_spans[1:]):
+        history = replace_assignment(history, span, None)
+    if not (len(ideas) == 1 and first_scalar == ideas[0]):
+        history = set_block(history, "add_ideas", "\n".join(quote(idea) for idea in ideas))
+    return set_block(history, "remove_ideas", None)
+
+
+def _is_technology_entry(span: AssignmentSpan, body: str) -> bool:
+    """Whether ``span`` is a modeled technology scalar inside ``set_technology``."""
+
+    if span.is_block or span.key.lower() == "popup":
+        return False
+    return _unquote_history_scalar(body[span.value_start : span.value_end]).lstrip("-").isdigit()
+
+
+def patch_country_technologies(text: str, values: dict[str, int]) -> str:
+    """Patch top-level ``set_technology`` blocks while keeping unmodeled entries.
+
+    Multiple top-level ``set_technology`` blocks are reconciled together:
+    surviving technologies stay in their existing block (keeping comments),
+    unmodeled entries such as ``popup = no`` and nested blocks stay untouched,
+    removed technologies are dropped from every block, empty blocks are
+    removed, and newly added technologies are appended to the last surviving
+    block.
+    """
+
+    for name, level in values.items():
+        require_entry(name, pdx_value(level), f"the technology '{name}'")
+    spans = [span for span in top_level_assignments(text) if span.key == "set_technology"]
     if not values:
-        return set_block(text, key, None)
+        return set_block(text, "set_technology", None)
     rendered = "\n".join(
-        require_entry(name, level, f"the entry '{name}' of '{key}'")
+        require_entry(name, pdx_value(level), f"the technology '{name}'")
         for name, level in values.items()
     )
-    if not spans:
-        return set_block(text, key, rendered)
-    span = spans[0]
-    if not span.is_block or span.body_start is None or span.body_end is None:
-        return set_block(text, key, rendered)
-    current = text[span.body_start : span.body_end]
-    patched = patch_scalar_mapping(current, values)
-    return replace_assignment_body(text, span, patched)
+    block_spans = [
+        span
+        for span in spans
+        if span.is_block
+        and span.body_start is not None
+        and span.body_end is not None
+        and span.tag is None
+    ]
+    if not block_spans:
+        return set_block(text, "set_technology", rendered)
+
+    # Record the authoritative (last-block, first-in-block) span for each
+    # modeled technology key so updates match cumulative ``_read_history``
+    # semantics while dropping duplicates and removed entries.
+    owner_by_key: dict[str, tuple[int, AssignmentSpan]] = {}
+    has_unmodeled: list[bool] = []
+    block_children: list[list[AssignmentSpan]] = []
+    for block_index, span in enumerate(block_spans):
+        assert span.body_start is not None and span.body_end is not None
+        body = text[span.body_start : span.body_end]
+        children = top_level_assignments(body)
+        block_children.append(children)
+        seen_in_block: set[str] = set()
+        unmodeled = False
+        for child in children:
+            if _is_technology_entry(child, body):
+                if child.key in values and child.key not in seen_in_block:
+                    owner_by_key[child.key] = (block_index, child)
+                    seen_in_block.add(child.key)
+            else:
+                unmodeled = True
+        has_unmodeled.append(unmodeled)
+
+    new_keys = [key for key in values if key not in owner_by_key]
+    surviving_indices = [
+        index
+        for index in range(len(block_spans))
+        if has_unmodeled[index]
+        or any(owner_index == index for owner_index, _ in owner_by_key.values())
+    ]
+    append_target = surviving_indices[-1] if surviving_indices else len(block_spans) - 1
+
+    # Patch or remove every top-level set_technology span from end to start.
+    block_index_by_span = {span: index for index, span in enumerate(block_spans)}
+    result = text
+    for span in reversed(spans):
+        idx = block_index_by_span.get(span)
+        if idx is None:
+            result = replace_assignment(result, span, None)
+            continue
+        assert span.body_start is not None and span.body_end is not None
+        body = result[span.body_start : span.body_end]
+        children = block_children[idx]
+        will_append = idx == append_target and bool(new_keys)
+        keeps_any = (
+            has_unmodeled[idx]
+            or will_append
+            or any(owner_index == idx for owner_index, _ in owner_by_key.values())
+        )
+        if not keeps_any:
+            result = replace_assignment(result, span, None)
+            continue
+        patched = body
+        for child in reversed(children):
+            if not _is_technology_entry(child, body):
+                continue
+            if owner_by_key.get(child.key) != (idx, child):
+                patched = replace_assignment(patched, child, None)
+                continue
+            rendered_value = pdx_value(values[child.key])
+            current_value = patched[child.value_start : child.value_end]
+            if not scalar_values_equivalent(current_value, rendered_value):
+                patched = (
+                    patched[: child.value_start] + rendered_value + patched[child.value_end :]
+                )
+        if will_append:
+            for key in new_keys:
+                patched = append_assignment(
+                    patched,
+                    require_entry(key, pdx_value(values[key]), f"the technology '{key}'"),
+                )
+        result = replace_assignment_body(result, span, patched)
+    return result
+
+
+def _character_defined_elsewhere(mod_root: Path, character_id: str, *, exclude: Path) -> bool:
+    """Whether another mod file under ``common/characters`` already defines ``character_id``."""
+
+    characters_dir = mod_root / "common" / "characters"
+    if not characters_dir.is_dir():
+        return False
+    excluded = exclude.resolve(strict=False)
+    for path in sorted(characters_dir.glob("*.txt")):
+        if path.resolve(strict=False) == excluded:
+            continue
+        txt = read_text(path)
+        if character_id in txt and _has_character(txt, character_id):
+            return True
+    return False
 
 
 def _unquote_history_scalar(value: str) -> str:

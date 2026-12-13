@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 from ..countries import (
+    patch_country_technologies,
     read_country,
     serialize_country_files,
 )
@@ -16,7 +17,6 @@ from ..oob import (
 )
 from ..patching import (
     move_assignment_before,
-    set_block,
     top_level_assignments,
 )
 from ..paths import (
@@ -25,9 +25,8 @@ from ..paths import (
 from ..politics import LEADER_IDEOLOGIES_BY_PARTY, RULING_PARTIES
 from ..script import (
     pdx_string,
-    pdx_value,
 )
-from ..syntax import repair, require_entry
+from ..syntax import repair
 from ..types import (
     Country,
 )
@@ -171,20 +170,41 @@ class CountriesLayer(CoreLayer):
 
         tag = self._require_country_reference(tag)
 
-        def values(items: Sequence[str], *, required: bool, label: str) -> str:
-            normalized = tuple(
-                dict.fromkeys(item.strip() for item in items if item.strip())
-            )
+        def values(
+            items: Sequence[str], *, required: bool, label: str, field_name: str
+        ) -> str:
+            if isinstance(items, str):
+                entries: Iterable[object] = (items,)
+            elif isinstance(items, (bytes, bytearray)) or not isinstance(items, Iterable):
+                raise TypeError(
+                    f"set_country_name_pool(): {field_name} must be a sequence of strings, "
+                    f"got {type(items).__name__}"
+                )
+            else:
+                entries = items
+            cleaned: list[str] = []
+            for item in entries:
+                if not isinstance(item, str):
+                    raise TypeError(
+                        f"set_country_name_pool(): {field_name} entries must be strings, "
+                        f"got {type(item).__name__}"
+                    )
+                stripped = item.strip()
+                if stripped:
+                    cleaned.append(stripped)
+            normalized = tuple(dict.fromkeys(cleaned))
             if required and not normalized:
                 raise ValueError(
                     f"Country name pool requires at least one {label}"
                 )
             return " ".join(pdx_string(item) for item in normalized)
 
-        male = values(male_names, required=True, label="male name")
-        family = values(surnames, required=True, label="surname")
-        female = values(female_names, required=False, label="female name")
-        call = values(callsigns, required=False, label="callsign")
+        male = values(male_names, required=True, label="male name", field_name="male_names")
+        family = values(surnames, required=True, label="surname", field_name="surnames")
+        female = values(
+            female_names, required=False, label="female name", field_name="female_names"
+        )
+        call = values(callsigns, required=False, label="callsign", field_name="callsigns")
         sections = [f"male = {{\n\tnames = {{ {male} }}\n}}"]
         if female:
             sections.append(f"female = {{\n\tnames = {{ {female} }}\n}}")
@@ -224,25 +244,11 @@ class CountriesLayer(CoreLayer):
 
         if not ({"*", "technologies"} & country.touched_fields):
             return
-        body = "\n".join(
-            require_entry(technology, pdx_value(level), f"the technology '{technology}'")
-            for technology, level in country.technologies.items()
-        )
-        history = set_block(
+        history = patch_country_technologies(
             country.raw_history,
-            "set_technology",
-            body or None,
+            country.technologies,
         )
-        if not body:
-            country.raw_history = history
-            return
-
-        spans = top_level_assignments(history)
-        technology_span = next(
-            (span for span in spans if span.key == "set_technology"),
-            None,
-        )
-        if technology_span is None:
+        if not country.technologies:
             country.raw_history = history
             return
 
@@ -259,30 +265,40 @@ class CountriesLayer(CoreLayer):
                     return True
             return False
 
-        variant_container = next(
-            (
-                span
-                for span in spans
-                if span is not technology_span
-                and span.is_block
-                and span.body_start is not None
-                and span.body_end is not None
-                and contains_variant(history[span.start : span.end])
-            ),
-            None,
-        )
-        if (
-            variant_container is None
-            or technology_span.start < variant_container.start
-        ):
-            country.raw_history = history
-            return
+        while True:
+            spans = top_level_assignments(history)
+            variant_container = next(
+                (
+                    span
+                    for span in spans
+                    if span.key != "set_technology"
+                    and span.is_block
+                    and span.body_start is not None
+                    and span.body_end is not None
+                    and contains_variant(history[span.start : span.end])
+                ),
+                None,
+            )
+            if variant_container is None:
+                break
+            late_technology = next(
+                (
+                    span
+                    for span in spans
+                    if span.key == "set_technology"
+                    and span.start > variant_container.start
+                ),
+                None,
+            )
+            if late_technology is None:
+                break
+            history = move_assignment_before(
+                history,
+                late_technology,
+                variant_container,
+            )
 
-        country.raw_history = move_assignment_before(
-            history,
-            technology_span,
-            variant_container,
-        )
+        country.raw_history = history
 
     def _materialize_country_override(self, country: Country) -> None:
         """Retarget vanilla-backed country files into equivalent mod paths."""

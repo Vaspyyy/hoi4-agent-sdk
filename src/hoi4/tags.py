@@ -76,6 +76,18 @@ def tag_file_mapping(root: Path | ContentView) -> dict[str, str]:
     return _tag_files_mapping(view.glob("common/country_tags", "*.txt").values())
 
 
+def _country_definition_relative(declared: str) -> Path | None:
+    """Resolve a tag-file target relative to ``common/``."""
+
+    cleaned = declared.replace("\\", "/").lstrip("/")
+    if not cleaned:
+        return None
+    relative = Path(cleaned)
+    if relative.is_absolute() or ".." in relative.parts:
+        return None
+    return Path("common") / relative
+
+
 def resolve_country_filename(
     base: Path | ContentView, tag: str, mapping: dict[str, str] | None = None
 ) -> Path | None:
@@ -84,9 +96,11 @@ def resolve_country_filename(
     mapping = mapping if mapping is not None else tag_file_mapping(view)
     rel = mapping.get(tag)
     if rel:
-        found = view.file(Path("common") / "countries" / Path(rel).name)
-        if found is not None:
-            return found
+        target = _country_definition_relative(rel)
+        if target is not None:
+            found = view.file(target)
+            if found is not None:
+                return found
     return view.file(Path("common") / "countries" / f"{tag}.txt")
 
 
