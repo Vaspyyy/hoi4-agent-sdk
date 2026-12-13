@@ -19,6 +19,7 @@ from hoi4 import (
     effects,
     parse_hoi4_error_log,
 )
+from hoi4.compatibility_audit import read_game_version
 from hoi4.content_validation import validate_ideology
 from hoi4.country_package import CountryPackageReport
 from hoi4.diff import unified_diff
@@ -885,3 +886,37 @@ def test_website_published_docs_rewrite_all_relative_links() -> None:
             if not target.startswith(("http://", "https://", "#", "mailto:", "/")):
                 unrewritten.append((doc["slug"], match.group(0)))
     assert unrewritten == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '["1.15.0"]',
+        '"1.15.0"',
+        "null",
+        "123",
+        "true",
+    ],
+)
+def test_read_game_version_rejects_non_object_launcher_settings(
+    tmp_path: Path, payload: str
+) -> None:
+    """Issue #236: non-object launcher-settings.json raises ValueError with path and version."""
+    settings_path = tmp_path / "launcher-settings.json"
+    settings_path.write_text(payload, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="version") as exc_info:
+        read_game_version(tmp_path)
+    assert str(settings_path) in str(exc_info.value)
+
+
+def test_read_game_version_ignores_non_string_version_values(tmp_path: Path) -> None:
+    """Issue #236: non-string rawVersion/version entries fall back or raise ValueError."""
+    settings_path = tmp_path / "launcher-settings.json"
+    settings_path.write_text('{"rawVersion": 123, "version": " 1.15.4 "}', encoding="utf-8")
+    assert read_game_version(tmp_path) == "1.15.4"
+
+    settings_path.write_text('{"rawVersion": ["1.15.4"], "version": null}', encoding="utf-8")
+    with pytest.raises(ValueError, match="version") as exc_info:
+        read_game_version(tmp_path)
+    assert str(settings_path) in str(exc_info.value)
