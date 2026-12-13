@@ -29,6 +29,7 @@ from ._shared import (
     _check_field_names,
     _check_fields,
     _check_model,
+    _check_model_lists,
     _create_arguments,
     _require_items,
     _set_fields,
@@ -307,6 +308,20 @@ class EventsLayer(CoreLayer):
         """
         event_id = require_script_id(event_id, label="event ID")
         inferred_namespace = _infer_event_namespace(event_id)
+        _check_model_lists(
+            "create_event",
+            Event,
+            {
+                "title": title,
+                "description": description,
+                "event_type": event_type,
+                "picture": picture,
+                "is_triggered_only": is_triggered_only,
+                "trigger": trigger,
+                "immediate": immediate,
+                "mean_time_to_happen": mean_time_to_happen,
+            },
+        )
         if options is not None:
             options = _require_items("create_event", "options", options, (EventOption,))
         titles = _event_texts("create_event", "conditional_titles", conditional_titles)
@@ -386,6 +401,15 @@ class EventsLayer(CoreLayer):
             return self.update_event(existing.id, **kwargs)
         _check_field_names(
             "ensure_event", kwargs, _create_arguments(self.create_event, skip={"event_id"})
+        )
+        _check_model_lists(
+            "ensure_event",
+            Event,
+            {
+                key: value
+                for key, value in kwargs.items()
+                if key not in {"options", "conditional_titles", "conditional_descriptions"}
+            },
         )
         return self.create_event(event_id, **kwargs)
 

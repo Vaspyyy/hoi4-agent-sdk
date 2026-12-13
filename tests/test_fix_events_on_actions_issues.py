@@ -2,7 +2,7 @@
 
 Covers issues:
 #145, #159, #168, #179, #203, #212, #232, #242, #246, #251, #274, #289,
-#296, #298, #306, #336, #348, #349, #373, #386.
+#290, #296, #298, #306, #336, #338, #348, #349, #373, #386.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import pytest
 
 from hoi4 import AlreadyExistsError, EventOption, EventText, Hoi4Error, Mod, ReadOnlyError
 from hoi4.events import load_events_file, serialize_event, serialize_events_file
-from hoi4.on_actions import load_on_actions_file
+from hoi4.on_actions import load_on_actions_file, serialize_on_action
 from hoi4.syntax import parse
 
 
@@ -928,3 +928,155 @@ def test_reordering_and_inserting_conditional_titles_keeps_entry_metadata_386(
     assert "other_future_key = keep_me_too" in text
     assert "# when GER" in text
     assert text.index("# when USA") < text.index("probe.1.t.fra") < text.index("# when GER")
+
+
+# ── #290: on_action serialization and file moves keep single-level indent ────
+
+
+def test_moving_and_serializing_on_action_preserves_single_level_indentation_290(
+    tmp_path: Path,
+) -> None:
+    src = (
+        "on_actions = {\n"
+        "\ton_startup = {\n"
+        "\t\teffect = {\n"
+        "\t\t\tGER = {\n"
+        "\t\t\t\tadd_political_power = 10\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}\n"
+        "}\n"
+    )
+    a_path = _write(tmp_path, "common/on_actions/a.txt", src)
+
+    direct_lines = serialize_on_action(load_on_actions_file(a_path)[0]).splitlines()
+    assert direct_lines == [
+        "\ton_startup = {",
+        "\t\teffect = {",
+        "\t\t\tGER = {",
+        "\t\t\t\tadd_political_power = 10",
+        "\t\t\t}",
+        "\t\t}",
+        "\t}",
+    ]
+
+    # Moving to a new file.
+    mod = Mod(tmp_path)
+    mod.update_on_action("on_startup", path="common/on_actions/b.txt")
+    mod.save(require_changes=True)
+    moved_lines = (tmp_path / "common/on_actions/b.txt").read_text(encoding="utf-8").splitlines()
+    assert "\t\teffect = {" in moved_lines
+    assert "\t\t\tGER = {" in moved_lines
+    assert "\t\t\t\tadd_political_power = 10" in moved_lines
+    assert all(line == line.rstrip(" \t") for line in moved_lines)
+
+    # Moving + adding events into an existing file must not double-indent.
+    _write(
+        tmp_path,
+        "common/on_actions/c.txt",
+        'on_actions = {\n\ton_daily = {\n\t\teffect = { log = "dst" }\n\t}\n}\n',
+    )
+    mod2 = Mod(tmp_path)
+    mod2.update_on_action("on_startup", events=["my.1"], path="common/on_actions/c.txt")
+    mod2.save(require_changes=True)
+    appended_lines = (tmp_path / "common/on_actions/c.txt").read_text(encoding="utf-8").splitlines()
+    assert "\ton_startup = {" in appended_lines
+    assert "\t\teffect = {" in appended_lines
+    assert "\t\t\tGER = {" in appended_lines
+    assert "\t\t\t\tadd_political_power = 10" in appended_lines
+    assert "\t\tevents = {" in appended_lines
+    assert "\t\t\tmy.1" in appended_lines
+    assert all(line == line.rstrip(" \t") for line in appended_lines)
+
+
+# ── #338: event and on_action creators/ensure_* reject None on non-nullable fields ──
+
+
+@pytest.mark.parametrize(
+    ("method", "field", "call"),
+    [
+        (
+            "create_event",
+            "picture",
+            lambda mod: mod.create_event("zz.10", picture=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_event",
+            "event_type",
+            lambda mod: mod.create_event("zz.11", event_type=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_event",
+            "title",
+            lambda mod: mod.create_event("zz.12", title=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_event",
+            "trigger",
+            lambda mod: mod.create_event("zz.13", trigger=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_event",
+            "is_triggered_only",
+            lambda mod: mod.create_event("zz.14", is_triggered_only=None),  # type: ignore[arg-type]
+        ),
+        (
+            "ensure_event",
+            "picture",
+            lambda mod: mod.ensure_event("zz.15", picture=None),  # type: ignore[arg-type]
+        ),
+        (
+            "ensure_event",
+            "event_type",
+            lambda mod: mod.ensure_event("zz.16", event_type=None),  # type: ignore[arg-type]
+        ),
+        (
+            "ensure_event",
+            "description",
+            lambda mod: mod.ensure_event("zz.17", description=None),  # type: ignore[arg-type]
+        ),
+        (
+            "create_on_action",
+            "effect",
+            lambda mod: mod.create_on_action("on_zz_10", effect=None),  # type: ignore[arg-type]
+        ),
+        (
+            "ensure_on_action",
+            "effect",
+            lambda mod: mod.ensure_on_action("on_zz_11", effect=None),  # type: ignore[arg-type]
+        ),
+    ],
+)
+def test_event_and_on_action_creators_reject_none_before_mutation_338(
+    tmp_path: Path, method: str, field: str, call
+) -> None:
+    mod = Mod(tmp_path)
+    with pytest.raises(TypeError, match=rf"{method}\(\): {field} cannot be None"):
+        call(mod)
+    assert mod.preview() == ""
+    assert mod.list_events() == []
+    assert mod.list_on_actions() == []
+
+
+def test_event_and_on_action_creators_allow_nullable_and_unset_defaults_338(
+    tmp_path: Path,
+) -> None:
+    mod = Mod(tmp_path)
+    ev = mod.ensure_event(
+        "zz.20",
+        fire_only_once=None,
+        options=None,  # type: ignore[arg-type]
+        conditional_titles=None,  # type: ignore[arg-type]
+        conditional_descriptions=None,  # type: ignore[arg-type]
+    )
+    assert ev.fire_only_once is None
+    assert len(ev.options) == 1
+    oa = mod.ensure_on_action(
+        "on_zz_ok",
+        events=None,  # type: ignore[arg-type]
+        random_events=None,  # type: ignore[arg-type]
+        path=None,  # type: ignore[arg-type]
+    )
+    assert oa.events == []
+    assert oa.random_events == []
+    mod.save(require_changes=True)

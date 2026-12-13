@@ -66,7 +66,7 @@ def load_on_actions_file(path: Path, *, document: Document | None = None) -> lis
                     events=events,
                     random_events=random_events,
                     path=path,
-                    raw_block=block.body.strip(),
+                    raw_block=_dedent_body(block.body),
                     source_path=path,
                     source_occurrence=source_occurrence,
                 )
@@ -101,7 +101,10 @@ def _physical_lines(text: str) -> list[str]:
 def serialize_on_action(action: OnAction) -> str:
     if action.raw_block:
         body = _patch_on_action_body(action, action.raw_block)
-        return f"\t{action.id} = {{\n{_indent(body, 2)}\n\t}}"
+        indented = _indent(body, 2)
+        if indented:
+            return f"\t{action.id} = {{\n{indented}\n\t}}"
+        return f"\t{action.id} = {{\n\t}}"
     _require_entries("events", action.events)
     _require_entries("random_events", action.random_events)
     require_well_formed(action.effect, f"the effect of on_action '{action.id}'")
@@ -473,24 +476,57 @@ def _patch_actions_body(
     if append:
         for action in actions:
             if not _is_source_occurrence(action):
-                body = append_assignment(body, serialize_on_action(action).strip())
+                body = append_assignment(body, _dedent_body(serialize_on_action(action)))
     return body
+
+
+def _dedent_body(body: str) -> str:
+    """Strip common source indentation so re-serializing keeps relative indents."""
+
+    lines = _physical_lines(body)
+    if not lines:
+        return ""
+    if len(lines) == 1:
+        return lines[0].strip(" \t")
+    if lines[0].strip(" \t"):
+        first = lines[0].strip(" \t")
+        rest = lines[1:]
+        while rest and not rest[-1].strip(" \t"):
+            rest.pop()
+        if not rest:
+            return first
+        widths = [len(line) - len(line.lstrip(" \t")) for line in rest if line.strip(" \t")]
+        common = min(widths) if widths else 0
+        dedented_rest = [
+            line[common:].rstrip(" \t") if line.strip(" \t") else "" for line in rest
+        ]
+        return "\n".join([first, *dedented_rest])
+    while lines and not lines[0].strip(" \t"):
+        lines.pop(0)
+    while lines and not lines[-1].strip(" \t"):
+        lines.pop()
+    if not lines:
+        return ""
+    widths = [len(line) - len(line.lstrip(" \t")) for line in lines if line.strip(" \t")]
+    common = min(widths) if widths else 0
+    return "\n".join(
+        line[common:].rstrip(" \t") if line.strip(" \t") else "" for line in lines
+    )
 
 
 def _indent(text: str, count: int) -> str:
     """Put ``count`` tabs before every line of a body while preserving relative depth."""
 
     prefix = "\t" * count
-    lines = _physical_lines(text.strip("\r\n"))
+    lines = _physical_lines(text)
+    while lines and not lines[0].strip(" \t"):
+        lines.pop(0)
+    while lines and not lines[-1].strip(" \t"):
+        lines.pop()
     if not lines:
         return ""
-    first, rest = lines[0], lines[1:]
-    first_indent = len(first) - len(first.lstrip(" \t"))
-    widths = [len(line) - len(line.lstrip(" \t")) for line in rest if line.strip(" \t")]
-    if first_indent:
-        widths.append(first_indent)
+    widths = [len(line) - len(line.lstrip(" \t")) for line in lines if line.strip(" \t")]
     common = min(widths) if widths else 0
-    out = [prefix + first[min(first_indent, common) :].rstrip(" \t")]
-    for line in rest:
-        out.append(prefix + line[common:].rstrip(" \t") if line.strip(" \t") else "")
-    return "\n".join(out)
+    return "\n".join(
+        prefix + line[common:].rstrip(" \t") if line.strip(" \t") else "" for line in lines
+    )

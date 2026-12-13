@@ -23,6 +23,7 @@ from ._shared import MISSING, _D, _Missing
 from ._shared import (
     _check_field_names,
     _check_fields,
+    _check_model_lists,
     _create_arguments,
     _set_fields,
 )
@@ -212,6 +213,7 @@ class OnActionsLayer(CoreLayer):
                 ``overwrite`` cannot tell which occurrence to replace.
         """
         action_id = require_script_id(action_id, label="on-action ID")
+        _check_model_lists("create_on_action", OnAction, {"effect": effect})
         existing = self._on_action_occurrences.get(action_id, [])
         default_path = self.mod_root / "common" / "on_actions" / "mod_on_actions.txt"
         if path is None and overwrite and len(existing) > 1:
@@ -295,6 +297,15 @@ class OnActionsLayer(CoreLayer):
                 "ensure_on_action",
                 kwargs,
                 _create_arguments(self.create_on_action, skip={"action_id"}),
+            )
+            _check_model_lists(
+                "ensure_on_action",
+                OnAction,
+                {
+                    key: value
+                    for key, value in kwargs.items()
+                    if key not in {"events", "random_events"}
+                },
             )
         path_arg = kwargs.get("path")
         if len(occurrences) == 1 and path_arg is None:
