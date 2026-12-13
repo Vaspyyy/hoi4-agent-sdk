@@ -26,8 +26,11 @@ from ..countries import (
 )
 from ..paths import (
     require_country_tag,
+    require_script_id,
     safe_file_stem,
 )
+from ..script import pdx_value
+from ..syntax import require_entry
 from ..types import (
     Country,
     Leader,
@@ -43,6 +46,10 @@ from ._shared import (
 )
 
 
+class _InvalidCountryValueError(TypeError, ValueError):
+    """Wrong value type for a numeric country mapping (both TypeError and ValueError)."""
+
+
 def _check_country_values(method: str, values: Mapping[str, Any], *, allow_none: bool) -> None:
     """Refuse a colour, a list or a mapping of the wrong shape before anything changes.
 
@@ -50,7 +57,7 @@ def _check_country_values(method: str, values: Mapping[str, Any], *, allow_none:
     shape used to raise in the middle of the call or later in ``preview()``,
     with the country already changed.
     """
-    for name in ("popularities", "technologies"):
+    for name, singular in (("popularities", "popularity"), ("technologies", "technology")):
         if name not in values or (values[name] is None and allow_none):
             continue
         value = values[name]
@@ -59,6 +66,13 @@ def _check_country_values(method: str, values: Mapping[str, Any], *, allow_none:
                 f"{method}(): {name} must be a dict of names to numbers, "
                 f"got {type(value).__name__}"
             )
+        for key, entry_value in value.items():
+            if isinstance(entry_value, bool) or not isinstance(entry_value, int):
+                raise _InvalidCountryValueError(
+                    f"{method}(): {name} must be a dict of names to whole numbers (int), "
+                    f"got {type(entry_value).__name__} for {key!r}"
+                )
+            require_entry(key, pdx_value(entry_value), f"the {singular} '{key}'")
     if "ideas" in values and not (values["ideas"] is None and allow_none):
         value = values["ideas"]
         if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) for item in value):
@@ -150,6 +164,39 @@ class CountryAuthoringLayer(CharactersLayer):
             ValueError: ``tag`` is not a valid tag.
         """
         tag = require_country_tag(tag)
+        for field_name, text_value in (
+            ("name", name),
+            ("adjective", adjective),
+            ("ruling_party", ruling_party),
+            ("leader_name", leader_name),
+            ("oob", oob),
+        ):
+            if not isinstance(text_value, str):
+                raise TypeError(
+                    f"create_country(): {field_name} must be a string, "
+                    f"got {type(text_value).__name__}"
+                )
+        if leader_ideology is not None and not isinstance(leader_ideology, str):
+            raise TypeError(
+                "create_country(): leader_ideology must be a string or None, "
+                f"got {type(leader_ideology).__name__}"
+            )
+        if isinstance(capital, bool) or not isinstance(capital, int):
+            raise TypeError(
+                f"create_country(): capital must be an int, got {type(capital).__name__}"
+            )
+        if research_slots is not None and (
+            isinstance(research_slots, bool) or not isinstance(research_slots, int)
+        ):
+            raise TypeError(
+                "create_country(): research_slots must be an int or None, "
+                f"got {type(research_slots).__name__}"
+            )
+        if not isinstance(elections_allowed, bool):
+            raise TypeError(
+                "create_country(): elections_allowed must be a bool, "
+                f"got {type(elections_allowed).__name__}"
+            )
         _check_country_values(
             "create_country",
             {"color": color, "popularities": popularities, "ideas": ideas,
@@ -157,12 +204,21 @@ class CountryAuthoringLayer(CharactersLayer):
             allow_none=True,
         )
         existing = self._countries.get(tag)
+        deleted = self._deleted_countries.get(tag)
         if existing is not None and not overwrite:
             raise AlreadyExistsError(
                 f"Country tag '{tag}' already exists in the mod. "
                 "Use overwrite=True only when intentionally replacing that mod country."
             )
         if existing is None and not overwrite:
+            deleted_paths = (
+                {
+                    path.resolve(strict=False)
+                    for path in country_file_paths(self.mod_root, deleted)
+                }
+                if deleted is not None
+                else set()
+            )
             orphan_candidates = [
                 self.mod_root / "common" / "countries" / f"{tag}.txt",
                 self.mod_root / "common" / "characters" / f"{tag}_characters.txt",
@@ -171,7 +227,11 @@ class CountryAuthoringLayer(CharactersLayer):
             history_dir = self.mod_root / "history" / "countries"
             if history_dir.is_dir():
                 orphan_candidates.extend(sorted(history_dir.glob(f"{tag}*.txt")))
-            conflicts = [path for path in orphan_candidates if path.exists()]
+            conflicts = [
+                path
+                for path in orphan_candidates
+                if path.exists() and path.resolve(strict=False) not in deleted_paths
+            ]
             if conflicts:
                 displayed = ", ".join(self._display_path(path) for path in conflicts)
                 raise FileExistsError(
@@ -221,6 +281,7 @@ class CountryAuthoringLayer(CharactersLayer):
             )
             return self._output_path(relative) if relative is not None else None
 
+        source_country = existing if existing is not None else deleted
         leader = Leader(
             name=leader_name,
             character_id=leader_id,
@@ -245,19 +306,25 @@ class CountryAuthoringLayer(CharactersLayer):
             oob=oob,
             recruited_characters=[leader.character_id],
             definition_path=(
-                preserved_mod_path(existing.definition_path) if existing is not None else None
+                preserved_mod_path(source_country.definition_path)
+                if source_country is not None
+                else None
             ),
             history_path=(
-                preserved_mod_path(existing.history_path) if existing is not None else None
+                preserved_mod_path(source_country.history_path)
+                if source_country is not None
+                else None
             ),
             # The leader's character goes to the mod's own character file of
             # the tag: a file of the game holds its whole roster, and a file
             # of that name in the mod would replace all of it.
             character_path=(
-                existing.character_path.resolve(strict=False)
-                if existing is not None
-                and existing.character_path is not None
-                and existing.character_path.resolve(strict=False).is_relative_to(self.mod_root)
+                source_country.character_path.resolve(strict=False)
+                if source_country is not None
+                and source_country.character_path is not None
+                and source_country.character_path.resolve(strict=False).is_relative_to(
+                    self.mod_root
+                )
                 else self._output_path(self._default_character_file(tag))
             ),
             touched_fields={"*"},
@@ -267,43 +334,50 @@ class CountryAuthoringLayer(CharactersLayer):
             # stays what the game gives the tag.
             country.graphical_culture, country.graphical_culture_2d = inherited_cultures
             country.color_ui = inherited_color_ui
-        self._countries[tag] = country
-        self._note_country_files(country)
-        self._created_country_tags.add(tag)
-        self._dirty.add("countries")
-        self._dirty_countries.add(tag)
-        self._sync_country_loc(country)
-        leader_character = Character(
-            id=leader.character_id,
-            country_tag=tag,
-            name=leader.name,
-            portraits=[
-                CharacterPortrait(
-                    channel="civilian",
-                    large=f"GFX_portrait_{tag}_{leader.portrait_slug}",
-                )
-            ],
-            roles=[CountryLeaderRole(ideology=leader.ideology)],
-        )
-        self.create_character(
-            tag,
-            leader_character,
-            recruit=False,
-            overwrite=overwrite,
-        )
+        snapshot = self._snapshot()
+        try:
+            self._deleted_countries.pop(tag, None)
+            self._countries[tag] = country
+            self._note_country_files(country)
+            self._created_country_tags.add(tag)
+            self._dirty.add("countries")
+            self._dirty_countries.add(tag)
+            self._sync_country_loc(country)
+            leader_character = Character(
+                id=leader.character_id,
+                country_tag=tag,
+                name=leader.name,
+                portraits=[
+                    CharacterPortrait(
+                        channel="civilian",
+                        large=f"GFX_portrait_{tag}_{leader.portrait_slug}",
+                    )
+                ],
+                roles=[CountryLeaderRole(ideology=leader.ideology)],
+            )
+            self.create_character(
+                tag,
+                leader_character,
+                recruit=False,
+                overwrite=overwrite or deleted is not None,
+                path=country.character_path,
+            )
 
-        ideas_dir = self.mod_root / "common" / "ideas"
-        if ideas_dir.exists():
-            name_lower = safe_file_stem(name.lower(), fallback=tag.lower())
-            candidates = [
-                name_lower,
-                tag.lower(),
-            ]
-            for stem in candidates:
-                p = ideas_dir / f"{stem}.txt"
-                if p.exists():
-                    self._cached_idea_file[tag] = p
-                    break
+            ideas_dir = self.mod_root / "common" / "ideas"
+            if ideas_dir.exists():
+                name_lower = safe_file_stem(name.lower(), fallback=tag.lower())
+                candidates = [
+                    name_lower,
+                    tag.lower(),
+                ]
+                for stem in candidates:
+                    p = ideas_dir / f"{stem}.txt"
+                    if p.exists():
+                        self._cached_idea_file[tag] = p
+                        break
+        except Exception:
+            self._restore(snapshot)
+            raise
 
         return country
 
@@ -361,6 +435,57 @@ class CountryAuthoringLayer(CharactersLayer):
             {f"leader_{key}": value for key, value in leader_kwargs.items()},
             leader_fields,
         )
+        custom_leader_id = ""
+        if "leader" in other_kwargs:
+            leader_arg = other_kwargs.pop("leader")
+            if leader_kwargs:
+                raise ValueError(
+                    "update_country(): pass either leader= or leader_* fields, not both"
+                )
+            if leader_arg is None:
+                raise ValueError(
+                    "update_country(): leader cannot be cleared with None; "
+                    "use delete_character() or remove_character_role() instead."
+                )
+            if not isinstance(leader_arg, Leader):
+                raise TypeError(
+                    "update_country(): leader must be a Leader object, "
+                    f"got {type(leader_arg).__name__}"
+                )
+            for attr in ("name", "character_id", "ideology", "portrait_slug"):
+                attr_val = getattr(leader_arg, attr)
+                if not isinstance(attr_val, str):
+                    raise TypeError(
+                        f"update_country(): leader.{attr} must be a string, "
+                        f"got {type(attr_val).__name__}"
+                    )
+            if leader_arg.character_id:
+                if country.leader is not None and country.leader.character_id:
+                    if leader_arg.character_id != country.leader.character_id:
+                        raise ValueError("Leader character IDs are immutable")
+                else:
+                    custom_leader_id = require_script_id(
+                        leader_arg.character_id, label="character ID"
+                    )
+                    if self.get_character(custom_leader_id, default=None) is not None:
+                        raise AlreadyExistsError(
+                            f"Character '{custom_leader_id}' already exists. "
+                            "Use overwrite=True only for deliberate replacement.",
+                            kind="character",
+                            id=custom_leader_id,
+                        )
+            leader_kwargs["name"] = leader_arg.name
+            if (
+                country.leader is None
+                or not country.leader.character_id
+                or leader_arg.ideology != country.leader.ideology
+            ):
+                leader_kwargs["ideology"] = leader_arg.ideology
+            if leader_arg.portrait_slug and (
+                country.leader is None
+                or leader_arg.portrait_slug != country.leader.portrait_slug
+            ):
+                leader_kwargs["portrait_slug"] = leader_arg.portrait_slug
         _check_country_values("update_country", other_kwargs, allow_none=False)
         leader_can_be_none = _nullable_fields(Leader) or frozenset()
         for key, value in leader_kwargs.items():
@@ -404,98 +529,149 @@ class CountryAuthoringLayer(CharactersLayer):
                 "to put the election in. Pass ruling_party (and elections_allowed) in "
                 "the same call to create one."
             )
-        self._materialize_country_override(country)
-        if other_kwargs:
-            _set_fields(country, other_kwargs)
-            if "color" in other_kwargs and "color_ui" not in other_kwargs:
-                # A new map colour without its own UI colour: the UI follows it.
-                country.color_ui = None
-        legacy: dict[str, Any] = {}
-        recruit_leader = True
-        if leader_kwargs:
-            if country.leader is None:
-                slug = self._free_leader_slug(tag)
-                country.leader = Leader(
-                    name="Leader", character_id=f"{tag}_{slug}", portrait_slug=slug
-                )
-            elif not country.leader.character_id:
-                # An old-style ``create_country_leader`` block becomes a
-                # character under an id no one uses yet. A block at the top
-                # of the history goes and the country recruits the
-                # character; a block under a condition is replaced by the
-                # recruitment in the same place.
+        snapshot = self._snapshot()
+        try:
+            self._materialize_country_override(country)
+            if other_kwargs:
+                _set_fields(country, other_kwargs)
+                if "color" in other_kwargs and "color_ui" not in other_kwargs:
+                    # A new map colour without its own UI colour: the UI follows it.
+                    country.color_ui = None
+            legacy: dict[str, Any] = {}
+            recruit_leader = True
+            if leader_kwargs:
+                if country.leader is None:
+                    if custom_leader_id:
+                        leader_id = custom_leader_id
+                        slug = leader_kwargs.get("portrait_slug") or leader_id.removeprefix(
+                            f"{tag}_"
+                        )
+                    else:
+                        slug = self._free_leader_slug(tag)
+                        leader_id = f"{tag}_{slug}"
+                    country.leader = Leader(
+                        name="Leader", character_id=leader_id, portrait_slug=slug
+                    )
+                elif not country.leader.character_id:
+                    # An old-style ``create_country_leader`` block becomes a
+                    # character under an id no one uses yet. A block at the top
+                    # of the history goes and the country recruits the
+                    # character; a block under a condition is replaced by the
+                    # recruitment in the same place.
+                    self._materialize_country_history(country)
+                    if custom_leader_id:
+                        leader_id = custom_leader_id
+                        slug = leader_kwargs.get("portrait_slug") or leader_id.removeprefix(
+                            f"{tag}_"
+                        )
+                    else:
+                        slug = self._free_leader_slug(tag)
+                        leader_id = f"{tag}_{slug}"
+                    old_name = country.leader.name
+                    legacy = legacy_leader_details(country.raw_history, old_name)
+                    recruit_leader = not legacy_leader_is_conditional(
+                        country.raw_history, old_name
+                    )
+                    country.raw_history = remove_legacy_leader(
+                        country.raw_history, old_name, recruit=leader_id
+                    )
+                    country.leader.character_id = leader_id
+                    country.leader.portrait_slug = slug
+                _set_fields(country.leader, leader_kwargs, method="update_country")
+                leader_id = country.leader.character_id
+                if leader_id and self.get_character(leader_id, default=None) is None:
+                    # No one defines the leader's character yet (an old-style
+                    # block, or a country without a leader): the character
+                    # itself is created, so a save writes it whoever writes the
+                    # character file, and the country recruits it.
+                    if recruit_leader:
+                        if leader_id not in country.recruited_characters:
+                            country.recruited_characters.append(leader_id)
+                        country.touched_fields.add("recruited_characters")
+                    if not country.leader.portrait_slug:
+                        country.leader.portrait_slug = leader_id.removeprefix(f"{tag}_")
+                    created_leader = self.create_character(
+                        tag,
+                        Character(
+                            id=country.leader.character_id,
+                            country_tag=tag,
+                            name=country.leader.name,
+                            # An old-style block keeps its picture, traits and
+                            # expiry; a portrait slug passed in this call wins.
+                            portraits=[
+                                CharacterPortrait(
+                                    channel="civilian",
+                                    large=(
+                                        legacy["picture"]
+                                        if "picture" in legacy
+                                        and "portrait_slug" not in leader_kwargs
+                                        else f"GFX_portrait_{tag}_{country.leader.portrait_slug}"
+                                    ),
+                                )
+                            ],
+                            roles=[
+                                CountryLeaderRole(
+                                    ideology=country.leader.ideology,
+                                    traits=list(legacy.get("traits", [])),
+                                    **(
+                                        {"expire": legacy["expire"]}
+                                        if "expire" in legacy
+                                        else {}
+                                    ),
+                                )
+                            ],
+                        ),
+                        recruit=False,
+                    )
+                    if country.character_path is None:
+                        country.character_path = created_leader.path
+            country.touched_fields.update(other_kwargs)
+            country.touched_fields.update(f"leader_{key}" for key in leader_kwargs)
+            if "technologies" in other_kwargs:
                 self._materialize_country_history(country)
-                slug = self._free_leader_slug(tag)
-                old_name = country.leader.name
-                legacy = legacy_leader_details(country.raw_history, old_name)
-                recruit_leader = not legacy_leader_is_conditional(country.raw_history, old_name)
-                country.raw_history = remove_legacy_leader(
-                    country.raw_history, old_name, recruit=f"{tag}_{slug}"
+                self._synchronize_pending_country_technologies(country)
+            if {"name", "adjective", "popularities", "ruling_party"} & set(other_kwargs):
+                self._sync_country_loc(
+                    country,
+                    names="name" in other_kwargs,
+                    adjective=bool({"name", "adjective"} & set(other_kwargs)),
+                    leader=False,
                 )
-                country.leader.character_id = f"{tag}_{slug}"
-                country.leader.portrait_slug = slug
-            _set_fields(country.leader, leader_kwargs, method="update_country")
-            leader_id = country.leader.character_id
-            if leader_id and self.get_character(leader_id, default=None) is None:
-                # No one defines the leader's character yet (an old-style
-                # block, or a country without a leader): the character
-                # itself is created, so a save writes it whoever writes the
-                # character file, and the country recruits it.
-                if recruit_leader:
-                    if leader_id not in country.recruited_characters:
-                        country.recruited_characters.append(leader_id)
-                    country.touched_fields.add("recruited_characters")
-                if not country.leader.portrait_slug:
-                    country.leader.portrait_slug = leader_id.removeprefix(f"{tag}_")
-                self.create_character(
-                    tag,
-                    Character(
-                        id=country.leader.character_id,
-                        country_tag=tag,
-                        name=country.leader.name,
-                        # An old-style block keeps its picture, traits and
-                        # expiry; a portrait slug passed in this call wins.
-                        portraits=[
-                            CharacterPortrait(
-                                channel="civilian",
-                                large=(
-                                    legacy["picture"]
-                                    if "picture" in legacy and "portrait_slug" not in leader_kwargs
-                                    else f"GFX_portrait_{tag}_{country.leader.portrait_slug}"
-                                ),
-                            )
-                        ],
-                        roles=[
-                            CountryLeaderRole(
-                                ideology=country.leader.ideology,
-                                traits=list(legacy.get("traits", [])),
-                                **({"expire": legacy["expire"]} if "expire" in legacy else {}),
-                            )
-                        ],
-                    ),
-                    recruit=False,
+            if leader_kwargs and country.leader is not None and country.leader.character_id:
+                leader_id = country.leader.character_id
+                loc_target = (
+                    self.mod_root
+                    / "localisation"
+                    / "english"
+                    / f"{country.tag}_country_l_english.yml"
                 )
-        country.touched_fields.update(other_kwargs)
-        country.touched_fields.update(f"leader_{key}" for key in leader_kwargs)
-        if "technologies" in other_kwargs:
-            self._materialize_country_history(country)
-            self._synchronize_pending_country_technologies(country)
-        if {"name", "adjective", "popularities", "ruling_party"} & set(
-            other_kwargs
-        ) or leader_kwargs:
-            self._sync_country_loc(
-                country,
-                names="name" in other_kwargs,
-                adjective=bool({"name", "adjective"} & set(other_kwargs)),
-                leader=bool(leader_kwargs),
-            )
-        if leader_kwargs and country.leader is not None:
-            self._sync_leader_character_model(
-                country, portrait="portrait_slug" in leader_kwargs
-            )
-        self._note_country_files(country)
-        self._dirty.add("countries")
-        self._dirty_countries.add(tag)
+                current_name = self.get_loc(leader_id, default=None)
+                if "name" in leader_kwargs and current_name != country.leader.name:
+                    self.set_loc(
+                        leader_id,
+                        country.leader.name,
+                        path=None if leader_id in self._loc_sources else loc_target,
+                    )
+                elif current_name is None:
+                    self.set_loc(leader_id, country.leader.name, path=loc_target)
+                desc_key = f"{leader_id}_desc"
+                if self.get_loc(desc_key, default=None) is None:
+                    self.set_loc(
+                        desc_key, f"{country.leader.name} (leader)", path=loc_target
+                    )
+            if leader_kwargs and country.leader is not None:
+                self._sync_leader_character_model(
+                    country,
+                    name="name" in leader_kwargs,
+                    ideology="ideology" in leader_kwargs,
+                    portrait="portrait_slug" in leader_kwargs,
+                )
+            self._note_country_files(country)
+            self._dirty.add("countries")
+            self._dirty_countries.add(tag)
+        except Exception:
+            self._restore(snapshot)
+            raise
         return country
 
     def _note_country_files(self, country: Country) -> None:
@@ -525,39 +701,91 @@ class CountryAuthoringLayer(CharactersLayer):
             number += 1
         return f"leader_{number}"
 
-    def _sync_leader_character_model(self, country: Country, *, portrait: bool = True) -> None:
+    def _sync_leader_character_model(
+        self,
+        country: Country,
+        *,
+        name: bool = True,
+        ideology: bool = True,
+        portrait: bool = True,
+    ) -> None:
         leader = country.leader
-        if leader is None:
+        if leader is None or not leader.character_id:
             return
-        character = self._characters.get(leader.character_id)
+        character = self.get_character(leader.character_id, default=None)
         if character is None:
             return
-        self._materialize_character_override(character)
-        character.name = leader.name
         portrait_slug = (
             leader.portrait_slug
             or leader.character_id.removeprefix(country.tag + "_")
         )
-        character.touched_fields.add("name")
-        # The portraits follow a new portrait slug; a change of the name or
-        # the ideology leaves the leader's pictures as they are.
-        if portrait or not character.portraits:
-            character.portraits = [
-                CharacterPortrait(
-                    channel="civilian",
-                    large=f"GFX_portrait_{country.tag}_{portrait_slug}",
-                )
-            ]
-            character.touched_fields.add("portraits")
+        large = f"GFX_portrait_{country.tag}_{portrait_slug}"
+        civilian = next(
+            (
+                item
+                for item in character.portraits
+                if item.channel == "civilian" and item.large
+            ),
+            None,
+        ) or next(
+            (item for item in character.portraits if item.channel == "civilian"),
+            None,
+        )
         roles = [
             role
             for role in character.roles
             if isinstance(role, CountryLeaderRole)
         ]
-        if len(roles) == 1:
-            roles[0].ideology = leader.ideology
-            roles[0].touched_fields.add("ideology")
-            character.touched_fields.add("roles")
+        target_role: CountryLeaderRole | None = roles[0] if len(roles) == 1 else None
+        target_instance = None
+        if target_role is None and not roles:
+            instance_roles = [
+                (instance, role)
+                for instance in character.instances
+                for role in instance.roles
+                if isinstance(role, CountryLeaderRole)
+            ]
+            if len(instance_roles) == 1:
+                target_instance, target_role = instance_roles[0]
+
+        needs_name = name and character.name != leader.name
+        needs_portrait = (
+            portrait and (civilian is None or civilian.large != large)
+        ) or (not character.portraits and leader.character_id in self._characters)
+        needs_ideology = (
+            ideology
+            and target_role is not None
+            and target_role.ideology != leader.ideology
+        )
+        if not (needs_name or needs_portrait or needs_ideology):
+            return
+
+        self._materialize_character_override(character)
+        if character.path is not None:
+            self._note_target(character.path)
+        if needs_name:
+            character.name = leader.name
+            character.touched_fields.add("name")
+        # The portraits follow a new portrait slug; a change of the name or
+        # the ideology leaves the leader's pictures as they are. Updating the
+        # civilian large portrait preserves any civilian small and military
+        # portrait channels on the same character.
+        if needs_portrait:
+            if civilian is not None:
+                civilian.large = large
+            else:
+                character.portraits.append(
+                    CharacterPortrait(channel="civilian", large=large)
+                )
+            character.touched_fields.add("portraits")
+        if needs_ideology and target_role is not None:
+            target_role.ideology = leader.ideology
+            target_role.touched_fields.add("ideology")
+            if target_instance is not None:
+                target_instance.touched_fields.add("roles")
+                character.touched_fields.add("instances")
+            else:
+                character.touched_fields.add("roles")
         self._mark_character_dirty(character)
 
     def delete_country(self, tag: str) -> None:
@@ -586,17 +814,58 @@ class CountryAuthoringLayer(CharactersLayer):
         del self._countries[tag]
         self._deleted_countries[tag] = country
         self._created_country_tags.discard(tag)
-        # The characters of the country's own file go with it (the save
-        # would otherwise write the file again right after deleting it),
-        # and so do their names.
+        # Characters of the country's own file (and mod characters created for
+        # the tag in this session or in its own files) go with it, and so do
+        # their localisation keys.
         removed_characters: list[str] = []
+        touched_character_files: set[Path] = set()
+        mod_root_resolved = self.mod_root.resolve(strict=False)
+        country_char_resolved = (
+            country.character_path.resolve(strict=False)
+            if country.character_path is not None
+            else None
+        )
+        for character_id, character in list(self._characters.items()):
+            char_path_resolved = (
+                character.path.resolve(strict=False)
+                if character.path is not None
+                else None
+            )
+            same_roster = (
+                country_char_resolved is not None
+                and char_path_resolved == country_char_resolved
+            )
+            owned_by_country = character.country_tag == tag and (
+                char_path_resolved is None
+                or char_path_resolved.is_relative_to(mod_root_resolved)
+            )
+            if same_roster or owned_by_country:
+                del self._characters[character_id]
+                self._dirty_characters.discard(character_id)
+                removed_characters.append(character_id)
+                if character.path is not None:
+                    touched_character_files.add(character.path)
         if country.character_path is not None:
-            for character_id, character in list(self._characters.items()):
-                if character.path == country.character_path:
-                    del self._characters[character_id]
-                    self._dirty_characters.discard(character_id)
-                    removed_characters.append(character_id)
             self._dirty_character_files.discard(country.character_path)
+            touched_character_files.add(country.character_path)
+        for path in touched_character_files:
+            resolved_path = path.resolve(strict=False)
+            still_used = any(
+                character.path is not None
+                and character.path.resolve(strict=False) == resolved_path
+                for character in self._characters.values()
+            )
+            if not still_used:
+                self._dirty_character_files.discard(path)
+                if path.exists() and resolved_path != country_char_resolved:
+                    self._dirty_character_files.add(path)
+                    self._dirty.add("characters")
+            else:
+                self._dirty_character_files.add(path)
+                self._dirty.add("characters")
+        if not self._dirty_characters and not self._dirty_character_files:
+            self._dirty.discard("characters")
+        if removed_characters or country.character_path is not None:
             self._reload_on_discard.add("characters")
         loc_keys: list[str] = []
         for suffix in _country_localisation_suffixes(country):

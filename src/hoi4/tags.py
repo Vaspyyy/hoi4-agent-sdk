@@ -4,6 +4,7 @@ Country Tag Management
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from collections.abc import Iterable
 
@@ -76,6 +77,18 @@ def tag_file_mapping(root: Path | ContentView) -> dict[str, str]:
     return _tag_files_mapping(view.glob("common/country_tags", "*.txt").values())
 
 
+def _country_definition_relative(declared: str) -> Path | None:
+    """Resolve a tag-file target relative to ``common/``."""
+
+    cleaned = declared.replace("\\", "/").lstrip("/")
+    if not cleaned:
+        return None
+    relative = Path(cleaned)
+    if relative.is_absolute() or ".." in relative.parts:
+        return None
+    return Path("common") / relative
+
+
 def resolve_country_filename(
     base: Path | ContentView, tag: str, mapping: dict[str, str] | None = None
 ) -> Path | None:
@@ -84,9 +97,11 @@ def resolve_country_filename(
     mapping = mapping if mapping is not None else tag_file_mapping(view)
     rel = mapping.get(tag)
     if rel:
-        found = view.file(Path("common") / "countries" / Path(rel).name)
-        if found is not None:
-            return found
+        target = _country_definition_relative(rel)
+        if target is not None:
+            found = view.file(target)
+            if found is not None:
+                return found
     return view.file(Path("common") / "countries" / f"{tag}.txt")
 
 
@@ -121,32 +136,44 @@ def add_country_tag(mod_root: Path, tag: str) -> Path:
     return p
 
 
+_PHYSICAL_NEWLINE_RE = re.compile(r"\r\n|\r|\n")
+
+
 def sort_generated_country_tags(text: str) -> str:
     """Canonicalize an SDK-owned generated country-tag table."""
 
     # A registration that owns its whole line (no comment, nothing else on
     # it) is canonical and sorted; the last one of a tag wins. Every other
     # line, comments and commented registrations included, stays first in
-    # its original order.
+    # its original order. Split strictly on CR/LF physical newlines so Unicode
+    # line separators inside comments (e.g. U+2028/U+2029/U+0085) stay intact.
+    normalized = _PHYSICAL_NEWLINE_RE.sub("\n", text)
     entries: dict[str, str] = {}
     owned: list[tuple[int, int]] = []
-    for item in _tag_registrations(text):
+    for item in _tag_registrations(normalized):
         if type(item.value) is not Scalar or not item.value.quoted:
             continue
-        line_start = text.rfind("\n", 0, item.start) + 1
-        line_end = text.find("\n", item.end)
-        line_end = len(text) if line_end < 0 else line_end
-        if text[line_start : item.start].strip() or text[item.end : line_end].strip():
+        line_start = normalized.rfind("\n", 0, item.start) + 1
+        line_end = normalized.find("\n", item.end)
+        line_end = len(normalized) if line_end < 0 else line_end
+        if (
+            normalized[line_start : item.start].strip(" \t")
+            or normalized[item.end : line_end].strip(" \t")
+        ):
             continue
-        entries[item.name] = text[item.start : item.end]
+        entries[item.name] = normalized[item.start : item.end]
         owned.append((line_start, line_end))
     remaining: list[str] = []
     position = 0
     for start, end in owned:
-        remaining.append(text[position:start])
+        remaining.append(normalized[position:start])
         position = end
-    remaining.append(text[position:])
-    other = [line.rstrip() for line in "".join(remaining).splitlines() if line.strip()]
+    remaining.append(normalized[position:])
+    other = [
+        line.rstrip(" \t")
+        for line in "".join(remaining).split("\n")
+        if line.strip(" \t")
+    ]
     lines = [*other, *(entries[tag] for tag in sorted(entries))]
     return "\n".join(lines) + ("\n" if lines else "")
 
