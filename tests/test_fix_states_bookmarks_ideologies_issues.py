@@ -8,6 +8,7 @@ Covers:
 - #142 / #276 / #363 (update_state(history=...) replaces modeled fields cleanly)
 - #161 (copied BookmarkCountry models serialize current field values)
 - #181 (inserting into comment-only state blocks preserves comments)
+- #182 / #333 (state_index reflects pending created/split/updated states and cache invalidation before save)
 - #196 (clearing is_demilitarized_zone on a session-created state persists)
 - #215 (appending a statement to a state block keeps trailing whitespace on previous line)
 - #224 (bookmark updates reject bookkeeping fields with documented TypeError)
@@ -30,7 +31,7 @@ from pathlib import Path
 
 import pytest
 
-from hoi4 import BookmarkCountry, Mod, ReadOnlyError
+from hoi4 import BookmarkCountry, Focus, Mod, ReadOnlyError, effects
 from hoi4.bookmarks import (
     Bookmark,
     load_bookmarks_file,
@@ -1015,3 +1016,215 @@ def test_serializer_invariants_bom_crlf_and_byte_identity(tmp_path: Path) -> Non
     reloaded = Mod(tmp_path)
     assert reloaded.load_diagnostics == ()
     assert [issue for issue in reloaded.validate(stage="build") if issue.severity == "error"] == []
+
+
+# ── #182 & #333: state_index reflects pending states before save ─────────
+
+
+def _setup_mod_with_two_province_state(tmp_path: Path) -> Path:
+    root = tmp_path / "mod"
+    _write(
+        root,
+        "map/definition.csv",
+        (
+            "1;1;1;1;land;false;plains;1\n"
+            "2;2;2;2;land;false;plains;1\n"
+            "3;3;3;3;land;false;plains;1\n"
+        ),
+    )
+    mod = Mod(root)
+    mod.create_state([1, 2], owner="TST", cores=["TST"], name="Core Land")
+    mod.create_country("TST", "Testland", capital=1)
+    mod.create_focus_tree("tst_tree", "TST")
+    mod.save(require_changes=True)
+    return root
+
+
+def test_issue_182_created_and_split_states_visible_to_index_search_and_validation_before_save(
+    tmp_path: Path,
+) -> None:
+    root = _setup_mod_with_two_province_state(tmp_path)
+    mod = Mod(root)
+    # Warm cache before transactional edits.
+    assert [entry["id"] for entry in mod.state_index()] == [1]
+
+    with mod.transaction():
+        created = mod.create_state([3], owner="TST", cores=["TST"], name="New Bavaria")
+        mod.update_country("TST", capital=created.id)
+        mod.add_focus(
+            "tst_tree",
+            Focus(
+                id="TST_develop_new",
+                x=0,
+                y=0,
+                completion_reward=f"{created.id} = {{ add_extra_state_shared_building_slots = 1 }}",
+            ),
+        )
+
+        assert created.id in {entry["id"] for entry in mod.state_index()}
+        assert created.id in {entry["id"] for entry in mod.state_index(include_vanilla=False)}
+        assert [entry["id"] for entry in mod.find_state("New Bavaria")] == [created.id]
+        assert mod.get_state_name_map()[created.id] == "New Bavaria"
+
+        codes = [issue.code for issue in mod.validate(stage="build")]
+        assert "capital_ref" not in codes
+        assert "unknown_state_reference" not in codes
+
+    # Transaction rollback removes pending state from index and search.
+    assert [entry["id"] for entry in mod.state_index()] == [1]
+    assert mod.find_state("New Bavaria") == []
+
+    with mod.transaction():
+        split = mod.split_state(1, [2], name="Split Capital")
+        mod.update_country("TST", capital=split.id)
+        mod.add_focus(
+            "tst_tree",
+            Focus(
+                id="TST_develop_split",
+                x=0,
+                y=0,
+                completion_reward=f"{split.id} = {{ add_extra_state_shared_building_slots = 1 }}",
+            ),
+        )
+
+        assert split.id in {entry["id"] for entry in mod.state_index()}
+        assert [entry["id"] for entry in mod.find_state("Split Capital")] == [split.id]
+
+        codes = [issue.code for issue in mod.validate(stage="build")]
+        assert "capital_ref" not in codes
+        assert "unknown_state_reference" not in codes
+
+    assert [entry["id"] for entry in mod.state_index()] == [1]
+
+
+def test_issue_333_state_index_and_validate_see_pending_creations_and_updates_before_save(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "mod"
+    _write(
+        root,
+        "map/definition.csv",
+        (
+            "0;0;0;0;land;false;unknown;0\n"
+            "1;10;0;0;land;false;plains;1\n"
+            "2;20;0;0;land;false;plains;1\n"
+        ),
+    )
+    _write(
+        root,
+        "history/states/1-Alpha.txt",
+        (
+            "state = {\n"
+            "\tid = 1\n"
+            '\tname = "STATE_1"\n'
+            "\tmanpower = 1000\n"
+            "\tstate_category = rural\n"
+            "\tprovinces = { 1 }\n"
+            "\thistory = {\n"
+            "\t\towner = AAA\n"
+            "\t\tadd_core_of = AAA\n"
+            "\t}\n"
+            "}\n"
+        ),
+    )
+    setup = Mod(root)
+    setup.set_loc("STATE_1", "Alpha")
+    setup.create_country("AAA", "Alpha", capital=1)
+    setup.create_country("BBB", "Beta", capital=1)
+    setup.save(require_changes=True)
+
+    mod = Mod(root)
+    # Warm _state_index_cache before mutating states.
+    assert [entry["id"] for entry in mod.state_index()] == [1]
+    assert [entry["id"] for entry in mod.state_index(include_vanilla=False)] == [1]
+
+    created = mod.create_state([2], name="New Beta", owner="BBB", cores=["BBB"], state_id=2)
+    assert created.id == 2
+    mod.update_country("BBB", capital=2)
+
+    by_id = {entry["id"]: entry for entry in mod.state_index()}
+    assert 2 in by_id
+    assert by_id[2]["owner"] == "BBB"
+    assert by_id[2]["display_name"] == "New Beta"
+    assert mod.get_state_name_map()[2] == "New Beta"
+    assert [entry["id"] for entry in mod.find_state("New Beta")] == [2]
+
+    issues = mod.validate(stage="build")
+    assert not [issue for issue in issues if issue.code == "capital_ref"]
+    effect_issues = mod.validate_effect(effects.transfer_state(2, "AAA"))
+    assert not [issue for issue in effect_issues if issue.code == "unknown_state_reference"]
+
+    # Mutators invalidate both include_vanilla=True and include_vanilla=False caches.
+    mod.set_loc("STATE_NEW", "Renamed Alpha")
+    assert mod.state_index(include_vanilla=True)[0]["owner"] == "AAA"
+    assert mod.state_index(include_vanilla=False)[0]["owner"] == "AAA"
+
+    mod.set_state_owner(1, "BBB")
+    mod.update_state(1, name="STATE_NEW")
+
+    entry = mod.state_index(include_vanilla=False)[0]
+    assert entry["owner"] == "BBB"
+    assert entry["name"] == "STATE_NEW"
+    assert entry["display_name"] == "Renamed Alpha"
+    assert mod.get_state_name_map()[1] == "Renamed Alpha"
+    matches = mod.find_state("Renamed Alpha")
+    assert len(matches) == 1
+    assert matches[0]["id"] == 1
+    assert matches[0]["owner"] == "BBB"
+
+    # update_state(history=...) and core mutators also invalidate cached index.
+    mod.update_state(1, history="owner = AAA\nadd_core_of = AAA\n")
+    assert mod.state_index(include_vanilla=False)[0]["owner"] == "AAA"
+    mod.add_state_core(1, "BBB")
+    assert mod._state_index_cache == {}
+    mod.state_index(include_vanilla=False)
+    mod.remove_state_core(1, "BBB")
+    assert mod._state_index_cache == {}
+
+
+def test_issue_333_state_index_reflects_materialized_vanilla_and_base_mod_overrides_and_deletions(
+    tmp_path: Path,
+) -> None:
+    game = tmp_path / "game"
+    base = tmp_path / "base"
+    mod_root = tmp_path / "mod"
+    mod_root.mkdir()
+
+    _write(
+        game,
+        "map/definition.csv",
+        "1;1;1;1;land;false;plains;1\n2;2;2;2;land;false;plains;1\n",
+    )
+    _write(
+        game,
+        "history/states/1-Berlin.txt",
+        'state = { id = 1 name = "STATE_1" provinces = { 1 } history = { owner = GER add_core_of = GER } }\n',
+    )
+    _write(
+        base,
+        "history/states/2-Rome.txt",
+        'state = { id = 2 name = "STATE_2" provinces = { 2 } history = { owner = ITA add_core_of = ITA } }\n',
+    )
+    _write(game, "common/country_tags/00_tags.txt", 'GER = "countries/GER.txt"\nITA = "countries/ITA.txt"\n')
+    _write(game, "common/countries/GER.txt", "color = { 10 20 30 }\n")
+    _write(game, "common/countries/ITA.txt", "color = { 40 50 60 }\n")
+
+    mod = Mod(mod_root, hoi4_install=game, base_mod_paths=[base])
+    before_all = {entry["id"]: entry for entry in mod.state_index(include_vanilla=True)}
+    assert before_all[1]["source_layer"] == "vanilla"
+    assert before_all[2]["source_layer"] == "base_mod"
+    assert mod.state_index(include_vanilla=False) == []
+
+    # Materializing a base_mod override updates source_layer and appears in mod-only index.
+    mod.set_state_owner(2, "GER")
+    after_all = {entry["id"]: entry for entry in mod.state_index(include_vanilla=True)}
+    assert after_all[1]["source_layer"] == "vanilla"
+    assert after_all[2]["source"] == "mod"
+    assert after_all[2]["source_layer"] == "mod"
+    assert after_all[2]["owner"] == "GER"
+    assert [entry["id"] for entry in mod.state_index(include_vanilla=False)] == [2]
+
+    # Deleting state 2 removes it from state_index() immediately before save().
+    mod.move_provinces([2], 1, delete_empty_states=True, reassign_map_buildings=False)
+    assert [entry["id"] for entry in mod.state_index(include_vanilla=True)] == [1]
+    assert [entry["id"] for entry in mod.state_index(include_vanilla=False)] == [1]

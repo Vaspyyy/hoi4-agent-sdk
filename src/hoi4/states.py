@@ -1152,6 +1152,25 @@ def state_header_of(root: Block) -> tuple[int, str, str | None] | None:
     return sid, block.scalar("name") or "", owner
 
 
+def _state_index_entry(
+    state_id: int,
+    name: str,
+    owner: str | None,
+    path: Path,
+) -> dict[str, Any]:
+    """Build one raw ``build_state_index`` entry dictionary."""
+
+    filename_name = _state_name_from_filename(path, state_id)
+    return {
+        "id": state_id,
+        "name": name,
+        "display_name": filename_name or name,
+        "file_name": filename_name,
+        "owner": owner or None,
+        "path": str(path),
+    }
+
+
 def build_state_index(
     states_dir: Path | Iterable[Path],
     *,
@@ -1170,17 +1189,7 @@ def build_state_index(
         if found is None:
             continue
         sid, name, owner = found
-        filename_name = _state_name_from_filename(f, sid)
-        out.append(
-            {
-                "id": sid,
-                "name": name,
-                "display_name": filename_name or name,
-                "file_name": filename_name,
-                "owner": owner or None,
-                "path": str(f),
-            }
-        )
+        out.append(_state_index_entry(sid, name, owner, f))
     return out
 
 

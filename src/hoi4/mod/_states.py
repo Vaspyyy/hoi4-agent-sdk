@@ -16,6 +16,7 @@ from ..paths import (
     require_country_tag,
 )
 from ..states import (
+    _state_index_entry,
     build_state_index,
     clear_history_zone,
     history_text_sets_zone,
@@ -54,15 +55,30 @@ class StatesLayer(CountriesLayer):
             ids.update(self._inherited_state_paths())
         return sorted(ids - set(self._deleted_state_ids))
 
-    def state_index(self, *, include_vanilla: bool = True) -> list[dict[str, Any]]:
-        """Return one summary per state file, sorted by id, without loading whole states.
+    def _apply_state_index_localization(
+        self,
+        item: dict[str, Any],
+        state_localization: dict[str, str],
+    ) -> None:
+        loc_key = str(item.get("name", ""))
+        localized_name = state_localization.get(loc_key) if loc_key else None
+        if localized_name is None and loc_key:
+            localized_name = self._loc_entries.get(loc_key)
+        item["localized"] = localized_name is not None
+        if localized_name is not None:
+            item["display_name"] = localized_name
 
-        Each entry has ``id``, ``name`` (the localisation key), ``display_name``
-        (the localised name, else the name from the file name), ``file_name``,
+    def state_index(self, *, include_vanilla: bool = True) -> list[dict[str, Any]]:
+        """Return one summary per effective state, sorted by id, without loading whole states.
+
+        Includes pending in-memory state creations and edits staged before
+        ``save()`` and excludes states queued for deletion. Each entry has
+        ``id``, ``name`` (the localisation key), ``display_name`` (the
+        localised name, else the name from the file name), ``file_name``,
         ``owner`` (``None`` when unset), ``path``, ``source`` (``"mod"`` or
         ``"vanilla"``) and ``localized`` (whether the name has localisation).
         With base mods there are also ``source_path`` and ``source_layer``
-        (``"mod"``, ``"base_mod"`` or ``"vanilla"``). A mod file wins over an
+        (``"mod"``, ``"base_mod"`` or ``"vanilla"``). A mod state wins over an
         inherited one with the same id. The entries are copies.
 
         Args:
@@ -96,11 +112,7 @@ class StatesLayer(CountriesLayer):
                         else "base_mod" if original and any(original.is_relative_to(root) for root in self.base_mod_paths)
                         else "vanilla"
                     )
-                loc_key = str(item.get("name", ""))
-                localized_name = state_localization.get(loc_key)
-                item["localized"] = localized_name is not None
-                if localized_name is not None:
-                    item["display_name"] = localized_name
+                self._apply_state_index_localization(item, state_localization)
                 entries.append(item)
         by_id: dict[int, dict[str, Any]] = {}
         for entry in entries:
@@ -109,6 +121,21 @@ class StatesLayer(CountriesLayer):
                 existing["source"] == "vanilla" and entry["source"] == "mod"
             ):
                 by_id[entry["id"]] = entry
+        for state_id, state in self._states.items():
+            if state_id in self._deleted_state_ids:
+                continue
+            path = (
+                state.path
+                or self._state_source_paths.get(state_id)
+                or (self.mod_root / "history" / "states" / f"{state_id}-STATE.txt")
+            )
+            item = _state_index_entry(state_id, state.name or "", state.owner or None, path)
+            item["source"] = "mod"
+            if self._content_layers is not None:
+                item["source_path"] = str(path)
+                item["source_layer"] = "mod"
+            self._apply_state_index_localization(item, state_localization)
+            by_id[state_id] = item
         result = sorted(by_id.values(), key=lambda item: item["id"])
         self._state_index_cache[include_vanilla] = [dict(entry) for entry in result]
         return [entry for entry in result if entry["id"] not in self._deleted_state_ids]
@@ -314,6 +341,7 @@ class StatesLayer(CountriesLayer):
         self._states[state.id] = state
         self._state_source_paths[state.id] = target
         self._original_files.setdefault(target, self._read_noted_text(target))
+        self._state_index_cache.clear()
         return True
 
     def set_state_owner(
@@ -346,6 +374,7 @@ class StatesLayer(CountriesLayer):
             changed = True
         if changed:
             self._dirty.add("states")
+            self._state_index_cache.clear()
 
     def update_state(
         self,
@@ -437,6 +466,7 @@ class StatesLayer(CountriesLayer):
             state._victory_points_requested = True
         self._dirty.add("states")
         self._dirty_states.add(state_id)
+        self._state_index_cache.clear()
         return state
 
     def add_state_core(self, state_id: int, tag: str) -> State:
@@ -459,6 +489,7 @@ class StatesLayer(CountriesLayer):
         state.cores.append(tag)
         self._dirty.add("states")
         self._dirty_states.add(state_id)
+        self._state_index_cache.clear()
         return state
 
     def remove_state_core(self, state_id: int, tag: str) -> None:
@@ -481,6 +512,7 @@ class StatesLayer(CountriesLayer):
         state.cores = [core for core in state.cores if core.upper() != tag]
         self._dirty.add("states")
         self._dirty_states.add(state_id)
+        self._state_index_cache.clear()
 
     def _effective_states(self) -> list[State]:
         result: list[State] = []
