@@ -440,7 +440,7 @@ UNREAD: dict[str, tuple[str, Step]] = {
     ),
     "create_oob": (
         "history/units/sub/extra.txt",
-        lambda mod: mod.create_oob("MOD_new", "MOD", path="history/units/sub/extra.txt"),
+        lambda mod: mod.create_oob("extra", "MOD", path="history/units/sub/extra.txt"),
     ),
     "create_decision": (
         "common/decisions/sub/extra.txt",

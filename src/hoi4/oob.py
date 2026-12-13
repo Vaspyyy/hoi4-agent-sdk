@@ -8,7 +8,7 @@ import textwrap
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Literal, Protocol, TypeVar
 
 from .patching import (
@@ -22,7 +22,7 @@ from .patching import (
     top_level_assignments,
 )
 from .script import pdx_string, pdx_value
-from .syntax import as_scalar, parse, require_entry, require_key
+from .syntax import as_scalar, parse, repair, require_entry, require_key
 from .textio import read_text
 from .types import ValidationIssue
 
@@ -44,6 +44,36 @@ _OOB_ASSIGNMENT_KEYS: dict[str, AssignedOOBKind] = {
 }
 
 
+def normalize_dlc_names(
+    values: object,
+    *,
+    field: str = "required_dlc",
+) -> tuple[str, ...]:
+    """Normalize one DLC name or a sequence of DLC names into a deduplicated tuple."""
+
+    if isinstance(values, (bytes, bytearray)):
+        raise TypeError(
+            f"{field} must be a sequence of DLC names, not {type(values).__name__}"
+        )
+    if isinstance(values, str):
+        stripped = values.strip()
+        return (stripped,) if stripped else ()
+    if not isinstance(values, Iterable):
+        raise TypeError(
+            f"{field} must be a sequence of DLC names, got {type(values).__name__}"
+        )
+    result: list[str] = []
+    for value in values:
+        if not isinstance(value, str):
+            raise TypeError(
+                f"{field} entries must be str, got {type(value).__name__}"
+            )
+        stripped = value.strip()
+        if stripped:
+            result.append(stripped)
+    return tuple(dict.fromkeys(result))
+
+
 @dataclass(frozen=True)
 class OOBReference:
     """One country-history OOB assignment and its date/DLC conditions."""
@@ -53,6 +83,18 @@ class OOBReference:
     required_dlc: tuple[str, ...] = ()
     excluded_dlc: tuple[str, ...] = ()
     date: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "required_dlc",
+            normalize_dlc_names(self.required_dlc, field="required_dlc"),
+        )
+        object.__setattr__(
+            self,
+            "excluded_dlc",
+            normalize_dlc_names(self.excluded_dlc, field="excluded_dlc"),
+        )
 
 
 @dataclass(frozen=True)
@@ -74,6 +116,18 @@ class EquipmentVariant:
     design_team: str = ""
     required_dlc: tuple[str, ...] = ()
     excluded_dlc: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "required_dlc",
+            normalize_dlc_names(self.required_dlc, field="required_dlc"),
+        )
+        object.__setattr__(
+            self,
+            "excluded_dlc",
+            normalize_dlc_names(self.excluded_dlc, field="excluded_dlc"),
+        )
 
 
 @dataclass(frozen=True)
@@ -248,6 +302,14 @@ class OrderOfBattle:
     raw_text: str = ""
     touched_fields: set[str] = field(default_factory=set, repr=False)
 
+    def __post_init__(self) -> None:
+        self.required_dlc = normalize_dlc_names(
+            self.required_dlc, field="required_dlc"
+        )
+        self.excluded_dlc = normalize_dlc_names(
+            self.excluded_dlc, field="excluded_dlc"
+        )
+
 
 def load_oob_file(
     path: Path,
@@ -279,11 +341,11 @@ def load_oob_file(
 
     divisions: list[DivisionUnit] = []
     fleets: list[Fleet] = []
-    units = _block_span(text, "units")
-    if units is not None and units.body_start is not None and units.body_end is not None:
+    division_index = 0
+    fleet_index = 0
+    for units in _block_spans(text, "units"):
+        assert units.body_start is not None and units.body_end is not None
         units_body = text[units.body_start : units.body_end]
-        division_index = 0
-        fleet_index = 0
         for span in top_level_assignments(units_body):
             if not span.is_block or span.body_start is None or span.body_end is None:
                 continue
@@ -342,7 +404,7 @@ def find_equipment_variants(history: str) -> tuple[EquipmentVariant, ...]:
         history
     ):
         if (
-            span.key != "create_equipment_variant"
+            span.key.lower() != "create_equipment_variant"
             or not span.is_block
             or span.body_start is None
             or span.body_end is None
@@ -479,8 +541,8 @@ def remove_oob_reference(
             and not span.is_block
             and _unquote(fragment[span.value_start : span.value_end])
             == reference.name
-            and required_dlc == reference.required_dlc
-            and excluded_dlc == reference.excluded_dlc
+            and frozenset(required_dlc) == frozenset(reference.required_dlc)
+            and frozenset(excluded_dlc) == frozenset(reference.excluded_dlc)
             and date == reference.date
         )
 
@@ -489,17 +551,19 @@ def remove_oob_reference(
         required_dlc: tuple[str, ...],
         excluded_dlc: tuple[str, ...],
         date: str,
-    ) -> str:
+    ) -> tuple[str, tuple[tuple[str, ...], tuple[str, ...]] | None]:
         nonlocal changed
         found_required, found_excluded = _dlc_conditions(
-            _block_value(fragment, "limit")
+            _limit_block_value(fragment) or ""
         )
         positive_required = _merge_unique(required_dlc, found_required)
         positive_excluded = _merge_unique(excluded_dlc, found_excluded)
-        negative_required = _merge_unique(required_dlc, found_excluded)
-        negative_excluded = _merge_unique(excluded_dlc, found_required)
-        result = fragment
-        for span in reversed(top_level_assignments(fragment)):
+        branch_state: tuple[tuple[str, ...], tuple[str, ...]] | None = (
+            _merge_unique(required_dlc, found_excluded),
+            _merge_unique(excluded_dlc, found_required),
+        )
+        edits: list[tuple[AssignmentSpan, str | None]] = []
+        for span in top_level_assignments(fragment):
             key = span.key.lower()
             if key == "limit":
                 continue
@@ -511,16 +575,40 @@ def remove_oob_reference(
                     positive_excluded,
                     date,
                 ):
-                    result = replace_assignment(result, span, None)
-                    changed = True
+                    edits.append((span, None))
                 continue
             if span.body_start is None or span.body_end is None:
                 continue
             child = fragment[span.body_start : span.body_end]
-            if key == "else":
-                updated = rewrite(child, negative_required, negative_excluded, date)
+            if key == "else_if":
+                if branch_state is None:
+                    continue
+                updated, branch_state = rewrite_if(
+                    child,
+                    branch_state[0],
+                    branch_state[1],
+                    date,
+                )
+            elif key == "else":
+                if branch_state is None:
+                    continue
+                if _limit_block_value(child) is not None:
+                    updated, branch_state = rewrite_if(
+                        child,
+                        branch_state[0],
+                        branch_state[1],
+                        date,
+                    )
+                else:
+                    updated = rewrite(
+                        child,
+                        branch_state[0],
+                        branch_state[1],
+                        date,
+                    )
+                    branch_state = None
             elif key == "if":
-                updated = rewrite_if(
+                updated, _ = rewrite_if(
                     child,
                     positive_required,
                     positive_excluded,
@@ -534,8 +622,15 @@ def remove_oob_reference(
                     span.key if _DATE_KEY_RE.fullmatch(span.key) else date,
                 )
             if updated != child:
-                result = replace_assignment_body(result, span, updated)
-        return result
+                edits.append((span, updated))
+        result = fragment
+        for span, updated_body in reversed(edits):
+            if updated_body is None:
+                result = replace_assignment(result, span, None)
+                changed = True
+            else:
+                result = replace_assignment_body(result, span, updated_body)
+        return result, branch_state
 
     def rewrite(
         fragment: str,
@@ -544,9 +639,11 @@ def remove_oob_reference(
         date: str,
     ) -> str:
         nonlocal changed
-        result = fragment
-        for span in reversed(top_level_assignments(fragment)):
+        pending_else: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+        edits: list[tuple[AssignmentSpan, str | None]] = []
+        for span in top_level_assignments(fragment):
             if not span.is_block:
+                pending_else = None
                 if scalar_matches(
                     fragment,
                     span,
@@ -554,24 +651,48 @@ def remove_oob_reference(
                     excluded_dlc,
                     date,
                 ):
-                    result = replace_assignment(result, span, None)
-                    changed = True
+                    edits.append((span, None))
                 continue
             if span.body_start is None or span.body_end is None:
+                pending_else = None
                 continue
             child = fragment[span.body_start : span.body_end]
-            updated = (
-                rewrite_if(child, required_dlc, excluded_dlc, date)
-                if span.key.lower() == "if"
-                else rewrite(
+            key = span.key.lower()
+            if key == "if":
+                updated, pending_else = rewrite_if(
+                    child, required_dlc, excluded_dlc, date
+                )
+            elif key == "else_if" and pending_else is not None:
+                updated, pending_else = rewrite_if(
+                    child, pending_else[0], pending_else[1], date
+                )
+            elif key == "else" and pending_else is not None:
+                if _limit_block_value(child) is not None:
+                    updated, pending_else = rewrite_if(
+                        child, pending_else[0], pending_else[1], date
+                    )
+                else:
+                    updated = rewrite(
+                        child, pending_else[0], pending_else[1], date
+                    )
+                    pending_else = None
+            else:
+                pending_else = None
+                updated = rewrite(
                     child,
                     required_dlc,
                     excluded_dlc,
                     span.key if _DATE_KEY_RE.fullmatch(span.key) else date,
                 )
-            )
             if updated != child:
-                result = replace_assignment_body(result, span, updated)
+                edits.append((span, updated))
+        result = fragment
+        for span, updated_body in reversed(edits):
+            if updated_body is None:
+                result = replace_assignment(result, span, None)
+                changed = True
+            else:
+                result = replace_assignment_body(result, span, updated_body)
         return result
 
     return rewrite(history, (), (), ""), changed
@@ -580,13 +701,13 @@ def remove_oob_reference(
 def conditional_history_effect(
     effect: str,
     *,
-    required_dlc: tuple[str, ...] = (),
-    excluded_dlc: tuple[str, ...] = (),
+    required_dlc: Sequence[str] = (),
+    excluded_dlc: Sequence[str] = (),
 ) -> str:
     """Wrap a history effect in an explicit DLC condition when requested."""
 
-    required = _merge_unique((), required_dlc)
-    excluded = _merge_unique((), excluded_dlc)
+    required = normalize_dlc_names(required_dlc, field="required_dlc")
+    excluded = normalize_dlc_names(excluded_dlc, field="excluded_dlc")
     if set(required) & set(excluded):
         overlap = sorted(set(required) & set(excluded))
         raise ValueError(f"DLC cannot be both required and excluded: {overlap}")
@@ -1097,42 +1218,44 @@ def _air_wing_spans(location_body: str) -> list[AssignmentSpan]:
 
 
 def _parse_air_wings(text: str) -> list[AirWing]:
-    outer = _block_span(text, "air_wings")
-    if outer is None or outer.body_start is None or outer.body_end is None:
-        return []
-    body = text[outer.body_start : outer.body_end]
     result: list[AirWing] = []
     location_index = 0
-    for location_span in top_level_assignments(body):
-        if (
-            not location_span.key.isdigit()
-            or not location_span.is_block
-            or location_span.body_start is None
-            or location_span.body_end is None
-        ):
-            continue
-        location = int(location_span.key)
-        location_body = body[location_span.body_start : location_span.body_end]
-        for equipment_span in _air_wing_spans(location_body):
-            assert equipment_span.body_start is not None and equipment_span.body_end is not None
-            equipment_body = location_body[
-                equipment_span.body_start : equipment_span.body_end
-            ]
-            values = _parse_equipment_fields(equipment_body)
-            result.append(
-                AirWing(
-                    location=location,
-                    equipment_type=equipment_span.key,
-                    amount=values.amount,
-                    owner=values.owner,
-                    creator=values.creator,
-                    version_name=values.version_name,
-                    raw_block=equipment_body,
-                    source_index=len(result),
-                    source_location_index=location_index,
+    for outer in _block_spans(text, "air_wings"):
+        assert outer.body_start is not None and outer.body_end is not None
+        body = text[outer.body_start : outer.body_end]
+        for location_span in top_level_assignments(body):
+            if (
+                not location_span.key.isdigit()
+                or not location_span.is_block
+                or location_span.body_start is None
+                or location_span.body_end is None
+            ):
+                continue
+            location = int(location_span.key)
+            location_body = body[location_span.body_start : location_span.body_end]
+            for equipment_span in _air_wing_spans(location_body):
+                assert (
+                    equipment_span.body_start is not None
+                    and equipment_span.body_end is not None
                 )
-            )
-        location_index += 1
+                equipment_body = location_body[
+                    equipment_span.body_start : equipment_span.body_end
+                ]
+                values = _parse_equipment_fields(equipment_body)
+                result.append(
+                    AirWing(
+                        location=location,
+                        equipment_type=equipment_span.key,
+                        amount=values.amount,
+                        owner=values.owner,
+                        creator=values.creator,
+                        version_name=values.version_name,
+                        raw_block=equipment_body,
+                        source_index=len(result),
+                        source_location_index=location_index,
+                    )
+                )
+            location_index += 1
     return result
 
 
@@ -1214,6 +1337,109 @@ def _changed_fields(
     return {name for name in names if getattr(item, name) != getattr(baseline, name)}
 
 
+def _patch_battalion_block(
+    body: str,
+    key: str,
+    battalions: list[Battalion],
+) -> str:
+    """Patch a ``regiments`` or ``support`` block without dropping unmodeled fields."""
+
+    span = _block_span(body, key)
+    if span is None or span.body_start is None or span.body_end is None:
+        return _set_block(body, key, _serialize_battalions(battalions) or None)
+    current = body[span.body_start : span.body_end]
+    existing: list[tuple[AssignmentSpan, Battalion]] = []
+    for child_span in top_level_assignments(current):
+        if (
+            not child_span.is_block
+            or child_span.body_start is None
+            or child_span.body_end is None
+        ):
+            continue
+        child_body = current[child_span.body_start : child_span.body_end]
+        x = _optional_int(child_body, "x")
+        y = _optional_int(child_body, "y")
+        if x is None or y is None:
+            continue
+        existing.append((child_span, Battalion(child_span.key, x, y)))
+
+    assigned_existing: dict[int, Battalion] = {}
+    matched_desired: set[int] = set()
+    # 1. Exact matches keep their source block byte-for-byte.
+    for d_idx, battalion in enumerate(battalions):
+        for e_idx, (_, old) in enumerate(existing):
+            if e_idx not in assigned_existing and old == battalion:
+                assigned_existing[e_idx] = battalion
+                matched_desired.add(d_idx)
+                break
+    # 2. Same grid cell (unit type changed) keeps the cell's unmodeled fields.
+    for d_idx, battalion in enumerate(battalions):
+        if d_idx in matched_desired:
+            continue
+        for e_idx, (_, old) in enumerate(existing):
+            if e_idx not in assigned_existing and (old.x, old.y) == (
+                battalion.x,
+                battalion.y,
+            ):
+                assigned_existing[e_idx] = battalion
+                matched_desired.add(d_idx)
+                break
+    # 3. Same unit type (grid cell moved) keeps the battalion's unmodeled fields.
+    for d_idx, battalion in enumerate(battalions):
+        if d_idx in matched_desired:
+            continue
+        for e_idx, (_, old) in enumerate(existing):
+            if e_idx not in assigned_existing and old.unit_type == battalion.unit_type:
+                assigned_existing[e_idx] = battalion
+                matched_desired.add(d_idx)
+                break
+
+    for e_idx in reversed(range(len(existing))):
+        child_span, old_battalion = existing[e_idx]
+        target = assigned_existing.get(e_idx)
+        if target is None:
+            current = replace_assignment(current, child_span, None)
+            continue
+        if target == old_battalion:
+            continue
+        assert child_span.body_start is not None and child_span.body_end is not None
+        child_body = current[child_span.body_start : child_span.body_end]
+        if target.x != old_battalion.x:
+            child_body = _set_scalar(child_body, "x", str(target.x))
+        if target.y != old_battalion.y:
+            child_body = _set_scalar(child_body, "y", str(target.y))
+        current = replace_assignment_body(current, child_span, child_body)
+        if target.unit_type != old_battalion.unit_type:
+            new_key = require_key(target.unit_type, "a battalion type")
+            key_end = next(
+                item.key.end
+                for item in parse(current).root.assignments()
+                if item.start == child_span.start
+            )
+            current = current[: child_span.start] + new_key + current[key_end:]
+
+    for d_idx, battalion in enumerate(battalions):
+        if d_idx in matched_desired:
+            continue
+        rendered = (
+            f"{require_key(battalion.unit_type, 'a battalion type')} = "
+            f"{{ x = {battalion.x} y = {battalion.y} }}"
+        )
+        if "\n" not in current:
+            content = current.rstrip()
+            current = (f"{content} {rendered}" if content else f" {rendered}") + (
+                current[len(content) :] or " "
+            )
+        else:
+            current = append_assignment(current, rendered)
+
+    if not battalions:
+        doc = parse(current)
+        if not doc.root.items and not doc.comments:
+            return _set_block(body, key, None)
+    return replace_assignment_body(body, span, current)
+
+
 def _patch_template_body(
     body: str,
     template: DivisionTemplate,
@@ -1232,17 +1458,9 @@ def _patch_template_body(
             pdx_value(template.division_names_group) if template.division_names_group else None,
         )
     if "battalions" in fields:
-        body = _set_block(
-            body,
-            "regiments",
-            _serialize_battalions(template.battalions) or None,
-        )
+        body = _patch_battalion_block(body, "regiments", template.battalions)
     if "support" in fields:
-        body = _set_block(
-            body,
-            "support",
-            _serialize_battalions(template.support) or None,
-        )
+        body = _patch_battalion_block(body, "support", template.support)
     if "priority" in fields:
         body = _set_scalar(
             body,
@@ -1264,11 +1482,34 @@ def _patch_division_body(
     if "name" in fields:
         body = _set_scalar(body, "name", pdx_string(division.name) if division.name else None)
     if "name_order" in fields:
+        span = _block_span(body, "division_name")
         if division.name_order is None:
-            body = _set_block(body, "division_name", None)
-        else:
-            current = _block_value(body, "division_name")
+            if (
+                span is not None
+                and span.body_start is not None
+                and span.body_end is not None
+            ):
+                current = body[span.body_start : span.body_end]
+                current = _set_scalar(current, "name_order", None)
+                current = _set_scalar(current, "is_name_ordered", None)
+                doc = parse(current)
+                if doc.root.items or doc.comments:
+                    body = replace_assignment_body(body, span, current)
+                else:
+                    body = _set_block(body, "division_name", None)
+            else:
+                body = _set_block(body, "division_name", None)
+        elif (
+            span is not None
+            and span.body_start is not None
+            and span.body_end is not None
+        ):
+            current = body[span.body_start : span.body_end]
             current = _set_scalar(current, "is_name_ordered", "yes")
+            current = _set_scalar(current, "name_order", str(division.name_order))
+            body = replace_assignment_body(body, span, current)
+        else:
+            current = _set_scalar("", "is_name_ordered", "yes")
             current = _set_scalar(current, "name_order", str(division.name_order))
             body = _set_block(body, "division_name", current)
     if "location" in fields:
@@ -1422,22 +1663,35 @@ def _patch_air_wing_body(
     return _patch_equipment_fields(body, wing, all_fields=all_fields)
 
 
+def _matches_span_body(item: _SourceBlock, span_body: str) -> bool:
+    """Whether ``item`` originated from ``span_body`` (or has no source snapshot)."""
+
+    if not item.raw_block or item.raw_block == span_body:
+        return True
+    return repair(item.raw_block) == span_body
+
+
 def _source_owners(
-    items: Sequence[_T], patch: Callable[[str, _T], str]
+    items: Sequence[_T],
+    patch: Callable[[str, _T], str],
+    span_bodies: Sequence[str],
 ) -> tuple[dict[int, _T], list[_T]]:
     """Which item owns each source block, and which items are new.
 
     When several items name the same block (a loaded item and copies of it),
     the block belongs to the original: the item that was copied the fewest
     times, and among equals the one that changes the fewest lines of the
-    block. The others are new items: they are written after the rest and
-    never replace the one they were copied from.
+    block. Items whose ``source_index`` falls outside ``span_bodies`` or whose
+    recorded source block belongs to another container are treated as new
+    items so they are written instead of dropped.
     """
 
     named: dict[int, list[_T]] = {}
     for item in items:
         index: int = item.source_index
-        if index >= 0:
+        if 0 <= index < len(span_bodies) and _matches_span_body(
+            item, span_bodies[index]
+        ):
             named.setdefault(index, []).append(item)
     owners: dict[int, _T] = {}
     for index, group in named.items():
@@ -1447,7 +1701,7 @@ def _source_owners(
                 group,
                 key=lambda item: (
                     getattr(item, "_copy_depth", 0),
-                    _changed_lines(item.raw_block, patch, item),
+                    _changed_lines(span_bodies[index], patch, item),
                 ),
             )
         owners[index] = owner
@@ -1473,7 +1727,6 @@ def _patch_templates(
     text: str,
     templates: list[DivisionTemplate],
 ) -> str:
-    source, new_templates = _source_owners(templates, _patch_template_body)
     spans = [
         span
         for span in top_level_assignments(text)
@@ -1482,6 +1735,12 @@ def _patch_templates(
         and span.body_start is not None
         and span.body_end is not None
     ]
+    span_bodies = [
+        text[span.body_start : span.body_end]
+        for span in spans
+        if span.body_start is not None and span.body_end is not None
+    ]
+    source, new_templates = _source_owners(templates, _patch_template_body, span_bodies)
     for source_index, span in reversed(list(enumerate(spans))):
         template = source.get(source_index)
         if template is None:
@@ -1500,60 +1759,90 @@ def _patch_templates(
     return text
 
 
+def _patch_units_collection(
+    text: str,
+    items: list[_T],
+    *,
+    entry_key: str,
+    render: Callable[[_T], str],
+    patch: Callable[[str, _T], str],
+) -> str:
+    """Patch ``division`` or ``fleet`` blocks across every top-level ``units`` block."""
+
+    units_spans = _block_spans(text, "units")
+    if not units_spans:
+        units_body = "\n\n".join(render(item) for item in items)
+        return set_block(text, "units", units_body or None)
+
+    block_entries: list[list[tuple[int, AssignmentSpan]]] = []
+    span_bodies: list[str] = []
+    last_with_entries: int | None = None
+    for block_index, units in enumerate(units_spans):
+        assert units.body_start is not None and units.body_end is not None
+        units_body = text[units.body_start : units.body_end]
+        entries: list[tuple[int, AssignmentSpan]] = []
+        for span in top_level_assignments(units_body):
+            if (
+                span.key == entry_key
+                and span.is_block
+                and span.body_start is not None
+                and span.body_end is not None
+            ):
+                entries.append((len(span_bodies), span))
+                span_bodies.append(units_body[span.body_start : span.body_end])
+        if entries:
+            last_with_entries = block_index
+        block_entries.append(entries)
+
+    source, new_items = _source_owners(items, patch, span_bodies)
+    append_block_index = (
+        last_with_entries if last_with_entries is not None else len(units_spans) - 1
+    )
+
+    for block_index in reversed(range(len(units_spans))):
+        units = units_spans[block_index]
+        assert units.body_start is not None and units.body_end is not None
+        units_body = text[units.body_start : units.body_end]
+        for source_index, span in reversed(block_entries[block_index]):
+            item = source.get(source_index)
+            if item is None:
+                units_body = replace_assignment(units_body, span, None)
+                continue
+            assert span.body_start is not None and span.body_end is not None
+            body = units_body[span.body_start : span.body_end]
+            units_body = replace_assignment_body(
+                units_body,
+                span,
+                patch(body, item),
+            )
+        if block_index == append_block_index:
+            for item in new_items:
+                units_body = append_assignment(units_body, render(item))
+        text = replace_assignment_body(text, units, units_body)
+    return text
+
+
 def _patch_divisions(
     text: str,
     divisions: list[DivisionUnit],
 ) -> str:
-    units = _block_span(text, "units")
-    if units is None or units.body_start is None or units.body_end is None:
-        units_body = "\n\n".join(
-            serialize_division_unit(division, indent=0)
-            for division in divisions
-        )
-        return set_block(text, "units", units_body or None)
-    units_body = text[units.body_start : units.body_end]
-    source, new_divisions = _source_owners(divisions, _patch_division_body)
-    spans = [
-        span
-        for span in top_level_assignments(units_body)
-        if span.key == "division"
-        and span.is_block
-        and span.body_start is not None
-        and span.body_end is not None
-    ]
-    for source_index, span in reversed(list(enumerate(spans))):
-        division = source.get(source_index)
-        if division is None:
-            units_body = replace_assignment(units_body, span, None)
-            continue
-        assert span.body_start is not None
-        assert span.body_end is not None
-        body = units_body[span.body_start : span.body_end]
-        units_body = replace_assignment_body(
-            units_body,
-            span,
-            _patch_division_body(body, division),
-        )
-    for division in new_divisions:
-        units_body = append_assignment(units_body, serialize_division_unit(division))
-    return replace_assignment_body(text, units, units_body)
+    return _patch_units_collection(
+        text,
+        divisions,
+        entry_key="division",
+        render=serialize_division_unit,
+        patch=_patch_division_body,
+    )
 
 
 def _patch_fleets(text: str, fleets: list[Fleet]) -> str:
-    units = _block_span(text, "units")
-    if units is None or units.body_start is None or units.body_end is None:
-        units_body = "\n\n".join(serialize_fleet(fleet) for fleet in fleets)
-        return set_block(text, "units", units_body or None)
-    units_body = text[units.body_start : units.body_end]
-    units_body = _patch_repeated_blocks(
-        units_body,
+    return _patch_units_collection(
+        text,
         fleets,
-        key=lambda _item: "fleet",
-        render=lambda item: serialize_fleet(item),
-        patch=lambda child, item: _patch_fleet_body(child, item),
-        existing_keys={"fleet"},
+        entry_key="fleet",
+        render=serialize_fleet,
+        patch=_patch_fleet_body,
     )
-    return replace_assignment_body(text, units, units_body)
 
 
 def _serialize_air_wings(air_wings: list[AirWing]) -> str:
@@ -1579,36 +1868,60 @@ def _serialize_air_wings(air_wings: list[AirWing]) -> str:
 
 
 def _patch_air_wings(text: str, air_wings: list[AirWing]) -> str:
-    span = _block_span(text, "air_wings")
-    if span is None or span.body_start is None or span.body_end is None:
+    outer_spans = _block_spans(text, "air_wings")
+    if not outer_spans:
         return append_assignment(text, _serialize_air_wings(air_wings)) if air_wings else text
-    body = text[span.body_start : span.body_end]
-    locations = [
-        child for child in top_level_assignments(body)
-        if child.key.isdigit() and child.is_block
-        and child.body_start is not None and child.body_end is not None
-    ]
-    source, _ = _source_owners(air_wings, _patch_air_wing_body)
-    # Indices are global across location occurrences, including repeated locations.
-    children_by_location = []
+
+    outer_locations: list[list[tuple[int, AssignmentSpan, list[AssignmentSpan]]]] = []
+    span_bodies: list[str] = []
+    first_location: dict[int, tuple[int, int]] = {}
+    global_location_index = 0
+    for outer_index, outer in enumerate(outer_spans):
+        assert outer.body_start is not None and outer.body_end is not None
+        outer_body = text[outer.body_start : outer.body_end]
+        locations_in_outer: list[tuple[int, AssignmentSpan, list[AssignmentSpan]]] = []
+        for location_span in top_level_assignments(outer_body):
+            if (
+                not location_span.key.isdigit()
+                or not location_span.is_block
+                or location_span.body_start is None
+                or location_span.body_end is None
+            ):
+                continue
+            location_body = outer_body[location_span.body_start : location_span.body_end]
+            wing_spans = _air_wing_spans(location_body)
+            for child in wing_spans:
+                assert child.body_start is not None and child.body_end is not None
+                span_bodies.append(location_body[child.body_start : child.body_end])
+            local_index = len(locations_in_outer)
+            first_location.setdefault(int(location_span.key), (outer_index, local_index))
+            locations_in_outer.append((global_location_index, location_span, wing_spans))
+            global_location_index += 1
+        outer_locations.append(locations_in_outer)
+
+    source, _ = _source_owners(air_wings, _patch_air_wing_body, span_bodies)
+    # Indices are global across all air_wings blocks and location occurrences.
+    children_by_outer: list[list[list[tuple[AssignmentSpan, AirWing | None]]]] = []
     source_index = 0
     retained: set[int] = set()
-    for location_index, location in enumerate(locations):
-        assert location.body_start is not None and location.body_end is not None
-        location_body = body[location.body_start : location.body_end]
-        children = []
-        for child in _air_wing_spans(location_body):
-            wing = source.get(source_index)
-            if wing is not None and (
-                wing.source_location_index == location_index
-                and wing.location == int(location.key)
-            ):
-                retained.add(id(wing))
-            else:
-                wing = None
-            children.append((child, wing))
-            source_index += 1
-        children_by_location.append(children)
+    for locations_in_outer in outer_locations:
+        children_by_location: list[list[tuple[AssignmentSpan, AirWing | None]]] = []
+        for location_index, location_span, wing_spans in locations_in_outer:
+            children: list[tuple[AssignmentSpan, AirWing | None]] = []
+            for child in wing_spans:
+                wing = source.get(source_index)
+                if wing is not None and (
+                    wing.source_location_index == location_index
+                    and wing.location == int(location_span.key)
+                    and _matches_span_body(wing, span_bodies[source_index])
+                ):
+                    retained.add(id(wing))
+                else:
+                    wing = None
+                children.append((child, wing))
+                source_index += 1
+            children_by_location.append(children)
+        children_by_outer.append(children_by_location)
 
     # New and relocated wings are appended to the first matching location;
     # existing occurrences never move just because the supplied list is reordered.
@@ -1616,49 +1929,83 @@ def _patch_air_wings(text: str, air_wings: list[AirWing]) -> str:
     for wing in air_wings:
         if id(wing) not in retained:
             pending.setdefault(wing.location, []).append(wing)
-    first_location: dict[int, int] = {}
-    for index, location in enumerate(locations):
-        first_location.setdefault(int(location.key), index)
-    for index in reversed(range(len(locations))):
-        location = locations[index]
-        assert location.body_start is not None and location.body_end is not None
-        location_body = body[location.body_start : location.body_end]
-        for child, wing in reversed(children_by_location[index]):
-            if wing is None:
-                # Delete only the assignment, leaving adjacent comments intact.
-                location_body = location_body[:child.start] + location_body[child.end:]
-                continue
-            assert child.body_start is not None and child.body_end is not None
-            location_body = replace_assignment_body(
-                location_body, child,
-                _patch_air_wing_body(location_body[child.body_start:child.body_end], wing),
-            )
-            if child.key != wing.equipment_type:
-                key_end = next(
-                    item.key.end
-                    for item in parse(location_body).root.assignments()
-                    if item.start == child.start
+
+    # Pre-build pending new-location blocks so any invalid key raises before editing.
+    pending_existing: dict[int, list[AirWing]] = {
+        loc: pending.pop(loc)
+        for loc in list(pending)
+        if loc in first_location
+    }
+
+    for outer_index in reversed(range(len(outer_spans))):
+        outer = outer_spans[outer_index]
+        assert outer.body_start is not None and outer.body_end is not None
+        outer_body = text[outer.body_start : outer.body_end]
+        locations_in_outer = outer_locations[outer_index]
+        for local_index in reversed(range(len(locations_in_outer))):
+            _, location, _ = locations_in_outer[local_index]
+            assert location.body_start is not None and location.body_end is not None
+            location_body = outer_body[location.body_start : location.body_end]
+            for child, wing in reversed(children_by_outer[outer_index][local_index]):
+                if wing is None:
+                    # Delete only the assignment, leaving adjacent comments intact.
+                    location_body = location_body[: child.start] + location_body[child.end :]
+                    continue
+                assert child.body_start is not None and child.body_end is not None
+                location_body = replace_assignment_body(
+                    location_body,
+                    child,
+                    _patch_air_wing_body(
+                        location_body[child.body_start : child.body_end], wing
+                    ),
                 )
-                location_body = (
-                    location_body[:child.start] + wing.equipment_type + location_body[key_end:]
+                if child.key != wing.equipment_type:
+                    new_key = require_key(
+                        wing.equipment_type, "an air wing equipment type"
+                    )
+                    key_end = next(
+                        item.key.end
+                        for item in parse(location_body).root.assignments()
+                        if item.start == child.start
+                    )
+                    location_body = (
+                        location_body[: child.start] + new_key + location_body[key_end:]
+                    )
+            if first_location[int(location.key)] == (outer_index, local_index):
+                for wing in pending_existing.pop(int(location.key), []):
+                    location_body = append_assignment(
+                        location_body,
+                        _wrap_block(
+                            require_key(
+                                wing.equipment_type, "an air wing equipment type"
+                            ),
+                            _patch_air_wing_body(
+                                wing.raw_block, wing, all_fields=not wing.raw_block
+                            ),
+                            0,
+                        ),
+                    )
+            # Keep empty wrappers: they can still contain comments and unknown fields.
+            outer_body = replace_assignment_body(outer_body, location, location_body)
+        if outer_index == len(outer_spans) - 1:
+            for location_id, wings in pending.items():
+                rendered_children = "\n\n".join(
+                    _wrap_block(
+                        require_key(
+                            wing.equipment_type, "an air wing equipment type"
+                        ),
+                        _patch_air_wing_body(
+                            wing.raw_block, wing, all_fields=not wing.raw_block
+                        ),
+                        1,
+                    )
+                    for wing in wings
                 )
-        if first_location[int(location.key)] == index:
-            for wing in pending.pop(int(location.key), []):
-                location_body = append_assignment(location_body, _wrap_block(
-                    wing.equipment_type,
-                    _patch_air_wing_body(wing.raw_block, wing, all_fields=not wing.raw_block),
-                    0,
-                ))
-        # Keep empty wrappers: they can still contain comments and unknown fields.
-        body = replace_assignment_body(body, location, location_body)
-    for location_id, wings in pending.items():
-        rendered_children = "\n\n".join(_wrap_block(
-            wing.equipment_type,
-            _patch_air_wing_body(wing.raw_block, wing, all_fields=not wing.raw_block),
-            1,
-        ) for wing in wings)
-        body = append_assignment(body, _wrap_block(str(location_id), rendered_children, 0))
-    return replace_assignment_body(text, span, body)
+                outer_body = append_assignment(
+                    outer_body, _wrap_block(str(location_id), rendered_children, 0)
+                )
+        text = replace_assignment_body(text, outer, outer_body)
+    return text
 
 
 def _patch_repeated_blocks(
@@ -1671,7 +2018,6 @@ def _patch_repeated_blocks(
     existing_keys: set[str] | None = None,
 ) -> str:
     item_keys = {key(item) for item in items}
-    source, new_items = _source_owners(items, patch)
     spans = [
         span
         for span in top_level_assignments(body)
@@ -1680,6 +2026,12 @@ def _patch_repeated_blocks(
         and span.body_end is not None
         and span.key in (existing_keys if existing_keys is not None else item_keys)
     ]
+    span_bodies = [
+        body[span.body_start : span.body_end]
+        for span in spans
+        if span.body_start is not None and span.body_end is not None
+    ]
+    source, new_items = _source_owners(items, patch, span_bodies)
     for source_index, span in reversed(list(enumerate(spans))):
         item = source.get(source_index)
         if item is None:
@@ -1704,18 +2056,20 @@ def _serialize_battalions(battalions: list[Battalion]) -> str:
     )
 
 
+def _block_spans(body: str, key: str) -> list[AssignmentSpan]:
+    return [
+        span
+        for span in top_level_assignments(body)
+        if span.key == key
+        and span.is_block
+        and span.body_start is not None
+        and span.body_end is not None
+    ]
+
+
 def _block_span(body: str, key: str) -> AssignmentSpan | None:
-    return next(
-        (
-            span
-            for span in top_level_assignments(body)
-            if span.key == key
-            and span.is_block
-            and span.body_start is not None
-            and span.body_end is not None
-        ),
-        None,
-    )
+    spans = _block_spans(body, key)
+    return spans[0] if spans else None
 
 
 def _block_value(body: str, key: str) -> str:
@@ -1794,6 +2148,89 @@ def _dlc_conditions(body: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return _merge_unique((), required), _merge_unique((), excluded)
 
 
+def _limit_block_value(body: str) -> str | None:
+    for span in top_level_assignments(body):
+        if (
+            span.key.lower() == "limit"
+            and span.is_block
+            and span.body_start is not None
+            and span.body_end is not None
+        ):
+            return body[span.body_start : span.body_end]
+    return None
+
+
+def _conditioned_conditional_block(
+    child: str,
+    required_dlc: tuple[str, ...],
+    excluded_dlc: tuple[str, ...],
+    date: str,
+) -> tuple[
+    list[tuple[str, AssignmentSpan, tuple[str, ...], tuple[str, ...], str]],
+    tuple[tuple[str, ...], tuple[str, ...]] | None,
+]:
+    found_required, found_excluded = _dlc_conditions(
+        _limit_block_value(child) or ""
+    )
+    positive_required = _merge_unique(required_dlc, found_required)
+    positive_excluded = _merge_unique(excluded_dlc, found_excluded)
+    negative_required = _merge_unique(required_dlc, found_excluded)
+    negative_excluded = _merge_unique(excluded_dlc, found_required)
+
+    positive = child
+    branch_bodies: list[tuple[str, str]] = []
+    ignored = [
+        item
+        for item in top_level_assignments(child)
+        if item.key.lower() in {"limit", "else", "else_if"}
+    ]
+    for item in ignored:
+        key = item.key.lower()
+        if (
+            key in {"else", "else_if"}
+            and item.is_block
+            and item.body_start is not None
+            and item.body_end is not None
+        ):
+            branch_bodies.append((key, child[item.body_start : item.body_end]))
+    for item in reversed(ignored):
+        positive = replace_assignment(positive, item, None)
+
+    result = _conditioned_assignments(
+        positive,
+        positive_required,
+        positive_excluded,
+        date,
+    )
+    branch_state: tuple[tuple[str, ...], tuple[str, ...]] | None = (
+        negative_required,
+        negative_excluded,
+    )
+    for key, branch_body in branch_bodies:
+        if branch_state is None:
+            break
+        branch_required, branch_excluded = branch_state
+        if key == "else_if" or _limit_block_value(branch_body) is not None:
+            nested, branch_state = _conditioned_conditional_block(
+                branch_body,
+                branch_required,
+                branch_excluded,
+                date,
+            )
+            result.extend(nested)
+        else:
+            result.extend(
+                _conditioned_assignments(
+                    branch_body,
+                    branch_required,
+                    branch_excluded,
+                    date,
+                )
+            )
+            branch_state = None
+    return result, branch_state
+
+
 def _conditioned_assignments(
     body: str,
     required_dlc: tuple[str, ...] = (),
@@ -1807,65 +2244,62 @@ def _conditioned_assignments(
     result: list[
         tuple[str, AssignmentSpan, tuple[str, ...], tuple[str, ...], str]
     ] = []
+    pending_else: tuple[tuple[str, ...], tuple[str, ...]] | None = None
     for span in top_level_assignments(body):
         if not span.is_block or span.body_start is None or span.body_end is None:
+            pending_else = None
             result.append((body, span, required_dlc, excluded_dlc, date))
             continue
         child = body[span.body_start : span.body_end]
-        if span.key.lower() != "if":
-            result.append((body, span, required_dlc, excluded_dlc, date))
-            result.extend(
-                _conditioned_assignments(
-                    child,
-                    required_dlc,
-                    excluded_dlc,
-                    span.key if _DATE_KEY_RE.fullmatch(span.key) else date,
-                )
-            )
-            continue
-
-        found_required, found_excluded = _dlc_conditions(
-            _block_value(child, "limit")
-        )
-        positive_required = _merge_unique(required_dlc, found_required)
-        positive_excluded = _merge_unique(excluded_dlc, found_excluded)
-        negative_required = _merge_unique(required_dlc, found_excluded)
-        negative_excluded = _merge_unique(excluded_dlc, found_required)
-
-        positive = child
-        else_bodies: list[str] = []
-        ignored = [
-            item
-            for item in top_level_assignments(child)
-            if item.key.lower() in {"limit", "else"}
-        ]
-        for item in ignored:
-            if (
-                item.key.lower() == "else"
-                and item.is_block
-                and item.body_start is not None
-                and item.body_end is not None
-            ):
-                else_bodies.append(child[item.body_start : item.body_end])
-        for item in reversed(ignored):
-            positive = replace_assignment(positive, item, None)
-        result.extend(
-            _conditioned_assignments(
-                positive,
-                positive_required,
-                positive_excluded,
+        key = span.key.lower()
+        if key == "if":
+            nested, pending_else = _conditioned_conditional_block(
+                child,
+                required_dlc,
+                excluded_dlc,
                 date,
             )
-        )
-        for else_body in else_bodies:
-            result.extend(
-                _conditioned_assignments(
-                    else_body,
-                    negative_required,
-                    negative_excluded,
+            result.extend(nested)
+            continue
+        if key == "else_if" and pending_else is not None:
+            nested, pending_else = _conditioned_conditional_block(
+                child,
+                pending_else[0],
+                pending_else[1],
+                date,
+            )
+            result.extend(nested)
+            continue
+        if key == "else" and pending_else is not None:
+            if _limit_block_value(child) is not None:
+                nested, pending_else = _conditioned_conditional_block(
+                    child,
+                    pending_else[0],
+                    pending_else[1],
                     date,
                 )
+                result.extend(nested)
+            else:
+                result.extend(
+                    _conditioned_assignments(
+                        child,
+                        pending_else[0],
+                        pending_else[1],
+                        date,
+                    )
+                )
+                pending_else = None
+            continue
+        pending_else = None
+        result.append((body, span, required_dlc, excluded_dlc, date))
+        result.extend(
+            _conditioned_assignments(
+                child,
+                required_dlc,
+                excluded_dlc,
+                span.key if _DATE_KEY_RE.fullmatch(span.key) else date,
             )
+        )
     return result
 
 
@@ -1873,12 +2307,15 @@ _DATE_KEY_RE = re.compile(r"\d{1,4}\.\d{1,2}\.\d{1,2}(?:\.\d{1,2})?")
 
 
 def _merge_unique(
-    first: tuple[str, ...],
-    second: tuple[str, ...] | list[str],
+    first: Sequence[str],
+    second: Sequence[str],
 ) -> tuple[str, ...]:
     return tuple(
         dict.fromkeys(
-            (*first, *(value.strip() for value in second if value.strip()))
+            (
+                *normalize_dlc_names(first),
+                *normalize_dlc_names(second),
+            )
         )
     )
 

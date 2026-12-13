@@ -20,6 +20,7 @@ from ..oob import (
     OrderOfBattle,
     find_equipment_variants,
     load_oob_file,
+    normalize_dlc_names,
     remove_oob_reference,
     serialize_equipment_variant,
     serialize_oob_assignment,
@@ -30,6 +31,7 @@ from ..patching import (
 from ..paths import (
     require_country_tag,
     require_script_id,
+    resolve_mod_output_path,
 )
 from ..syntax import parse, repair
 from ..textio import read_text
@@ -74,13 +76,46 @@ def _inherit_sources(replacements: Sequence[_Item], existing: Sequence[_Item]) -
         claimed.add(source.source_index)
 
 
+_CREATE_OOB_KINDS = frozenset({"auto", "land", "naval", "air"})
+_ASSIGNED_OOB_KINDS = frozenset({"land", "naval", "air"})
+
+
+def _same_dlc_conditions(
+    first_required: Sequence[str],
+    first_excluded: Sequence[str],
+    second_required: Sequence[str],
+    second_excluded: Sequence[str],
+) -> bool:
+    return (
+        frozenset(first_required) == frozenset(second_required)
+        and frozenset(first_excluded) == frozenset(second_excluded)
+    )
+
+
+def _reference_key(
+    reference: OOBReference,
+) -> tuple[str, str, frozenset[str], frozenset[str], str]:
+    return (
+        reference.name,
+        reference.kind,
+        frozenset(reference.required_dlc),
+        frozenset(reference.excluded_dlc),
+        reference.date,
+    )
+
+
 def _matching_source(item: _Item, existing: Sequence[_Item]) -> _Item | None:
     """The loaded item that ``item`` was read from, if any."""
 
     if item.source_index < 0:
         return None
     return next(
-        (source for source in existing if source.source_index == item.source_index),
+        (
+            source
+            for source in existing
+            if source.source_index == item.source_index
+            and (not item.raw_block or item.raw_block == source.raw_block)
+        ),
         None,
     )
 
@@ -151,19 +186,19 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
         """Return the sorted names of the mod's orders of battle, and the game's with ``include_vanilla``."""
         if include_vanilla and self._base_content is not None:
             inherited = self._base_content.glob("history/units", "*.txt")
-            return sorted(set(self._oobs) | {
+            names = set(self._oobs) | {
                 path.stem
                 for relative, path in inherited.items()
                 if not self._oob_file_hidden(Path(relative))
-            })
+            }
+            for deleted_name in self._dirty_oobs - set(self._oobs):
+                if (
+                    self._inherited_oob_file(Path("history/units") / f"{deleted_name}.txt")
+                    is not None
+                ):
+                    names.add(deleted_name)
+            return sorted(names)
         return sorted(self._oobs)
-
-    def _oob_file_hidden(self, relative: Path) -> bool:
-        """Whether the mod hides an inherited OOB file (on disk, staged or by replace_path)."""
-
-        return self._mod_hides_inherited(relative) or (
-            bool(self._dirty) and self._file_is_staged(self.mod_root / relative)
-        )
 
     def get_oob(
         self,
@@ -190,11 +225,17 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
         cached = self._oobs.get(name)
         if cached is not None:
             return cached
-        candidates = [self.mod_root / "history" / "units" / f"{name}.txt"]
-        if include_vanilla and self._base_content is not None:
-            relative = Path("history/units") / f"{name}.txt"
-            inherited = self._base_content.file(relative)
-            if inherited is not None and not self._oob_file_hidden(relative):
+        relative = Path("history/units") / f"{name}.txt"
+        mod_path = self.mod_root / relative
+        candidates: list[Path] = []
+        if (
+            not self._oob_is_pending_deleted(name)
+            and not self._oob_path_is_pending_deleted(mod_path)
+        ):
+            candidates.append(mod_path)
+        if include_vanilla:
+            inherited = self._inherited_oob_file(relative)
+            if inherited is not None:
                 candidates.append(inherited)
         country_tag = next(
             (
@@ -300,6 +341,10 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
                 other OOBs.
         """
         name = require_script_id(name, label="OOB name")
+        if kind not in _CREATE_OOB_KINDS:
+            raise ValueError(
+                f"Invalid OOB kind {kind!r}. Expected 'auto', 'land', 'naval', or 'air'."
+            )
         lists: dict[str, Any] = {
             "templates": templates, "divisions": divisions, "fleets": fleets,
             "air_wings": air_wings,
@@ -314,7 +359,24 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
                 f"OOB '{name}' already exists. Use overwrite=True only for "
                 "deliberate replacement."
             )
-        target = self._output_path(path or Path("history") / "units" / f"{name}.txt")
+        target = resolve_mod_output_path(
+            self.mod_root,
+            path or Path("history") / "units" / f"{name}.txt",
+        )
+        relative_target = target.relative_to(self.mod_root)
+        if not relative_target.is_relative_to(Path("history/units")):
+            raise ValueError(
+                f"OOB path '{relative_target.as_posix()}' must be inside 'history/units/'."
+            )
+        if target.suffix.lower() != ".txt":
+            raise ValueError(
+                f"OOB path '{relative_target.as_posix()}' must have a '.txt' extension."
+            )
+        if target.stem != name:
+            raise ValueError(
+                f"OOB path '{relative_target.as_posix()}' has file stem "
+                f"'{target.stem}', which does not match OOB name '{name}'."
+            )
         inferred_kind = _oob_content_kind(
             templates,
             divisions,
@@ -336,8 +398,8 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
                 f"OOB kind '{selected_kind}' does not match its "
                 f"{inferred_kind} content."
             )
-        required = tuple(dict.fromkeys(value.strip() for value in required_dlc if value.strip()))
-        excluded = tuple(dict.fromkeys(value.strip() for value in excluded_dlc if value.strip()))
+        required = normalize_dlc_names(required_dlc, field="required_dlc")
+        excluded = normalize_dlc_names(excluded_dlc, field="excluded_dlc")
         overlap = sorted(set(required) & set(excluded))
         if overlap:
             raise ValueError(f"DLC cannot be both required and excluded: {overlap}")
@@ -376,25 +438,24 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
                     wing.source_index = source.source_index
                     wing.source_location_index = source.source_location_index
                     wing.raw_block = source.raw_block
+        assign_kind = cast(Literal["land", "naval", "air"], selected_kind)
+        assign_country: Country | None = None
+        assign_reference: OOBReference | None = None
         if assign:
-            self._check_country_oob_assignment(
-                self.get_country(country_tag),
-                OOBReference(
-                    name,
-                    cast(Literal["land", "naval", "air"], selected_kind),
-                    required,
-                    excluded,
-                ),
-            )
+            assign_country = self.get_country(country_tag)
+            assign_reference = OOBReference(name, assign_kind, required, excluded)
+            self._check_country_oob_assignment(assign_country, assign_reference)
+        self._note_target(target)
+        if existing is not None and existing.path is not None and existing.path != target:
+            self._dirty_oob_files.add(existing.path)
         self._oobs[name] = oob
         self._dirty_oobs.add(name)
         self._dirty_oob_files.add(target)
         self._dirty.add("oobs")
         if assign:
-            assign_kind = cast(
-                Literal["land", "naval", "air"],
-                selected_kind,
-            )
+            assert assign_country is not None and assign_reference is not None
+            if existing is not None:
+                self._unassign_stale_oob_references(assign_country, assign_reference)
             self.assign_country_oob(
                 country_tag,
                 name,
@@ -433,6 +494,10 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
                 the kind does not match the content.
         """
         oob = self.get_oob(name)
+        if kind is not None and kind not in _ASSIGNED_OOB_KINDS:
+            raise ValueError(
+                f"Invalid OOB kind {kind!r}. Expected 'land', 'naval', or 'air'."
+            )
         lists: dict[str, Any] = {
             "templates": templates, "divisions": divisions, "fleets": fleets,
             "air_wings": air_wings,
@@ -466,6 +531,43 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
                 f"OOB kind '{selected_kind}' does not match its "
                 f"{prospective_kind} content."
             )
+        prospective_tag = (
+            require_country_tag(country_tag)
+            if country_tag is not None
+            else oob.country_tag
+        )
+        prospective_required = (
+            normalize_dlc_names(required_dlc, field="required_dlc")
+            if required_dlc is not None
+            else oob.required_dlc
+        )
+        prospective_excluded = (
+            normalize_dlc_names(excluded_dlc, field="excluded_dlc")
+            if excluded_dlc is not None
+            else oob.excluded_dlc
+        )
+        overlap = sorted(set(prospective_required) & set(prospective_excluded))
+        if overlap:
+            raise ValueError(f"DLC cannot be both required and excluded: {overlap}")
+        assign_country: Country | None = None
+        assign_reference: OOBReference | None = None
+        if assign:
+            if not prospective_tag:
+                raise ValueError("Assigning an OOB requires country_tag")
+            if selected_kind == "mixed":
+                raise ValueError(
+                    "A mixed land/naval/air OOB cannot be assigned. Split it "
+                    "into separate OOB files."
+                )
+            prospective_tag = self._require_known_country(prospective_tag)
+            assign_country = self.get_country(prospective_tag)
+            assign_reference = OOBReference(
+                oob.name,
+                selected_kind,
+                prospective_required,
+                prospective_excluded,
+            )
+            self._check_country_oob_assignment(assign_country, assign_reference)
         self._materialize_oob_override(oob)
         if templates is not None:
             template_replacements = copy.deepcopy(list(templates))
@@ -487,34 +589,19 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
             _inherit_sources(wing_replacements, oob.air_wings)
             oob.air_wings = wing_replacements
             oob.touched_fields.add("air_wings")
-        if country_tag is not None:
-            oob.country_tag = require_country_tag(country_tag)
+        oob.country_tag = prospective_tag
         if kind is not None:
             oob.kind = kind
-        if required_dlc is not None:
-            oob.required_dlc = tuple(
-                dict.fromkeys(value.strip() for value in required_dlc if value.strip())
-            )
-        if excluded_dlc is not None:
-            oob.excluded_dlc = tuple(
-                dict.fromkeys(value.strip() for value in excluded_dlc if value.strip())
-            )
-        overlap = sorted(set(oob.required_dlc) & set(oob.excluded_dlc))
-        if overlap:
-            raise ValueError(f"DLC cannot be both required and excluded: {overlap}")
+        oob.required_dlc = prospective_required
+        oob.excluded_dlc = prospective_excluded
         _default_oob_equipment_owners(oob)
         if assign:
-            if not oob.country_tag:
-                raise ValueError("Assigning an OOB requires country_tag")
-            if oob.kind == "mixed":
-                raise ValueError(
-                    "A mixed land/naval/air OOB cannot be assigned. Split it "
-                    "into separate OOB files."
-                )
+            assert assign_country is not None and assign_reference is not None
+            self._unassign_stale_oob_references(assign_country, assign_reference)
             self.assign_country_oob(
                 oob.country_tag,
                 oob.name,
-                kind=oob.kind,
+                kind=assign_reference.kind,
                 required_dlc=oob.required_dlc,
                 excluded_dlc=oob.excluded_dlc,
             )
@@ -537,9 +624,10 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
         try:
             oob = self.get_oob(name, include_vanilla=False)
         except NotFoundError:
-            if self._base_content is not None and self._base_content.file(
-                f"history/units/{name}.txt"
-            ) is not None:
+            if (
+                self._inherited_oob_file(Path("history/units") / f"{name}.txt")
+                is not None
+            ):
                 raise read_only from None
             raise
         if oob.path is not None and not oob.path.resolve(strict=False).is_relative_to(
@@ -552,17 +640,23 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
             self._dirty_oob_files.add(oob.path)
         self._dirty.add("oobs")
         if unassign:
-            for country in self._countries.values():
+            for country in list(self._countries.values()):
+                seen: set[tuple[str, str, frozenset[str], frozenset[str], str]] = set()
                 for reference in self._country_oob_references(country):
-                    if reference.name == oob.name:
-                        self.unassign_country_oob(
-                            country.tag,
-                            reference.name,
-                            kind=reference.kind,
-                            required_dlc=reference.required_dlc,
-                            excluded_dlc=reference.excluded_dlc,
-                            date=reference.date,
-                        )
+                    if reference.name != oob.name:
+                        continue
+                    key = _reference_key(reference)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    self.unassign_country_oob(
+                        country.tag,
+                        reference.name,
+                        kind=reference.kind,
+                        required_dlc=reference.required_dlc,
+                        excluded_dlc=reference.excluded_dlc,
+                        date=reference.date,
+                    )
 
     def _require_oob_reference(self, name: str) -> None:
         """Raise ``NotFoundError`` when the SDK knows no OOB file is called ``name``.
@@ -571,12 +665,20 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
         game install the inherited ones too. Without a game install the OOB
         may be the game's, so it is accepted and ``validate()`` checks it.
         """
-        if name in self._oobs or (self.mod_root / "history" / "units" / f"{name}.txt").is_file():
+        if name in self._oobs:
+            return
+        relative = Path("history/units") / f"{name}.txt"
+        mod_path = self.mod_root / relative
+        if (
+            not self._oob_is_pending_deleted(name)
+            and not self._oob_path_is_pending_deleted(mod_path)
+            and mod_path.is_file()
+        ):
             return
         if self.hoi4_install is None or self._base_content is None:
             return
         inherited = self._base_content.glob("history/units", "*.txt")
-        if not inherited or any(path.stem == name for path in inherited.values()):
+        if not inherited or self._inherited_oob_file(relative) is not None:
             return
         raise not_found(
             "OOB",
@@ -586,20 +688,63 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
             hint="Create it with create_oob() first.",
         )
 
+    def _unassign_stale_oob_references(
+        self,
+        country: Country,
+        target: OOBReference,
+    ) -> None:
+        """Remove outdated references to ``target.name`` on ``country``."""
+
+        seen: set[tuple[str, str, frozenset[str], frozenset[str], str]] = set()
+        for reference in self._country_oob_references(country):
+            if reference.name != target.name:
+                continue
+            same_kind = reference.kind == target.kind
+            same_conditions = (
+                reference.date == target.date
+                and _same_dlc_conditions(
+                    reference.required_dlc,
+                    reference.excluded_dlc,
+                    target.required_dlc,
+                    target.excluded_dlc,
+                )
+            )
+            if same_kind and (same_conditions or reference.date):
+                continue
+            key = _reference_key(reference)
+            if key in seen:
+                continue
+            seen.add(key)
+            self.unassign_country_oob(
+                country.tag,
+                reference.name,
+                kind=reference.kind,
+                required_dlc=reference.required_dlc,
+                excluded_dlc=reference.excluded_dlc,
+                date=reference.date,
+            )
+
     def _assign_country_oob(self, tag: str, name: str) -> None:
         if name:
             self.assign_country_oob(tag, name, kind="land")
             return
         country = self.get_country(tag)
+        seen: set[tuple[str, str, frozenset[str], frozenset[str], str]] = set()
         for reference in self._country_oob_references(country):
-            if reference.kind == "land":
-                self.unassign_country_oob(
-                    tag,
-                    reference.name,
-                    kind="land",
-                    required_dlc=reference.required_dlc,
-                    excluded_dlc=reference.excluded_dlc,
-                )
+            if reference.kind != "land":
+                continue
+            key = _reference_key(reference)
+            if key in seen:
+                continue
+            seen.add(key)
+            self.unassign_country_oob(
+                tag,
+                reference.name,
+                kind="land",
+                required_dlc=reference.required_dlc,
+                excluded_dlc=reference.excluded_dlc,
+                date=reference.date,
+            )
 
     def assign_country_oob(
         self,
@@ -621,16 +766,19 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
                 for the same date and DLC conditions.
         """
 
+        if kind not in _ASSIGNED_OOB_KINDS:
+            raise ValueError(
+                f"Invalid OOB kind {kind!r}. Expected 'land', 'naval', or 'air'."
+            )
         tag = self._require_known_country(tag)
         name = require_script_id(name, label="OOB name")
         self._require_oob_reference(name)
         country = self.get_country(tag)
-        required = tuple(
-            dict.fromkeys(value.strip() for value in required_dlc if value.strip())
-        )
-        excluded = tuple(
-            dict.fromkeys(value.strip() for value in excluded_dlc if value.strip())
-        )
+        required = normalize_dlc_names(required_dlc, field="required_dlc")
+        excluded = normalize_dlc_names(excluded_dlc, field="excluded_dlc")
+        overlap = sorted(set(required) & set(excluded))
+        if overlap:
+            raise ValueError(f"DLC cannot be both required and excluded: {overlap}")
         if date and re.fullmatch(r"\d{1,4}\.\d{1,2}\.\d{1,2}(?:\.\d{1,2})?", date) is None:
             raise ValueError(f"Invalid OOB assignment date: {date!r}")
         reference = OOBReference(name, kind, required, excluded, date)
@@ -657,16 +805,31 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
         """Reject conflicts without materializing country files; return whether new."""
 
         existing = self._country_oob_references(country)
-        if reference in existing:
+        if any(
+            item.name == reference.name
+            and item.kind == reference.kind
+            and item.date == reference.date
+            and _same_dlc_conditions(
+                item.required_dlc,
+                item.excluded_dlc,
+                reference.required_dlc,
+                reference.excluded_dlc,
+            )
+            for item in existing
+        ):
             return False
         conflict = next(
             (
                 item
                 for item in existing
                 if item.kind == reference.kind
-                and item.required_dlc == reference.required_dlc
-                and item.excluded_dlc == reference.excluded_dlc
                 and item.date == reference.date
+                and _same_dlc_conditions(
+                    item.required_dlc,
+                    item.excluded_dlc,
+                    reference.required_dlc,
+                    reference.excluded_dlc,
+                )
             ),
             None,
         )
@@ -695,17 +858,28 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
             NotFoundError: The country, or that exact assignment, does not exist.
         """
 
+        if kind not in _ASSIGNED_OOB_KINDS:
+            raise ValueError(
+                f"Invalid OOB kind {kind!r}. Expected 'land', 'naval', or 'air'."
+            )
         tag = self._require_known_country(tag)
         name = require_script_id(name, label="OOB name")
         country = self.get_country(tag)
-        required = tuple(
-            dict.fromkeys(value.strip() for value in required_dlc if value.strip())
-        )
-        excluded = tuple(
-            dict.fromkeys(value.strip() for value in excluded_dlc if value.strip())
-        )
+        required = normalize_dlc_names(required_dlc, field="required_dlc")
+        excluded = normalize_dlc_names(excluded_dlc, field="excluded_dlc")
         reference = OOBReference(name, kind, required, excluded, date)
-        if reference not in self._country_oob_references(country):
+        if not any(
+            item.name == reference.name
+            and item.kind == reference.kind
+            and item.date == reference.date
+            and _same_dlc_conditions(
+                item.required_dlc,
+                item.excluded_dlc,
+                reference.required_dlc,
+                reference.excluded_dlc,
+            )
+            for item in self._country_oob_references(country)
+        ):
             raise NotFoundError(
                 f"Country '{tag}' has no {kind} OOB assignment of '{name}' with these "
                 "date and DLC conditions.",
@@ -751,7 +925,9 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
             raise ValueError("Equipment variant name cannot be empty")
         if not variant.equipment_type.strip():
             raise ValueError("Equipment variant type cannot be empty")
-        overlap = sorted(set(variant.required_dlc) & set(variant.excluded_dlc))
+        required_dlc = normalize_dlc_names(variant.required_dlc, field="required_dlc")
+        excluded_dlc = normalize_dlc_names(variant.excluded_dlc, field="excluded_dlc")
+        overlap = sorted(set(required_dlc) & set(excluded_dlc))
         if overlap:
             raise ValueError(f"DLC cannot be both required and excluded: {overlap}")
         known_equipment = self._known_equipment_ids()
@@ -761,57 +937,47 @@ class OobsLayer(CountriesLayer, EquipmentLayer):
                 f"'{variant.name}'"
             )
         country = self.get_country(country_tag)
-        unlocks = self._equipment_unlock_technologies().get(
-            variant.equipment_type,
-            (),
-        )
-        is_modular_chassis = (
-            variant.equipment_type.startswith("ship_hull_")
-            or "airframe" in variant.equipment_type
-        )
+        unlock_map = self._equipment_chassis_unlocks()
         grants, _ = self._history_equipment_operations(country.raw_history)
         grants.extend(
             self._modeled_technology_grants_missing_from_history(country, grants)
         )
-        if (
-            is_modular_chassis
-            and unlocks
-            and not self._script_conditions_are_covered(
-                self._dlc_script_condition(
-                    variant.required_dlc,
-                    variant.excluded_dlc,
-                ),
-                [
-                    grant.condition
-                    for grant in grants
-                    if grant.technology in unlocks
-                ],
-            )
-        ):
+        missing_unlocks = self._missing_chassis_unlocks(
+            variant.equipment_type,
+            self._dlc_script_condition(required_dlc, excluded_dlc),
+            grants,
+            unlock_map,
+        )
+        if missing_unlocks:
             raise ValueError(
                 f"Equipment variant '{variant.name}' uses modular chassis "
                 f"'{variant.equipment_type}' before it is unlocked on every matching "
                 "DLC path. Grant one of these technologies in the same or a broader "
-                f"DLC branch first: {', '.join(unlocks)}. "
+                f"DLC branch first: {', '.join(missing_unlocks)}. "
                 "allow_without_tech does not create the required chassis variant."
             )
-        self._materialize_country_override(country)
-        self._materialize_country_history(country)
-        self._synchronize_pending_country_technologies(country)
         for existing in find_equipment_variants(country.raw_history):
             if (
                 existing.name == variant.name
                 and existing.equipment_type == variant.equipment_type
-                and existing.required_dlc == variant.required_dlc
-                and existing.excluded_dlc == variant.excluded_dlc
+                and _same_dlc_conditions(
+                    existing.required_dlc,
+                    existing.excluded_dlc,
+                    required_dlc,
+                    excluded_dlc,
+                )
             ):
                 raise AlreadyExistsError(
                     f"Equipment variant '{variant.name}' for "
                     f"'{variant.equipment_type}' already exists in {country_tag} history"
                 )
+        rendered = serialize_equipment_variant(variant)
+        self._materialize_country_override(country)
+        self._materialize_country_history(country)
+        self._synchronize_pending_country_technologies(country)
         country.raw_history = append_assignment(
             country.raw_history,
-            serialize_equipment_variant(variant),
+            rendered,
         )
         self._dirty_countries.add(country_tag)
         self._dirty.add("countries")
