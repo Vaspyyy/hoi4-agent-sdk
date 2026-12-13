@@ -45,6 +45,10 @@ def _checked_bookmark_countries(method: str, countries: object) -> list[Bookmark
         entry = copy.copy(country)
         entry.tag = require_bookmark_country_key(country.tag)
         entry.required_dlc = normalize_required_dlc(country.required_dlc)
+        entry.ideas = list(country.ideas)
+        entry.focuses = list(country.focuses)
+        entry.touched_fields = set(country.touched_fields)
+        entry.source_index = None
         checked.append(entry)
     return checked
 
@@ -123,6 +127,8 @@ class BookmarksLayer(CoreLayer):
             ValueError: A country tag or a DLC name is not valid, or ``path``
                 is outside the mod.
         """
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("create_bookmark() requires a non-empty name")
         existing = next((item for item in self._bookmarks if item.name == name), None)
         if existing is not None and not overwrite:
             raise AlreadyExistsError(f"Bookmark '{name}' already exists")
@@ -171,15 +177,13 @@ class BookmarksLayer(CoreLayer):
         """
         kwargs: dict[str, Any] = dict(fields)
         bookmark = self._mod_bookmark(name)
-        forbidden = {"raw_block", "source_index", "touched_fields"} & set(kwargs)
-        if forbidden:
-            raise ValueError(f"Internal bookmark fields: {sorted(forbidden)}")
         _check_fields("update_bookmark", bookmark, kwargs, allow_path=True)
         if "countries" in kwargs:
             kwargs["countries"] = _checked_bookmark_countries(
                 "update_bookmark", kwargs["countries"]
             )
         old_path = bookmark.path
+        old_source_index = bookmark.source_index
         if "path" in kwargs:
             kwargs["path"] = self._output_path(kwargs["path"])
         if "filters" in kwargs:
@@ -187,9 +191,15 @@ class BookmarksLayer(CoreLayer):
         if "effect" in kwargs:
             kwargs["effect"] = normalize_block_body(kwargs["effect"])
         _set_fields(bookmark, kwargs, allow_path=True)
+        if old_path is not None and bookmark.path != old_path:
+            # ``source_index`` is file-local: a moved bookmark must append in
+            # its destination file instead of colliding with an existing slot.
+            bookmark.source_index = None
         bookmark.touched_fields.update(key for key in kwargs if key != "path")
         if old_path is not None:
             self._dirty_bookmark_files.add(old_path)
+            if bookmark.path != old_path:
+                self._dirty_bookmarks.add((old_path, old_source_index))
         if bookmark.path is not None:
             self._dirty_bookmark_files.add(bookmark.path)
             self._dirty_bookmarks.add((bookmark.path, bookmark.source_index))
@@ -222,14 +232,26 @@ class BookmarksLayer(CoreLayer):
                 hint=f"Bookmark '{bookmark_name}' has an entry for it; "
                 "use update_bookmark_country() to change it.",
             )
-        country.tag = tag
-        country.required_dlc = required_dlc
-        bookmark.countries.append(country)
+        if country.source_index is not None or any(
+            existing is country
+            for existing_bookmark in self._bookmarks
+            for existing in existing_bookmark.countries
+        ):
+            entry = copy.copy(country)
+            entry.ideas = list(country.ideas)
+            entry.focuses = list(country.focuses)
+            entry.touched_fields = set(country.touched_fields)
+            entry.source_index = None
+        else:
+            entry = country
+        entry.tag = tag
+        entry.required_dlc = required_dlc
+        bookmark.countries.append(entry)
         if bookmark.path is not None:
             self._dirty_bookmark_files.add(bookmark.path)
             self._dirty_bookmarks.add((bookmark.path, bookmark.source_index))
         self._dirty.add("bookmarks")
-        return country
+        return entry
 
     def update_bookmark_country(
         self,
@@ -255,9 +277,6 @@ class BookmarksLayer(CoreLayer):
         if occurrence < 0 or occurrence >= len(matches):
             raise _missing_bookmark_country(bookmark, tag, occurrence, len(matches))
         country = matches[occurrence]
-        forbidden = {"tag", "raw_block", "source_index", "touched_fields"} & set(kwargs)
-        if forbidden:
-            raise ValueError(f"Immutable/internal bookmark country fields: {sorted(forbidden)}")
         _check_fields("update_bookmark_country", country, kwargs)
         if "available" in kwargs:
             kwargs["available"] = normalize_block_body(kwargs["available"])

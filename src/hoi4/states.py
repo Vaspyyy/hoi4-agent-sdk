@@ -33,6 +33,7 @@ from .syntax import (
     require_entry,
     require_key,
     require_well_formed,
+    unquote,
 )
 from .textio import encode_text, read_text
 from .types import State
@@ -153,36 +154,49 @@ def read_state(state_file: Path, text: str | None = None) -> State:
     history = state_block.block("history")
     if history is not None:
         state_obj.history = textwrap.dedent(history.body).strip()
-
-        # Buildings are legal in the history block, not at state scope, and
-        # dated history blocks have their own: only the direct child counts.
-        buildings = history.block("buildings")
-        if buildings is not None:
-            state_obj.buildings = textwrap.dedent(buildings.body).strip()
-
-        owner = history.scalar("owner")
-        if owner:
-            state_obj.owner = owner
-
-        # The game sets the zone with this effect in the history block (dated
-        # blocks have their own). There is no key for it at state scope.
-        state_obj.is_demilitarized_zone = _history_sets_zone(history)
-
-        state_obj.cores = [
-            item.scalar for item in history.assignments("add_core_of") if item.scalar
-        ]
-
-        vp_parts: list[str] = []
-        for item in history.assignments("victory_points"):
-            block = item.block
-            if block is not None:
-                vp_parts.extend(scalar.value for scalar in block.values())
-            elif item.scalar:
-                vp_parts.append(item.scalar)
-        if vp_parts:
-            state_obj.victory_points = " ".join(vp_parts)
+        (
+            state_obj.owner,
+            state_obj.cores,
+            state_obj.victory_points,
+            state_obj.buildings,
+            state_obj.is_demilitarized_zone,
+        ) = _extract_history_fields(history)
 
     return state_obj
+
+
+def _extract_history_fields(history: Block) -> tuple[str, list[str], str, str, bool]:
+    # Buildings are legal in the history block, not at state scope, and
+    # dated history blocks have their own: only the direct child counts.
+    buildings_block = history.block("buildings")
+    buildings = (
+        textwrap.dedent(buildings_block.body).strip() if buildings_block is not None else ""
+    )
+    owner = history.scalar("owner") or ""
+    # The game sets the zone with this effect in the history block (dated
+    # blocks have their own). There is no key for it at state scope.
+    is_zone = _history_sets_zone(history)
+    cores = [item.scalar for item in history.assignments("add_core_of") if item.scalar]
+    vp_parts: list[str] = []
+    for item in history.assignments("victory_points"):
+        block = item.block
+        if block is not None:
+            vp_parts.extend(scalar.value for scalar in block.values())
+        elif item.scalar:
+            vp_parts.append(item.scalar)
+    victory_points = " ".join(vp_parts)
+    return owner, cores, victory_points, buildings, is_zone
+
+
+def parse_state_history_fields(
+    history_text: str,
+) -> tuple[str, list[str], str, str, bool]:
+    """Return ``(owner, cores, victory_points, buildings, is_demilitarized_zone)`` from a history body."""
+
+    block = parse(f"history = {{\n{history_text}\n}}").root.block("history")
+    if block is None:
+        return "", [], "", "", False
+    return _extract_history_fields(block)
 
 
 def _coerce_scalar(value: str) -> str | int | float:
@@ -301,14 +315,24 @@ def _insert_statement(
     cleanly indented.
     """
 
-    items = parse(body).root.items
-    if not items:
+    doc = parse(body)
+    items = doc.root.items
+    if not items and not body.strip():
         return "\n" + layout.inner + _continue_lines(statement, layout.inner) + "\n" + layout.outer
-    if "\n" not in body:
+    if items and "\n" not in body:
         # ``history = { owner = X }``: one statement per line from now on.
         body = "".join("\n" + layout.inner + item.raw for item in items) + "\n" + layout.outer
-        items = parse(body).root.items
-    inner = _item_indent(body, layout)
+        doc = parse(body)
+        items = doc.root.items
+    if items:
+        inner = _item_indent(body, layout)
+    else:
+        inner = layout.inner
+        for start, _ in doc.comments:
+            comment_indent = _own_line_indent(body, start)
+            if comment_indent is not None:
+                inner = comment_indent
+                break
     rendered = _continue_lines(statement, inner)
     for key in after_keys:
         anchors = [item for item in items if type(item) is Assignment and item.name == key]
@@ -319,7 +343,7 @@ def _insert_statement(
             return body[:position] + "\n" + inner + rendered + body[position:]
         break
     targets: list[int] = []
-    if first:
+    if first and items:
         targets.append(items[0].start)
     if before_dated:
         targets.extend(
@@ -331,11 +355,13 @@ def _insert_statement(
         if _own_line_indent(body, target) is not None:
             line_start = body.rfind("\n", 0, target) + 1
             return body[:line_start] + inner + rendered + "\n" + body[line_start:]
-    content = body.rstrip(" \t\n")
-    trailing = body[len(content):]
-    if "\n" in trailing:
-        return content + "\n" + inner + rendered + trailing
-    return content + "\n" + inner + rendered + "\n" + layout.outer
+    content_end = len(body.rstrip(" \t\r\n"))
+    line_end = content_end
+    while line_end < len(body) and body[line_end] in " \t":
+        line_end += 1
+    if line_end < len(body) and body[line_end] in "\r\n":
+        return body[:line_end] + "\n" + inner + rendered + body[line_end:]
+    return body[:line_end] + "\n" + inner + rendered + "\n" + layout.outer
 
 
 def _find_direct_assignment(
@@ -501,18 +527,128 @@ def _has_non_pair_victory_points(text: str) -> bool:
                for span in _victory_point_spans(text))
 
 
+def _optimal_span_alignment(
+    span_count: int,
+    target_count: int,
+    weight: Callable[[int, int], int],
+) -> list[tuple[int, int]]:
+    """Return an order-preserving ``(span_index, target_index)`` matching of maximum weight."""
+
+    dp: list[list[int]] = [[0] * (target_count + 1) for _ in range(span_count + 1)]
+    for i in range(span_count - 1, -1, -1):
+        for j in range(target_count - 1, -1, -1):
+            best = max(dp[i + 1][j], dp[i][j + 1])
+            score = weight(i, j)
+            if score > 0 and score + dp[i + 1][j + 1] > best:
+                best = score + dp[i + 1][j + 1]
+            dp[i][j] = best
+    matched: list[tuple[int, int]] = []
+    i = 0
+    j = 0
+    while i < span_count and j < target_count:
+        score = weight(i, j)
+        if score > 0 and dp[i][j] == score + dp[i + 1][j + 1]:
+            matched.append((i, j))
+            i += 1
+            j += 1
+        elif dp[i + 1][j] >= dp[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return matched
+
+
+def _insert_before_span(
+    text: str,
+    span: AssignmentSpan,
+    statements: Sequence[str],
+    layout: _Layout,
+) -> str:
+    """Insert ``statements`` immediately before ``span``, keeping earlier offsets intact."""
+
+    if not statements:
+        return text
+    indent = _own_line_indent(text, span.start)
+    if indent is not None:
+        line_start = text.rfind("\n", 0, span.start) + 1
+        prefix = "".join(
+            indent + _continue_lines(statement, indent) + "\n"
+            for statement in statements
+        )
+        return text[:line_start] + prefix + text[line_start:]
+    joined = "".join(statement + " " for statement in statements)
+    return text[: span.start] + joined + text[span.start :]
+
+
 def _set_victory_point_pairs(text: str, value: str, layout: _Layout) -> str:
     pairs = _victory_point_pairs(value)
     spans = _victory_point_spans(text)
+    span_pairs: list[tuple[str, str] | None] = []
+    for span in spans:
+        vals = _victory_point_block_values(text, span)
+        span_pairs.append((vals[0], vals[1]) if len(vals) == 2 else None)
+
+    def _pair_weight(span_idx: int, pair_idx: int) -> int:
+        existing = span_pairs[span_idx]
+        if existing is None:
+            return 0
+        if existing == pairs[pair_idx]:
+            return 2
+        if existing[0] == pairs[pair_idx][0]:
+            return 1
+        return 0
+
+    matched = _optimal_span_alignment(len(spans), len(pairs), _pair_weight)
+    if not matched:
+        result = text
+        for span in reversed(spans):
+            result = replace_assignment(result, span, None)
+        for province, points in pairs:
+            result = _insert_statement(
+                result,
+                f"victory_points = {{ {province} {points} }}",
+                layout,
+                after_keys=("victory_points",),
+                before_dated=True,
+            )
+        return result
+
+    match_by_span = {span_idx: (pos, pair_idx) for pos, (span_idx, pair_idx) in enumerate(matched)}
+    before_match: list[list[tuple[str, str]]] = [[] for _ in matched]
+    prev_pair = -1
+    for pos, (_, pair_idx) in enumerate(matched):
+        before_match[pos] = pairs[prev_pair + 1 : pair_idx]
+        prev_pair = pair_idx
+    after_all = pairs[prev_pair + 1 :]
+
     result = text
     for index in range(len(spans) - 1, -1, -1):
         span = spans[index]
-        if index >= len(pairs):
+        match = match_by_span.get(index)
+        if match is None:
             result = replace_assignment(result, span, None)
-        elif _victory_point_block_values(text, span) != list(pairs[index]):
-            province, points = pairs[index]
-            result = replace_assignment(result, span, f"victory_points = {{ {province} {points} }}")
-    for province, points in pairs[len(spans):]:
+            continue
+        pos, pair_idx = match
+        province, points = pairs[pair_idx]
+        if span_pairs[index] != (province, points):
+            assert span.body_start is not None and span.body_end is not None
+            body_values = parse(result[span.body_start : span.body_end]).root.values()
+            if len(body_values) == 2:
+                pts_start = span.body_start + body_values[1].start
+                pts_end = span.body_start + body_values[1].end
+                result = result[:pts_start] + points + result[pts_end:]
+            else:
+                result = replace_assignment(
+                    result, span, f"victory_points = {{ {province} {points} }}"
+                )
+        if before_match[pos]:
+            result = _insert_before_span(
+                result,
+                span,
+                [f"victory_points = {{ {p} {v} }}" for p, v in before_match[pos]],
+                layout,
+            )
+    for province, points in after_all:
         result = _insert_statement(
             result,
             f"victory_points = {{ {province} {points} }}",
@@ -534,16 +670,61 @@ def _set_repeated_scalars(
     spans = [
         span for span in top_level_assignments(text) if span.key == key and not span.is_block
     ]
+    span_values = [unquote(text[span.value_start : span.value_end].strip()) for span in spans]
+
+    def _scalar_weight(span_idx: int, value_idx: int) -> int:
+        if span_values[span_idx] == values[value_idx]:
+            return 2
+        if span_values[span_idx].upper() == values[value_idx].upper():
+            return 1
+        return 0
+
+    matched = _optimal_span_alignment(len(spans), len(values), _scalar_weight)
+    if not matched:
+        result = text
+        for span in reversed(spans):
+            result = replace_assignment(result, span, None)
+        for value in values:
+            result = _insert_statement(
+                result,
+                f"{key} = {quote(value)}",
+                layout,
+                after_keys=(key, *after_keys),
+                before_dated=True,
+            )
+        return result
+
+    match_by_span = {
+        span_idx: (pos, value_idx) for pos, (span_idx, value_idx) in enumerate(matched)
+    }
+    before_match: list[list[str]] = [[] for _ in matched]
+    prev_value = -1
+    for pos, (_, value_idx) in enumerate(matched):
+        before_match[pos] = list(values[prev_value + 1 : value_idx])
+        prev_value = value_idx
+    after_all = list(values[prev_value + 1 :])
+
     result = text
     for index in range(len(spans) - 1, -1, -1):
         span = spans[index]
-        if index < len(values):
-            existing = result[span.value_start : span.value_end]
-            replacement = _quote_like(existing, values[index])
-            result = result[: span.value_start] + replacement + result[span.value_end :]
-        else:
+        match = match_by_span.get(index)
+        if match is None:
             result = replace_assignment(result, span, None)
-    for value in values[len(spans) :]:
+            continue
+        pos, value_idx = match
+        target_value = values[value_idx]
+        if span_values[index] != target_value:
+            existing = result[span.value_start : span.value_end]
+            replacement = _quote_like(existing, target_value)
+            result = result[: span.value_start] + replacement + result[span.value_end :]
+        if before_match[pos]:
+            result = _insert_before_span(
+                result,
+                span,
+                [f"{key} = {quote(v)}" for v in before_match[pos]],
+                layout,
+            )
+    for value in after_all:
         result = _insert_statement(
             result,
             f"{key} = {quote(value)}",
@@ -723,7 +904,7 @@ def _patch_existing_state(state: State) -> str:
 
     history_replaced = state.history.strip() != original.history.strip()
     if history_replaced:
-        state_body = _set_direct_block(state_body, "history", state.history or None, layout)
+        state_body = _set_direct_block(state_body, "history", state.history, layout)
 
     history_span = _find_direct_assignment(state_body, "history", block=True)
     # Victory points are rewritten only when their value changed, or when the
@@ -806,6 +987,17 @@ def history_text_sets_zone(history: str) -> bool:
 
     block = parse(f"history = {{\n{history}\n}}").root.block("history")
     return block is not None and _history_sets_zone(block)
+
+
+def clear_history_zone(history: str) -> str:
+    """Remove ``set_demilitarized_zone`` (direct or conditional) from a history body."""
+
+    if not history.strip():
+        return history
+    layout = _Layout("", _indent_unit(history))
+    cleared = _clear_conditional_zone(history, layout)
+    cleared = _set_direct_scalar(cleared, "set_demilitarized_zone", None, layout)
+    return textwrap.dedent(cleared).strip()
 
 
 def _clear_conditional_zone(history_body: str, layout: _Layout) -> str:
@@ -912,7 +1104,7 @@ def _write_like_existing(path: Path, content: str) -> None:
 def patch_state_owner(state_text: str, tag: str, add_core: bool = True) -> str:
     state = read_state(Path("<memory-state>"), text=state_text)
     state.owner = tag
-    if add_core and tag not in state.cores:
+    if add_core and tag.upper() not in {core.upper() for core in state.cores}:
         state.cores.append(tag)
     return serialize_state(state)
 
@@ -928,10 +1120,12 @@ def patch_state_history_owner_cores_text(
     state = read_state(Path("<memory-state>"), text=text)
     removed = {tag.upper() for tag in (remove_cores or [])}
     state.cores = [core for core in state.cores if core.upper() not in removed]
+    existing_cores = {core.upper() for core in state.cores}
     for core in add_cores or []:
         tag = core.upper()
-        if tag not in state.cores:
+        if tag not in existing_cores:
             state.cores.append(tag)
+            existing_cores.add(tag)
     if owner is not None:
         state.owner = owner.upper()
     return serialize_state(state)

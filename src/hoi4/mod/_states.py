@@ -17,7 +17,9 @@ from ..paths import (
 )
 from ..states import (
     build_state_index,
+    clear_history_zone,
     history_text_sets_zone,
+    parse_state_history_fields,
     read_state,
 )
 from ..syntax import parse, repair
@@ -383,28 +385,54 @@ class StatesLayer(CountriesLayer):
             values["owner"] = self._require_country_reference(values["owner"])
         if "cores" in values:
             values["cores"] = [self._require_country_reference(tag) for tag in values["cores"]]
-        current_cores = {core.upper() for core in values.get("cores", state.cores)}
+        effective_values = dict(values)
+        if "history" in values and isinstance(values["history"], str) and values["history"].strip():
+            h_owner, h_cores, h_vps, h_buildings, h_zone = parse_state_history_fields(
+                values["history"]
+            )
+            effective_values.setdefault("owner", h_owner)
+            effective_values.setdefault("cores", h_cores)
+            effective_values.setdefault("victory_points", h_vps)
+            effective_values.setdefault("buildings", h_buildings)
+            effective_values.setdefault("is_demilitarized_zone", h_zone)
+        elif "history" in values and "is_demilitarized_zone" not in effective_values:
+            # A new history says for itself whether the state is a zone.
+            effective_values["is_demilitarized_zone"] = history_text_sets_zone(values["history"])
+        current_cores = {core.upper() for core in effective_values.get("cores", state.cores)}
+        clears_new_state_zone = (
+            "is_demilitarized_zone" in values
+            and not values["is_demilitarized_zone"]
+            and not state.raw_text
+            and history_text_sets_zone(str(effective_values.get("history", state.history)))
+        )
         if (
             "victory_points" not in values
+            and not clears_new_state_zone
             # A loaded state keeps the file's spelling ("1"), a caller may pass 1.
             and all(
                 getattr(state, key) == value or str(getattr(state, key)) == str(value)
-                for key, value in values.items()
+                for key, value in effective_values.items()
             )
             and not (removed & current_cores)
             and all(tag.upper() in current_cores for tag in added)
         ):
             return state
         self._materialize_state_override(state)
-        _set_fields(state, values, method="update_state")
-        if "history" in values and "is_demilitarized_zone" not in values:
-            # A new history says for itself whether the state is a zone.
-            state.is_demilitarized_zone = history_text_sets_zone(state.history)
+        _set_fields(state, effective_values, method="update_state")
+        if (
+            "is_demilitarized_zone" in values
+            and not state.is_demilitarized_zone
+            and (not state.raw_text or "history" in values)
+            and history_text_sets_zone(state.history)
+        ):
+            state.history = clear_history_zone(state.history)
         if removed:
             state.cores = [core for core in state.cores if core.upper() not in removed]
+        existing_cores = {core.upper() for core in state.cores}
         for tag in added:
-            if tag not in state.cores:
+            if tag.upper() not in existing_cores:
                 state.cores.append(tag)
+                existing_cores.add(tag.upper())
         if "victory_points" in values:
             state._victory_points_requested = True
         self._dirty.add("states")
