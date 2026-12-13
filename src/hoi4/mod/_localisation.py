@@ -15,12 +15,16 @@ from ..countries import (
 from ..localisation import (
     DEFAULT_LOCALISATION_LANGUAGE,
     LOCALISATION_LANGUAGES,
+    _is_replace_loc_path,
+    _localisation_sort_key,
+    is_valid_localization_key,
     localisation_file_name,
     localisation_keys_in,
     normalize_localisation_language,
     normalize_localization_key,
     parse_localization_dir,
     parse_localization_files,
+    require_localization_key,
 )
 from ..paths import resolve_mod_output_path
 from ..textio import read_text
@@ -48,9 +52,18 @@ class LocalisationLayer(CoreLayer):
     ) -> None:
         if self._content_layers is not None:
             inherited = self._content_layers.rglob(Path("localisation") / language, "*.yml")
-            relatives = {source: relative for relative, source in inherited.items()}
+            # Stable sort preserves layer order (game before base mods) while
+            # placing ``replace/`` overrides after ordinary files.
+            ordered_inherited = sorted(
+                inherited.items(),
+                key=lambda item: _is_replace_loc_path(
+                    Path(*item[0].parts[2:]) if len(item[0].parts) > 2 else item[0]
+                ),
+            )
+            relatives = {source: relative for relative, source in ordered_inherited}
             entries, sources = parse_localization_files(
-                inherited.values(), file_entries=self._localisation_file_entries
+                (source for _, source in ordered_inherited),
+                file_entries=self._localisation_file_entries,
             )
             loc_entries.update(entries)
             for key, source in sources.items():
@@ -154,7 +167,11 @@ class LocalisationLayer(CoreLayer):
             if path.suffix.lower() == ".yml" and not self._in_mod_root(path)
         ]
         files.sort(
-            key=lambda item: "replace" in (part.lower() for part in Path(item[0]).parts[2:-1])
+            key=lambda item: _localisation_sort_key(
+                Path(*Path(item[0]).parts[2:])
+                if len(Path(item[0]).parts) > 2
+                else Path(item[0])
+            )
         )
         cached = {}
         for _, path in files:
@@ -260,6 +277,7 @@ class LocalisationLayer(CoreLayer):
         """
         file_path = path
         replace = overwrite_vanilla
+        key = require_localization_key(key)
         language, entries, sources, dirty_keys = self._loc_tables(language)
         language_dir = self.mod_root / "localisation" / language
         target = None
@@ -278,7 +296,6 @@ class LocalisationLayer(CoreLayer):
             self._note_target(target)
         elif replace:
             target = self._default_loc_file_for(language, replace=True)
-        key = self._normalize_loc_key(key)
         old_source = sources.get(key)
         entries[key] = value
         if language == DEFAULT_LOCALISATION_LANGUAGE and key.startswith("STATE_"):
@@ -292,9 +309,77 @@ class LocalisationLayer(CoreLayer):
         self._note_target(sources[key])
         self._dirty.add("localization")
         dirty_keys.add(key)
-        if old_source is not None:
+        if (
+            old_source is not None
+            and old_source != sources[key]
+            and (old_source.is_file() or old_source in self._dirty_loc_files)
+        ):
             self._dirty_loc_files.add(old_source)
         self._dirty_loc_files.add(sources[key])
+
+    def _is_path_under_game_install(self, path: Path) -> bool:
+        if self.hoi4_install is None:
+            return False
+        return path.resolve().is_relative_to(self.hoi4_install.resolve())
+
+    def _loc_key_defined_in_non_game_layers(self, key: str, language: str) -> bool:
+        loc_dir = self.mod_root / "localisation" / language
+        if loc_dir.is_dir():
+            for path in loc_dir.rglob("*.yml"):
+                if path.is_file() and key in self._localisation_file_entries(path):
+                    return True
+        if self._content_layers is not None:
+            inherited = self._content_layers.rglob(Path("localisation") / language, "*.yml")
+            for inherited_path in inherited.values():
+                if self._is_path_under_game_install(inherited_path):
+                    continue
+                if key in self._localisation_file_entries(inherited_path):
+                    return True
+        return False
+
+    def _is_loc_key_game_only(self, key: str, language: str) -> bool:
+        language, entries, sources, dirty_keys = self._loc_tables(language)
+        if self._content_layers is None:
+            return key not in entries and key in self._game_loc(language)
+        if key not in entries or key in dirty_keys:
+            return False
+        source = sources.get(key)
+        if source is None:
+            return False
+        if (
+            self._in_mod_root(source)
+            and source.is_file()
+            and key in self._localisation_file_entries(source)
+        ):
+            return False
+        if not self._in_mod_root(source):
+            return False
+        origin = self._content_layers.inherited(source.relative_to(self.mod_root))
+        if origin is None or not self._is_path_under_game_install(origin):
+            return False
+        return not self._loc_key_defined_in_non_game_layers(key, language)
+
+    def _find_inherited_loc_fallback(
+        self, key: str, language: str
+    ) -> tuple[str, Path] | None:
+        if self._content_layers is None:
+            return None
+        inherited = self._content_layers.rglob(Path("localisation") / language, "*.yml")
+        ordered = sorted(
+            inherited.items(),
+            key=lambda item: _is_replace_loc_path(
+                Path(*item[0].parts[2:]) if len(item[0].parts) > 2 else item[0]
+            ),
+        )
+        found: tuple[str, Path] | None = None
+        for relative, inherited_path in ordered:
+            mirror = self.mod_root / relative
+            if mirror.is_file() or mirror in self._dirty_loc_files:
+                continue
+            file_map = self._localisation_file_entries(inherited_path)
+            if key in file_map:
+                found = (file_map[key], mirror)
+        return found
 
     def delete_loc(
         self, key: str, *, language: str = DEFAULT_LOCALISATION_LANGUAGE
@@ -306,16 +391,20 @@ class LocalisationLayer(CoreLayer):
             ReadOnlyError: Only the game's own files define ``key``; override
                 it with ``set_loc()`` instead.
         """
-        if not self._delete_loc_entry(key, language):
-            _, entries, _, _ = self._loc_tables(language)
-            if self._normalize_loc_key(key) in self._game_loc(language):
-                raise ReadOnlyError(
-                    f"Localisation key '{key}' comes from the game's own files; "
-                    "override it with set_loc() instead of deleting it."
-                )
+        if key is None:
+            raise TypeError("Localisation key cannot be None")
+        normalized = self._normalize_loc_key(key)
+        resolved_language = normalize_localisation_language(language)
+        if self._is_loc_key_game_only(normalized, resolved_language):
+            raise ReadOnlyError(
+                f"Localisation key '{key}' comes from the game's own files; "
+                "override it with set_loc() instead of deleting it."
+            )
+        if not self._delete_loc_entry(key, resolved_language):
+            _, entries, _, _ = self._loc_tables(resolved_language)
             raise not_found(
-                f"{normalize_localisation_language(language)} localisation key",
-                self._normalize_loc_key(key),
+                f"{resolved_language} localisation key",
+                normalized,
                 entries,
             )
 
@@ -323,6 +412,8 @@ class LocalisationLayer(CoreLayer):
         """Delete one entry; False when there was none."""
         language, entries, sources, dirty_keys = self._loc_tables(language)
         key = self._normalize_loc_key(key)
+        if self._is_loc_key_game_only(key, language):
+            return False
         if key in entries:
             source = sources.get(key, self._default_loc_file_for(language))
             del entries[key]
@@ -332,6 +423,27 @@ class LocalisationLayer(CoreLayer):
             self._dirty.add("localization")
             dirty_keys.add(key)
             self._dirty_loc_files.add(source)
+            # Mark any other mod-owned localisation file in this language that
+            # also defines ``key`` so save() removes duplicate copies too.
+            loc_dir = self.mod_root / "localisation" / language
+            if loc_dir.is_dir():
+                for candidate in loc_dir.rglob("*.yml"):
+                    if not candidate.is_file() or candidate == source:
+                        continue
+                    original_text = self._original_files.get(candidate)
+                    if original_text is None:
+                        original_text = self._read_source(candidate)
+                        self._original_files[candidate] = original_text
+                    if key in localisation_keys_in(original_text):
+                        self._dirty_loc_files.add(candidate)
+            # Deleting a mod override in a non-shadowing file uncovers any
+            # inherited entry from a lower layer.
+            fallback = self._find_inherited_loc_fallback(key, language)
+            if fallback is not None:
+                fallback_value, fallback_mirror = fallback
+                entries[key] = fallback_value
+                sources[key] = fallback_mirror
+                dirty_keys.discard(key)
             return True
         return False
 
@@ -402,8 +514,9 @@ class LocalisationLayer(CoreLayer):
                     raise ValueError("copy_loc_to_languages() copies from English; omit it")
                 if language not in targets:
                     targets.append(language)
+        authored = self._authored_loc_keys(DEFAULT_LOCALISATION_LANGUAGE)
         if keys is None:
-            source_keys = sorted(self._authored_loc_keys(DEFAULT_LOCALISATION_LANGUAGE))
+            source_keys = sorted(authored)
         else:
             source_keys = list(
                 dict.fromkeys(
@@ -411,21 +524,25 @@ class LocalisationLayer(CoreLayer):
                     for key in ([keys] if isinstance(keys, str) else keys)
                 )
             )
-            missing = [key for key in source_keys if key not in self._loc_entries]
+            missing = [key for key in source_keys if key not in authored]
             if missing:
                 raise not_found(
                     "English localisation key",
                     missing[0],
-                    self._loc_entries,
+                    authored,
                     hint=f"Missing keys: {', '.join(missing)}.",
                 )
         written: dict[str, list[str]] = {}
         for language in targets:
             _, entries, sources, _ = self._loc_tables(language)
+            game_entries = self._game_loc(language)
             written[language] = []
             for key in source_keys:
                 value = self._loc_entries[key]
-                if key in entries and (not overwrite or entries[key] == value):
+                existing_value = entries.get(key, game_entries.get(key))
+                if existing_value is not None and (
+                    not overwrite or existing_value == value
+                ):
                     continue
                 file_path = (
                     None
@@ -501,6 +618,8 @@ class LocalisationLayer(CoreLayer):
         target = self.mod_root / "localisation" / "english" / f"{country.tag}_country_l_english.yml"
 
         def put(key: str, text: str, overwrite: bool) -> None:
+            if not is_valid_localization_key(key):
+                return
             if not overwrite and self.get_loc(key, default=None) is not None:
                 return
             self._loc_entries[key] = text
