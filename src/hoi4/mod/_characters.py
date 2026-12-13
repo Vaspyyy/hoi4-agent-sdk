@@ -5,17 +5,21 @@ from __future__ import annotations
 from typing import Any, Unpack
 
 import copy
-import typing
+from collections.abc import Sequence
 import dataclasses
 from pathlib import Path
+import typing
 
 from ..fields import CharacterFields, CharacterInstanceFields, CharacterRoleFields
 from ..characters import (
+    PORTRAIT_CHANNELS,
     _infer_country_tag,
     AdvisorRole,
     Character,
     CharacterInstance,
+    CharacterPortrait,
     CharacterRole,
+    CountryLeaderRole,
     load_characters_file,
     role_key,
 )
@@ -23,11 +27,38 @@ from ..paths import (
     require_country_tag,
     require_script_id,
 )
+from ..syntax import Block, parse
 from ..textio import read_text
 from ..errors import AlreadyExistsError, NotFoundError, not_found
 from ._countries import CountriesLayer
 from ._shared import MISSING, _D, _Missing, _check_field_names, _check_model, _check_model_lists
 from ._localisation import LocalisationLayer
+
+
+def _validate_portrait_channels(portraits: Sequence[CharacterPortrait]) -> None:
+    for portrait in portraits:
+        if portrait.channel not in PORTRAIT_CHANNELS:
+            raise ValueError(
+                "CharacterPortrait.channel must be 'civilian', 'army', or 'navy', "
+                f"got {portrait.channel!r}"
+            )
+
+
+def _history_recruits_character(history: str, character_id: str) -> bool:
+    if not history:
+        return False
+    for item, _ in parse(history).root.walk():
+        if item.op != "=":
+            continue
+        if item.name == "recruit_character" and item.scalar == character_id:
+            return True
+        if (
+            item.name == "set_country_leader"
+            and type(item.value) is Block
+            and item.value.scalar("character") == character_id
+        ):
+            return True
+    return False
 
 
 def _require_character_lookup_id(value: str) -> str:
@@ -76,11 +107,19 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
             ValueError: ``tag`` is not a valid country tag.
         """
         normalized = require_country_tag(tag) if tag is not None else None
-        own = {
-            character_id
-            for character_id, character in self._characters.items()
-            if normalized is None or character.country_tag == normalized
-        }
+        own: set[str] = set()
+        for character_id, character in self._characters.items():
+            if normalized is None:
+                own.add(character_id)
+                continue
+            if character.country_tag == normalized:
+                own.add(character_id)
+            elif not character.country_tag:
+                tags = self._recruiting_country_tags(character_id)
+                if tags:
+                    character.country_tag = tags[0]
+                if normalized in tags:
+                    own.add(character_id)
         if include_vanilla:
             if normalized is None:
                 own |= self._inherited_ids("character")
@@ -126,6 +165,8 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
             raise TypeError("Character ID cannot be None")
         character: Character | None = self._characters.get(str(character_id))
         if character is not None:
+            if not character.country_tag:
+                self._resolve_character_country_tag(character)
             return character
         character_id = _require_character_lookup_id(character_id)
         if include_vanilla and self._base_content is not None:
@@ -134,6 +175,8 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
             if default is not MISSING:
                 return default
             raise not_found("character", character_id, self._characters)
+        if not character.country_tag:
+            self._resolve_character_country_tag(character)
         return character
 
     def _default_character_file(self, tag: str) -> Path:
@@ -195,6 +238,9 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
         """
         tag = require_country_tag(tag)
         _check_model("create_character", character, "character", (Character,))
+        _validate_portrait_channels(character.portraits)
+        for instance in character.instances:
+            _validate_portrait_channels(instance.portraits)
         character_id = require_script_id(character.id, label="character ID")
         if recruit and not self._is_known_country_tag(tag):
             raise not_found(
@@ -213,13 +259,13 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
                 f"Character '{character_id}' already exists. "
                 "Use overwrite=True only for deliberate replacement."
             )
+        old_path = existing.path if existing is not None else None
         target = self._output_path(
             path
             or (
-                existing.path
-                if existing is not None
-                and existing.path is not None
-                and existing.path.resolve(strict=False).is_relative_to(self.mod_root)
+                old_path
+                if old_path is not None
+                and old_path.resolve(strict=False).is_relative_to(self.mod_root)
                 else self._default_character_file(tag)
             ),
         )
@@ -228,21 +274,36 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
         replacement.country_tag = tag
         replacement.path = target
         replacement.recruitment_expected = recruit
-        if existing is not None:
+        self._reset_copied_children(replacement)
+        if existing is not None and old_path == target:
             replacement.source_index = existing.source_index
             replacement.raw_block = existing.raw_block
-            replacement.touched_fields.update(
-                {"name", "portraits", "roles", "instances"}
-            )
+            replacement.touched_fields = {"name", "portraits", "roles", "instances"}
         else:
             replacement.source_index = -1
+            replacement.raw_block = ""
+            replacement.touched_fields.clear()
         self._prepare_character_roles(replacement, tag)
         self._characters[character_id] = replacement
+        if old_path is not None and old_path != target:
+            if old_path in self._original_files or old_path.exists():
+                self._dirty_character_files.add(old_path)
+            elif not any(item.path == old_path for item in self._characters.values()):
+                self._dirty_character_files.discard(old_path)
         self._dirty_characters.add(character_id)
         self._dirty_character_files.add(target)
         self._dirty.add("characters")
         if recruit:
             self._set_character_recruited(tag, character_id, recruited=True)
+        if existing is not None:
+            leader_roles = [
+                role for role in replacement.roles if isinstance(role, CountryLeaderRole)
+            ]
+            self._sync_country_leader_facade(
+                replacement,
+                name=True,
+                ideology=leader_roles[0].ideology if len(leader_roles) == 1 else None,
+            )
         self._sync_character_loc(replacement)
         return replacement
 
@@ -270,6 +331,9 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
             )
         _check_field_names("update_character", dict(kwargs), {"name", "portraits"})
         _check_model_lists("update_character", Character, kwargs)
+        if "portraits" in kwargs:
+            _validate_portrait_channels(kwargs["portraits"])
+        previous_name = character.name
         self._materialize_character_override(character)
         for key, value in kwargs.items():
             setattr(character, key, copy.deepcopy(value))
@@ -278,7 +342,9 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
         if character.path is not None:
             self._dirty_character_files.add(character.path)
         self._dirty.add("characters")
-        self._sync_character_loc(character)
+        if "name" in kwargs:
+            self._sync_country_leader_facade(character, name=True)
+            self._sync_updated_character_loc(character, previous_name=previous_name)
         return character
 
     def delete_character(
@@ -303,12 +369,19 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
             self._dirty_character_files.add(character.path)
         self._dirty_characters.add(character.id)
         self._dirty.add("characters")
-        if remove_recruitment and character.country_tag:
-            self._set_character_recruited(
-                character.country_tag,
-                character.id,
-                recruited=False,
-            )
+        if remove_recruitment:
+            tags: list[str] = []
+            if character.country_tag:
+                tags.append(character.country_tag)
+            for tag in self._recruiting_country_tags(character.id):
+                if tag not in tags:
+                    tags.append(tag)
+            for tag in tags:
+                self._set_character_recruited(
+                    tag,
+                    character.id,
+                    recruited=False,
+                )
         self._delete_loc_all_languages(character.id)
         self._delete_loc_all_languages(f"{character.id}_desc")
 
@@ -333,9 +406,17 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
         """
         character = self.get_character(character_id)
         _check_model("add_character_instance", instance, "instance", (CharacterInstance,))
+        _validate_portrait_channels(instance.portraits)
         self._materialize_character_override(character)
         new_instance = copy.deepcopy(instance)
         new_instance.source_occurrence = -1
+        new_instance.touched_fields.clear()
+        for portrait in new_instance.portraits:
+            portrait.raw_block = ""
+            portrait.touched_fields.clear()
+        for role in new_instance.roles:
+            role.source_occurrence = -1
+            role.touched_fields.clear()
         self._prepare_roles(
             new_instance.roles,
             character.country_tag,
@@ -370,6 +451,8 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
             "update_character_instance", dict(kwargs), {"allowed", "name", "portraits"}
         )
         _check_model_lists("update_character_instance", CharacterInstance, kwargs)
+        if "portraits" in kwargs:
+            _validate_portrait_channels(kwargs["portraits"])
         self._materialize_character_override(character)
         instance = character.instances[occurrence]
         for key, value in kwargs.items():
@@ -432,10 +515,11 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
         """
         _check_model("add_character_role", role, "role", typing.get_args(CharacterRole))
         character = self.get_character(character_id)
-        self._materialize_character_override(character)
         roles, scope = self._character_role_scope(character, instance_occurrence)
+        self._materialize_character_override(character)
         new_role = copy.deepcopy(role)
         new_role.source_occurrence = -1
+        new_role.touched_fields.clear()
         self._prepare_roles([new_role], character.country_tag, character.id)
         roles.append(new_role)
         scope.touched_fields.add("roles")
@@ -506,6 +590,12 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
         if isinstance(scope, CharacterInstance):
             character.touched_fields.add("instances")
         self._mark_character_dirty(character)
+        if (
+            instance_occurrence is None
+            and isinstance(role, CountryLeaderRole)
+            and "ideology" in kwargs
+        ):
+            self._sync_country_leader_facade(character, ideology=role.ideology)
         return role
 
     def remove_character_role(
@@ -567,6 +657,120 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
         instance = character.instances[instance_occurrence]
         return instance.roles, instance
 
+    @staticmethod
+    def _reset_copied_children(character: Character) -> None:
+        for portrait in character.portraits:
+            portrait.raw_block = ""
+            portrait.touched_fields.clear()
+        for role in character.roles:
+            role.source_occurrence = -1
+            role.touched_fields.clear()
+        for instance in character.instances:
+            instance.source_occurrence = -1
+            instance.touched_fields.clear()
+            for portrait in instance.portraits:
+                portrait.raw_block = ""
+                portrait.touched_fields.clear()
+            for role in instance.roles:
+                role.source_occurrence = -1
+                role.touched_fields.clear()
+
+    def _has_mod_country_sources(self) -> bool:
+        return (
+            "countries" in self._section_loaded
+            or (self.mod_root / "history" / "countries").is_dir()
+            or (self.mod_root / "common" / "country_tags").is_dir()
+        )
+
+    def _recruiting_country_tags(self, character_id: str) -> list[str]:
+        if "countries" in self._section_loading or not self._has_mod_country_sources():
+            return []
+        tags: list[str] = []
+        for tag in sorted(self._countries):
+            country = self._countries[tag]
+            if (
+                character_id in country.recruited_characters
+                or (
+                    country.leader is not None
+                    and country.leader.character_id == character_id
+                )
+                or _history_recruits_character(country.raw_history, character_id)
+            ):
+                tags.append(tag)
+        return tags
+
+    def _resolve_character_country_tag(self, character: Character) -> str:
+        if character.country_tag:
+            return character.country_tag
+        tags = self._recruiting_country_tags(character.id)
+        if tags:
+            character.country_tag = tags[0]
+        return character.country_tag
+
+    def _sync_country_leader_facade(
+        self,
+        character: Character,
+        *,
+        name: bool = False,
+        ideology: str | None = None,
+    ) -> None:
+        if "countries" in self._section_loading or not self._has_mod_country_sources():
+            return
+        changed = False
+        for country in self._countries.values():
+            if (
+                country.leader is not None
+                and country.leader.character_id == character.id
+            ):
+                if name:
+                    country.leader.name = character.name
+                    changed = True
+                if ideology is not None:
+                    country.leader.ideology = ideology
+                    changed = True
+        if changed:
+            self._reload_on_discard.add("countries")
+
+    def _sync_updated_character_loc(
+        self,
+        character: Character,
+        *,
+        previous_name: str,
+    ) -> None:
+        name = character.name
+        if not name:
+            return
+        # If ``name`` already resolves as a localisation key in any layer
+        # (for example ``name = GER_rommel``), HOI4 resolves that key directly;
+        # writing it under ``character.id`` would overwrite localized text with
+        # a raw key string.
+        if self.get_loc(name, default=None) is not None:
+            return
+        existing_name_loc = self.get_loc(character.id, default=None)
+        if name == previous_name and existing_name_loc is not None:
+            return
+        target = (
+            self.mod_root
+            / "localisation"
+            / "english"
+            / f"{character.country_tag or 'mod'}_characters_l_english.yml"
+        )
+        dirty_keys: list[str] = []
+        if existing_name_loc != name:
+            self._loc_entries[character.id] = name
+            dirty_keys.append(character.id)
+        desc_key = f"{character.id}_desc"
+        if self.get_loc(desc_key, default=None) is None:
+            self._loc_entries[desc_key] = name
+            dirty_keys.append(desc_key)
+        if not dirty_keys:
+            return
+        for key in dirty_keys:
+            self._loc_sources.setdefault(key, target)
+            self._dirty_loc_files.add(self._loc_sources[key])
+        self._dirty_loc_keys.update(dirty_keys)
+        self._dirty.add("localization")
+
     def _prepare_character_roles(self, character: Character, tag: str) -> None:
         self._prepare_roles(character.roles, tag, character.id)
         for instance in character.instances:
@@ -578,17 +782,12 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
         tag: str,
         character_id: str = "",
     ) -> None:
-        occurrences: dict[str, int] = {}
         for role in roles:
             if isinstance(role, AdvisorRole):
                 if not role.idea_token:
                     role.idea_token = character_id
                 if not role.allowed and tag:
                     role.allowed = f"original_tag = {tag}"
-            key = role_key(role)
-            if role.source_occurrence < 0 and role.raw_block:
-                role.source_occurrence = occurrences.get(key, 0)
-            occurrences[key] = occurrences.get(key, 0) + 1
 
     def _set_character_recruited(
         self,
@@ -600,12 +799,32 @@ class CharactersLayer(CountriesLayer, LocalisationLayer):
         if not recruited and not self._is_known_country_tag(tag):
             return  # no country, so no recruitment list to remove it from
         country = self.get_country(tag)
+        if not recruited:
+            has_leader = (
+                country.leader is not None
+                and country.leader.character_id == character_id
+            )
+            if (
+                character_id not in country.recruited_characters
+                and not has_leader
+                and tag not in self._countries
+            ):
+                return
         self._materialize_country_override(country)
         values = list(country.recruited_characters)
+        if (
+            not recruited
+            and country.leader is not None
+            and country.leader.character_id == character_id
+        ):
+            country.leader = None
         if (
             country.leader
             and country.leader.character_id
             and country.leader.character_id not in values
+            and not _history_recruits_character(
+                country.raw_history, country.leader.character_id
+            )
         ):
             values.append(country.leader.character_id)
         if recruited and character_id not in values:
