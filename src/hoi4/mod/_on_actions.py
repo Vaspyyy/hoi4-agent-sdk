@@ -23,6 +23,7 @@ from ._shared import MISSING, _D, _Missing
 from ._shared import (
     _check_field_names,
     _check_fields,
+    _check_model_lists,
     _create_arguments,
     _set_fields,
 )
@@ -212,6 +213,7 @@ class OnActionsLayer(CoreLayer):
                 ``overwrite`` cannot tell which occurrence to replace.
         """
         action_id = require_script_id(action_id, label="on-action ID")
+        _check_model_lists("create_on_action", OnAction, {"effect": effect})
         existing = self._on_action_occurrences.get(action_id, [])
         default_path = self.mod_root / "common" / "on_actions" / "mod_on_actions.txt"
         if path is None and overwrite and len(existing) > 1:
@@ -296,10 +298,19 @@ class OnActionsLayer(CoreLayer):
                 kwargs,
                 _create_arguments(self.create_on_action, skip={"action_id"}),
             )
-        if len(occurrences) == 1:
+            _check_model_lists(
+                "ensure_on_action",
+                OnAction,
+                {
+                    key: value
+                    for key, value in kwargs.items()
+                    if key not in {"events", "random_events"}
+                },
+            )
+        path_arg = kwargs.get("path")
+        if len(occurrences) == 1 and path_arg is None:
             return self.update_on_action(action_id, occurrence=0, **kwargs)
         if occurrences:
-            path_arg = kwargs.get("path")
             target = (
                 self._output_path(path_arg)
                 if path_arg is not None
@@ -357,11 +368,15 @@ class OnActionsLayer(CoreLayer):
         old_path = action.path
         if "effect" in kwargs and isinstance(kwargs["effect"], str):
             kwargs["effect"] = normalize_block_body(kwargs["effect"])
-        if "id" in kwargs:
-            raise ValueError("On-action IDs are immutable; create a new on-action instead")
+        moved = False
         if "path" in kwargs:
-            kwargs["path"] = self._output_path(kwargs["path"])
+            new_path = self._output_path(kwargs["path"])
+            moved = old_path is None or old_path.resolve(strict=False) != new_path
+            kwargs["path"] = new_path
         _set_fields(action, kwargs, allow_path=True)
+        if moved:
+            action.source_path = None
+            action.source_occurrence = -1
         action.touched = True
         self._dirty.add("on_actions")
         self._dirty_on_actions.add(action_id)

@@ -22,6 +22,7 @@ as unconditional.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from .patching import (
@@ -32,7 +33,6 @@ from .patching import (
     replace_assignment,
     replace_assignment_body,
     same_block_body,
-    scalar_values_equivalent,
     set_block,
     set_scalar,
     statement_spans,
@@ -75,7 +75,23 @@ VALID_EVENT_TYPES = frozenset(
     }
 )
 
-_OPTION_KNOWN_KEYS = frozenset({"name", "ai_chance", "trigger"})
+_OPTION_KNOWN_KEYS = frozenset({"name", "ai_chance", "trigger", "original_recipient_only"})
+
+
+def _is_event_block_type(name: str) -> bool:
+    """Whether a top-level block key in an events file names an event block."""
+
+    lowered = name.lower()
+    return lowered in VALID_EVENT_TYPES or lowered.endswith("_event")
+
+
+def _physical_lines(text: str) -> list[str]:
+    """Split on physical CR/LF breaks only, keeping Unicode separators inside lines."""
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized.endswith("\n"):
+        normalized = normalized[:-1]
+    return normalized.split("\n") if normalized else []
 
 
 # ── reading ─────────────────────────────────────────────────────
@@ -87,7 +103,7 @@ def scan_event_ids_file(path: Path) -> set[str]:
     ids: set[str] = set()
     for item in parse(read_text(path)).root.assignments():
         block = item.block
-        if block is None or not (item.name in VALID_EVENT_TYPES or item.name.endswith("_event")):
+        if block is None or item.op != "=" or not _is_event_block_type(item.name):
             continue
         event_id = block.scalar("id")
         if event_id:
@@ -105,7 +121,7 @@ def load_events_file(
     events: list[Event] = []
     for item in doc.root.assignments():
         block = item.block
-        if item.name not in VALID_EVENT_TYPES or block is None or item.op != "=":
+        if block is None or item.op != "=" or not _is_event_block_type(item.name):
             continue
         event = _event_from_block(block, item.name, path)
         if event is not None:
@@ -207,7 +223,7 @@ def _read_text_entries(block: Block, key: str) -> tuple[str, list[EventText]]:
 
 
 def _option_effect(body: str) -> str:
-    """The option's script without its ``name``, ``ai_chance`` and ``trigger``."""
+    """The option's script without ``name``, ``ai_chance``, ``trigger`` and ``original_recipient_only``."""
 
     spans = statement_spans(body, keep=_OPTION_KNOWN_KEYS)
     if spans is None:
@@ -222,10 +238,15 @@ def _option_effect(body: str) -> str:
         pieces = [body]
     else:
         # The effect statements with their comments. A comment on the line of
-        # ``name``, ``ai_chance`` or ``trigger`` belongs to that statement.
+        # ``name``, ``ai_chance``, ``trigger`` or ``original_recipient_only``
+        # belongs to that statement.
         pieces = [body[start:end] for start, end in spans]
-    lines = [line.strip() for piece in pieces for line in piece.strip().splitlines()]
-    return normalize_block_body("\n".join(lines).strip())
+    lines = [
+        line.strip(" \t")
+        for piece in pieces
+        for line in _physical_lines(piece.strip(" \t\r\n"))
+    ]
+    return normalize_block_body("\n".join(lines).strip(" \t\r\n"))
 
 
 def _span(item: Assignment | Scalar | Block | Tagged) -> AssignmentSpan:
@@ -251,17 +272,19 @@ def _render_text_entry(key: str, entry: EventText) -> str:
     require_well_formed(trigger, f"the trigger of a conditional '{key}'")
     text = quote(entry.text)
     if not trigger:
-        return f"{key} = {{ text = {text} }}"
-    if "\n" not in trigger and "#" not in trigger:
+        # Keep an explicit empty ``trigger = { }`` so reload still treats the
+        # entry as conditional instead of mistaking it for the plain fallback.
+        return f"{key} = {{ text = {text} trigger = {{ }} }}"
+    if "\n" not in trigger and "\r" not in trigger and "#" not in trigger:
         return f"{key} = {{ text = {text} trigger = {{ {trigger} }} }}"
-    inner = "\n".join("\t\t" + line.strip() for line in trigger.splitlines())
+    inner = "\n".join("\t\t" + line.strip(" \t") for line in _physical_lines(trigger))
     return f"{key} = {{\n\ttext = {text}\n\ttrigger = {{\n{inner}\n\t}}\n}}"
 
 
 def _render_text_entries(key: str, plain: str, conditional: list[EventText]) -> list[str]:
     lines: list[str] = []
     for entry in conditional:
-        lines.extend(_render_text_entry(key, entry).splitlines())
+        lines.extend(_physical_lines(_render_text_entry(key, entry)))
     if plain:
         lines.append(f"{key} = {quote(plain)}")
     return lines
@@ -298,13 +321,13 @@ def serialize_event(event: Event) -> str:
             require_well_formed(body, f"the {key} of event '{event.id}'")
             parts.append("")
             parts.append(f"\t{key} = {{")
-            for line in body.split("\n"):
-                parts.append(f"\t\t{line.strip()}")
+            for line in _physical_lines(body):
+                parts.append("\t\t" + line.strip(" \t"))
             parts.append("\t}")
 
     for opt in event.options:
         parts.append("")
-        parts.extend(_serialize_option(opt, indent=1).splitlines())
+        parts.extend(_physical_lines(_serialize_option(opt, indent=1)))
 
     parts.append("}")
     return "\n".join(parts)
@@ -315,12 +338,12 @@ def serialize_events_file(namespace: str | None, events: list[Event], original: 
         text = original
         if parse(text).root.scalar("add_namespace") != namespace:
             # No namespace (``None`` or ``""``) means no ``add_namespace`` line.
-            text = set_scalar(text, "add_namespace", quote(namespace) if namespace else None)
+            text = _set_text_scalar(text, "add_namespace", namespace or None)
         current = {event.id: event for event in events}
         spans: list[tuple[str, AssignmentSpan]] = []
         for item in parse(text).root.assignments():
             block = item.block
-            if item.name not in VALID_EVENT_TYPES or block is None or item.op != "=":
+            if block is None or item.op != "=" or not _is_event_block_type(item.name):
                 continue
             event_id = block.scalar("id")
             if event_id:
@@ -373,12 +396,16 @@ def _serialize_option(option: EventOption, indent: int) -> str:
             require_well_formed(value, f"the {key} of an event option")
             lines.append(f"{prefix}\t{key} = {{")
             lines.extend(
-                f"{prefix}\t\t{line.strip()}" for line in normalize_block_body(value).splitlines()
+                prefix + "\t\t" + line.strip(" \t")
+                for line in _physical_lines(normalize_block_body(value))
             )
             lines.append(f"{prefix}\t}}")
     if option.effect:
         require_well_formed(option.effect, "the effect of an event option")
-        lines.extend(f"{prefix}\t{line.strip()}" for line in option.effect.strip().splitlines())
+        lines.extend(
+            prefix + "\t" + line.strip(" \t")
+            for line in _physical_lines(option.effect.strip(" \t\r\n"))
+        )
     lines.append(f"{prefix}}}")
     return "\n".join(lines)
 
@@ -399,7 +426,7 @@ def _patch_event_body(event: Event, body: str) -> str:
     anchors: tuple[str, ...] = ("desc", "title", "id")
     if event.picture != source.picture:
         body = _set_scalar_near(
-            body, "picture", quote(event.picture) if event.picture else None, anchors
+            body, "picture", event.picture or None, anchors, text=True
         )
     anchors = ("picture", *anchors)
     if event.is_triggered_only != source.is_triggered_only:
@@ -534,6 +561,56 @@ def _text_entry_equal(left: EventText, right: EventText) -> bool:
     return left.text == right.text and same_block_body(right.trigger, left.trigger)
 
 
+def _conditional_lcs(
+    source: list[EventText],
+    target: list[EventText],
+    matches: Callable[[EventText, EventText], bool],
+) -> list[tuple[int, int]]:
+    """Longest order-preserving matching of ``source`` and ``target`` indices."""
+
+    m, n = len(source), len(target)
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(m - 1, -1, -1):
+        for j in range(n - 1, -1, -1):
+            if matches(source[i], target[j]):
+                dp[i][j] = 1 + dp[i + 1][j + 1]
+            else:
+                dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
+    pairs: list[tuple[int, int]] = []
+    i = j = 0
+    while i < m and j < n:
+        if matches(source[i], target[j]):
+            pairs.append((i, j))
+            i += 1
+            j += 1
+        elif dp[i + 1][j] >= dp[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return pairs
+
+
+def _entry_similar(source: EventText, target: EventText) -> bool:
+    return source.text == target.text or same_block_body(source.trigger, target.trigger)
+
+
+def _dedent_statement(body: str, item: Assignment) -> str:
+    """Slice ``item`` from ``body`` with its leading line indent removed from later lines."""
+
+    raw = body[item.start : item.end]
+    indent = _line_indent(body, item.start)
+    if not indent or "\n" not in raw:
+        return raw
+    lines = _physical_lines(raw)
+    out = [lines[0]]
+    for line in lines[1:]:
+        if line.startswith(indent):
+            out.append(line[len(indent) :])
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
 def _patch_text_entries(
     body: str,
     key: str,
@@ -570,36 +647,158 @@ def _patch_text_entries(
             item for item in _text_entries(_parse_body(body), key)
             if _entry_trigger(item) is not None
         ]
+        # Match surviving entries by content first (exact LCS), then within
+        # each unmatched gap by shared text or trigger so deleting or inserting
+        # an entry never rewrites and drops a sibling's comments or unknown keys.
+        exact = _conditional_lcs(source_conditional, conditional, _text_entry_equal)
+        matched: list[tuple[int, int]] = []
+        src_prev = 0
+        tgt_prev = 0
+        for src_idx, tgt_idx in [*exact, (len(source_conditional), len(conditional))]:
+            if src_prev < src_idx and tgt_prev < tgt_idx:
+                gap = _conditional_lcs(
+                    source_conditional[src_prev:src_idx],
+                    conditional[tgt_prev:tgt_idx],
+                    _entry_similar,
+                )
+                for gi, gj in gap:
+                    matched.append((src_prev + gi, tgt_prev + gj))
+            if src_idx < len(source_conditional):
+                matched.append((src_idx, tgt_idx))
+            src_prev = src_idx + 1
+            tgt_prev = tgt_idx + 1
+
+        kept_by_src = dict(matched)
+        kept_tgts = {tgt_idx for _, tgt_idx in matched}
+        unused_srcs = [i for i in range(len(entries)) if i not in kept_by_src]
+
+        # Reordered entries carry their original source blocks (comments and
+        # unknown keys included) instead of rendering from scratch.
+        rendered_unmatched: dict[int, str] = {}
+        claimed_srcs: set[int] = set()
+        for tgt_idx, target_entry in enumerate(conditional):
+            if tgt_idx in kept_tgts:
+                continue
+            donor = next(
+                (
+                    src_idx
+                    for src_idx in unused_srcs
+                    if src_idx not in claimed_srcs
+                    and _text_entry_equal(target_entry, source_conditional[src_idx])
+                ),
+                None,
+            )
+            if donor is None:
+                donor = next(
+                    (
+                        src_idx
+                        for src_idx in unused_srcs
+                        if src_idx not in claimed_srcs
+                        and _entry_similar(source_conditional[src_idx], target_entry)
+                    ),
+                    None,
+                )
+            if donor is not None:
+                claimed_srcs.add(donor)
+                donor_item = entries[donor]
+                if _text_entry_equal(target_entry, source_conditional[donor]):
+                    rendered_unmatched[tgt_idx] = _dedent_statement(body, donor_item)
+                else:
+                    patched_body = _patch_conditional_entry(body, donor_item, target_entry)
+                    patched_items = [
+                        item
+                        for item in _text_entries(_parse_body(patched_body), key)
+                        if _entry_trigger(item) is not None
+                    ]
+                    rendered_unmatched[tgt_idx] = _dedent_statement(
+                        patched_body, patched_items[donor]
+                    )
+            else:
+                rendered_unmatched[tgt_idx] = _render_text_entry(key, target_entry)
+
+        # Bucket unmatched targets relative to the kept anchors.
+        leading: list[int] = []
+        after_src: dict[int, list[int]] = {}
+        if matched:
+            anchor_pos = 0
+            for tgt_idx in range(len(conditional)):
+                if anchor_pos < len(matched) and matched[anchor_pos][1] == tgt_idx:
+                    anchor_pos += 1
+                    continue
+                if anchor_pos == 0:
+                    leading.append(tgt_idx)
+                else:
+                    after_src.setdefault(matched[anchor_pos - 1][0], []).append(tgt_idx)
+
         for index in reversed(range(len(entries))):
             item = entries[index]
-            if index >= len(conditional):
+            for tgt_idx in reversed(after_src.get(index, ())):
+                body = _insert_statement(body, rendered_unmatched[tgt_idx], after=item)
+            if index not in kept_by_src:
                 body = replace_assignment(body, _span(item), None)
-            elif not _text_entry_equal(conditional[index], source_conditional[index]):
-                body = _patch_conditional_entry(body, item, conditional[index])
-        for entry in conditional[len(entries) :]:
-            block = _parse_body(body)
-            current = _text_entries(block, key)
-            conditional_items = [item for item in current if _entry_trigger(item) is not None]
-            rendered = _render_text_entry(key, entry)
-            if conditional_items:
-                body = _insert_statement(body, rendered, after=conditional_items[-1])
-            elif current:
-                body = _insert_statement(body, rendered, before=current[0])
             else:
-                body = _insert_statement(body, rendered, after=_last_of(body, anchors))
+                tgt_idx = kept_by_src[index]
+                if not _text_entry_equal(conditional[tgt_idx], source_conditional[index]):
+                    body = _patch_conditional_entry(body, item, conditional[tgt_idx])
+
+        if matched:
+            for tgt_idx in reversed(leading):
+                first_cond = next(
+                    (
+                        item
+                        for item in _text_entries(_parse_body(body), key)
+                        if _entry_trigger(item) is not None
+                    ),
+                    None,
+                )
+                assert first_cond is not None
+                body = _insert_statement(body, rendered_unmatched[tgt_idx], before=first_cond)
+        else:
+            for tgt_idx in range(len(conditional)):
+                block = _parse_body(body)
+                current = _text_entries(block, key)
+                conditional_items = [
+                    item for item in current if _entry_trigger(item) is not None
+                ]
+                rendered = rendered_unmatched[tgt_idx]
+                if conditional_items:
+                    body = _insert_statement(body, rendered, after=conditional_items[-1])
+                elif current:
+                    body = _insert_statement(body, rendered, before=current[0])
+                else:
+                    body = _insert_statement(body, rendered, after=_last_of(body, anchors))
     return body
+
+
+def _set_text_scalar(body: str, key: str, value: str | None) -> str:
+    """Set a text scalar comparing decoded strings directly (no numeric folding)."""
+
+    if value is None:
+        return set_scalar(body, key, None)
+    rendered = quote(value)
+    matches = [
+        item for item in _parse_body(body).assignments(key) if item.op == "="
+    ]
+    if not matches:
+        return append_assignment(body, f"{key} = {rendered}")
+    first = matches[0]
+    if type(first.value) is Scalar:
+        if first.value.value == value:
+            return body
+        return body[: first.value.start] + rendered + body[first.value.end :]
+    return replace_assignment(body, _span(first), f"{key} = {rendered}")
 
 
 def _set_entry_text(body: str, item: Assignment, text: str) -> str:
     value = item.value
     if type(value) is Scalar:
-        if scalar_values_equivalent(value.raw, quote(text)):
+        if value.value == text:
             return body
         return body[: value.start] + quote(text) + body[value.end :]
     span = _span(item)
     assert span.body_start is not None and span.body_end is not None
     inner = body[span.body_start : span.body_end]
-    return replace_assignment_body(body, span, set_scalar(inner, "text", quote(text)))
+    return replace_assignment_body(body, span, _set_text_scalar(inner, "text", text))
 
 
 def _patch_conditional_entry(body: str, item: Assignment, entry: EventText) -> str:
@@ -608,11 +807,13 @@ def _patch_conditional_entry(body: str, item: Assignment, entry: EventText) -> s
     inner = body[span.body_start : span.body_end]
     old_text = _entry_text(item)
     if entry.text != old_text:
-        inner = set_scalar(inner, "text", quote(entry.text))
+        inner = _set_text_scalar(inner, "text", entry.text)
     trigger = _entry_trigger(item)
     old_trigger = dedent_block_body(trigger.body) if trigger is not None else ""
     if not same_block_body(old_trigger, entry.trigger):
-        inner = set_block(inner, "trigger", normalize_block_body(entry.trigger) or None)
+        # Always pass a string (never None) so an empty conditional trigger
+        # stays ``trigger = { }`` instead of turning the block unconditional.
+        inner = set_block(inner, "trigger", normalize_block_body(entry.trigger))
     return replace_assignment_body(body, span, inner)
 
 
@@ -627,13 +828,19 @@ def _last_of(body: str, keys: tuple[str, ...]) -> Assignment | None:
 
 
 def _set_scalar_near(
-    body: str, key: str, value: str | None, anchors: tuple[str, ...]
+    body: str,
+    key: str,
+    value: str | None,
+    anchors: tuple[str, ...],
+    *,
+    text: bool = False,
 ) -> str:
     """Set ``key = value``; a new statement goes after the last of ``anchors``."""
 
     if value is None or _parse_body(body).first(key) is not None:
-        return set_scalar(body, key, value)
-    return _insert_statement(body, f"{key} = {value}", after=_last_of(body, anchors))
+        return _set_text_scalar(body, key, value) if text else set_scalar(body, key, value)
+    rendered = quote(value) if text else value
+    return _insert_statement(body, f"{key} = {rendered}", after=_last_of(body, anchors))
 
 
 def _set_block_before_options(body: str, key: str, value: str | None) -> str:
@@ -645,7 +852,7 @@ def _set_block_before_options(body: str, key: str, value: str | None) -> str:
         return set_block(body, key, value)
     cleaned = normalize_block_body(value)
     require_well_formed(cleaned, f"the new body of '{key}'")
-    inner = "\n".join("\t" + line.strip() for line in cleaned.splitlines())
+    inner = "\n".join("\t" + line.strip(" \t") for line in _physical_lines(cleaned))
     return _insert_statement(body, f"{key} = {{\n{inner}\n}}", before=first_option)
 
 
@@ -675,7 +882,7 @@ def _insert_statement(
     # On the first line of a body the item shares its line with the ``{``.
     owns_line = line_start > 0 and not prefix.strip()
     indent = prefix if owns_line else ""
-    lines = statement.splitlines()
+    lines = _physical_lines(statement)
     if after is not None:
         line_end = body.find("\n", anchor.end)
         rest = body[anchor.end : len(body) if line_end < 0 else line_end]
@@ -702,5 +909,19 @@ def _insert_statement(
 
 
 def _indent(text: str, count: int) -> str:
+    """Put ``count`` tabs before every line of a body while preserving relative depth."""
+
     prefix = "\t" * count
-    return "\n".join(prefix + line.strip() for line in text.strip().splitlines())
+    lines = _physical_lines(text.strip("\r\n"))
+    if not lines:
+        return ""
+    first, rest = lines[0], lines[1:]
+    first_indent = len(first) - len(first.lstrip(" \t"))
+    widths = [len(line) - len(line.lstrip(" \t")) for line in rest if line.strip(" \t")]
+    if first_indent:
+        widths.append(first_indent)
+    common = min(widths) if widths else 0
+    out = [prefix + first[min(first_indent, common) :].rstrip(" \t")]
+    for line in rest:
+        out.append(prefix + line[common:].rstrip(" \t") if line.strip(" \t") else "")
+    return "\n".join(out)

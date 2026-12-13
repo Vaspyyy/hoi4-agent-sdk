@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import copy
+from pathlib import Path
 from typing import Any, Unpack
 
 from ..fields import EnsureEventFields, EventFields, EventOptionFields
 from ..events import event_namespace
 from ..paths import (
-    EVENT_NAMESPACE_RE,
     require_event_namespace,
     require_script_id,
 )
 from ..script import (
     normalize_block_body,
 )
+from ..script_references import event_key
 from ..types import (
     Event,
     EventOption,
@@ -27,6 +29,7 @@ from ._shared import (
     _check_field_names,
     _check_fields,
     _check_model,
+    _check_model_lists,
     _create_arguments,
     _require_items,
     _set_fields,
@@ -37,10 +40,12 @@ def _infer_event_namespace(event_id: str) -> str | None:
     """The namespace an event id needs: everything before its last dot.
 
     ``my_mod.news.1`` needs ``add_namespace = my_mod.news``.
+    A dotted id whose namespace cannot be declared raises ``ValueError``.
     """
 
-    namespace = event_namespace(event_id)
-    return namespace if EVENT_NAMESPACE_RE.fullmatch(namespace) else None
+    if "." not in event_id:
+        return None
+    return require_event_namespace(event_namespace(event_id))
 
 
 def _normalize_event_option(option: EventOption) -> EventOption:
@@ -107,6 +112,108 @@ class EventsLayer(CoreLayer):
         """
         return self._listed("event", self._events, include_vanilla=include_vanilla)
 
+    def _resolve_mod_event_id(self, event_id: str) -> str | None:
+        """Return the stored mod event id matching ``event_id`` (namespace case-insensitively)."""
+
+        if event_id in self._events:
+            return event_id
+        if not isinstance(event_id, str) or "." not in event_id:
+            return None
+        folded = event_key(event_id)
+        for existing_id in self._events:
+            if event_key(existing_id) == folded:
+                return existing_id
+        return None
+
+    def _resolve_inherited_event_id(self, event_id: str) -> str | None:
+        """Return a visible inherited event id matching ``event_id`` (namespace case-insensitively)."""
+
+        if self._inherited_sources("event", event_id):
+            return event_id
+        if not isinstance(event_id, str) or "." not in event_id:
+            return None
+        folded = event_key(event_id)
+        for candidate in sorted(self._inherited_index_of("event")):
+            if event_key(candidate) == folded and self._inherited_sources("event", candidate):
+                return candidate
+        return None
+
+    def _event_output_path(self, event_id: str, event: Event) -> Path:
+        return (
+            event.path
+            or self.mod_root
+            / "events"
+            / f"{self._event_namespaces.get(event_id) or 'mod'}_events.txt"
+        )
+
+    def _event_file_shadows_inherited(self, path: Path) -> bool:
+        """Whether creating a new event file at ``path`` would hide an inherited file."""
+
+        if path in self._original_files:
+            return False
+        resolved = path.resolve(strict=False)
+        if any(
+            event.path is not None and event.path.resolve(strict=False) == resolved
+            for event in self._events.values()
+        ):
+            return False
+        return self._shadows_inherited(path)
+
+    def _default_event_file(self, namespace: str | None) -> Path:
+        """Choose the event file for ``namespace`` without shadowing an inherited file."""
+
+        stem = namespace or "mod"
+        candidate = self.mod_root / "events" / f"{stem}_events.txt"
+        if not self._event_file_shadows_inherited(candidate):
+            return candidate
+        candidate = self.mod_root / "events" / f"{stem}_mod_events.txt"
+        suffix = 2
+        while self._event_file_shadows_inherited(candidate):
+            candidate = self.mod_root / "events" / f"{stem}_mod_{suffix}_events.txt"
+            suffix += 1
+        return candidate
+
+    def _check_event_target_namespace(
+        self,
+        event_id: str,
+        target_path: Path,
+        *,
+        effective_namespace: str | None = None,
+    ) -> None:
+        """Refuse moving an event into a mod file that already uses another namespace."""
+
+        src_ns = (
+            effective_namespace
+            if effective_namespace is not None
+            else (event_namespace(event_id) or self._event_namespaces.get(event_id))
+        )
+        if not src_ns:
+            return
+        resolved_target = target_path.resolve(strict=False)
+        existing_namespaces: list[str] = []
+        file_ns = self._event_file_namespaces.get(target_path)
+        if file_ns is None:
+            for known_path, known_ns in self._event_file_namespaces.items():
+                if known_path.resolve(strict=False) == resolved_target and known_ns:
+                    file_ns = known_ns
+                    break
+        if file_ns:
+            existing_namespaces.append(file_ns)
+        for other_id, other_event in self._events.items():
+            if other_id == event_id:
+                continue
+            if self._event_output_path(other_id, other_event).resolve(strict=False) != resolved_target:
+                continue
+            other_ns = event_namespace(other_id) or self._event_namespaces.get(other_id)
+            if other_ns:
+                existing_namespaces.append(other_ns)
+        for existing_ns in existing_namespaces:
+            if existing_ns.lower() != src_ns.lower():
+                raise ValueError(
+                    f"Cannot move event '{event_id}' (namespace '{src_ns}') into "
+                    f"{target_path}, which already uses namespace '{existing_ns}'."
+                )
+
     def get_event(
         self,
         event_id: str,
@@ -129,13 +236,30 @@ class EventsLayer(CoreLayer):
         Raises:
             NotFoundError: No event has this id.
         """
+        if event_id is None:
+            raise TypeError("Lookup ID cannot be None")
+        resolved = self._resolve_mod_event_id(event_id)
+        if resolved is not None:
+            return self._events[resolved]
+        if include_vanilla:
+            inherited_id = self._resolve_inherited_event_id(event_id)
+            if inherited_id is not None:
+                inherited: Event | None = self._inherited_definition("event", inherited_id)
+                if inherited is not None:
+                    return inherited
+        if default is not MISSING:
+            return default
         return self._lookup(
             "event", self._events, event_id, include_vanilla=include_vanilla, default=default
         )
 
     def _mod_event(self, event_id: str) -> Event:
         """The mod's event ``event_id``, which an edit may change."""
-        return self._mod_definition("event", self._events, event_id)
+        resolved = self._resolve_mod_event_id(event_id)
+        if resolved is not None:
+            return self._events[resolved]
+        inherited_id = self._resolve_inherited_event_id(event_id)
+        return self._mod_definition("event", self._events, inherited_id or event_id)
 
     def create_event(
         self,
@@ -179,22 +303,58 @@ class EventsLayer(CoreLayer):
         Raises:
             TypeError: ``options`` holds something that is not an ``EventOption``; nothing changed.
             AlreadyExistsError: The id exists and ``overwrite`` is false.
-            ValueError: The id is not a valid script id.
+            ValueError: The id is not a valid script id or its dotted namespace
+                cannot be declared.
         """
         event_id = require_script_id(event_id, label="event ID")
+        inferred_namespace = _infer_event_namespace(event_id)
+        _check_model_lists(
+            "create_event",
+            Event,
+            {
+                "title": title,
+                "description": description,
+                "event_type": event_type,
+                "picture": picture,
+                "is_triggered_only": is_triggered_only,
+                "trigger": trigger,
+                "immediate": immediate,
+                "mean_time_to_happen": mean_time_to_happen,
+            },
+        )
         if options is not None:
             options = _require_items("create_event", "options", options, (EventOption,))
         titles = _event_texts("create_event", "conditional_titles", conditional_titles)
         descriptions = _event_texts(
             "create_event", "conditional_descriptions", conditional_descriptions
         )
-        existing = self._events.get(event_id)
+        existing_id = self._resolve_mod_event_id(event_id)
+        existing = self._events.get(existing_id) if existing_id is not None else None
         if existing is not None and not overwrite:
+            as_existing = f" as '{existing_id}'" if existing_id != event_id else ""
             raise AlreadyExistsError(
-                f"Event '{event_id}' already exists. Use overwrite=True to replace it, "
+                f"Event '{event_id}' already exists{as_existing}. Use overwrite=True to replace it, "
                 "or update_event()/update_event_option() to patch it."
             )
-        existing_namespace = self._event_namespaces.get(event_id)
+        existing_namespace = (
+            self._event_namespaces.get(existing_id) if existing_id is not None else None
+        )
+        resolved_namespace = (
+            existing_namespace if existing_namespace is not None else inferred_namespace
+        )
+        if existing is not None:
+            event_path = existing.path
+        else:
+            canonical_default = (
+                self.mod_root / "events" / f"{resolved_namespace or 'mod'}_events.txt"
+            )
+            chosen_default = self._default_event_file(resolved_namespace)
+            event_path = chosen_default if chosen_default != canonical_default else None
+        if existing is not None and existing_id is not None and existing_id != event_id:
+            self._dirty_event_files.add(self._event_output_path(existing_id, existing))
+            del self._events[existing_id]
+            self._event_namespaces.pop(existing_id, None)
+            self._dirty_events.discard(existing_id)
         event = Event(
             id=event_id,
             title=title or f"{event_id}.t",
@@ -207,20 +367,16 @@ class EventsLayer(CoreLayer):
             immediate=normalize_block_body(immediate),
             mean_time_to_happen=normalize_block_body(mean_time_to_happen),
             options=[
-                _normalize_event_option(option)
+                _normalize_event_option(copy.deepcopy(option))
                 for option in (options or [EventOption(name=f"{event_id}.a", effect="")])
             ],
-            path=existing.path if existing is not None else None,
+            path=event_path,
             touched=True,
             conditional_titles=titles,
             conditional_descriptions=descriptions,
         )
         self._events[event_id] = event
-        self._event_namespaces[event_id] = (
-            existing_namespace
-            if existing_namespace is not None
-            else _infer_event_namespace(event_id)
-        )
+        self._event_namespaces[event_id] = resolved_namespace
         self._dirty.add("events")
         self._dirty_events.add(event_id)
         return event
@@ -237,13 +393,23 @@ class EventsLayer(CoreLayer):
         kwargs: dict[str, Any] = dict(fields)
         existing = self.get_event(event_id, include_vanilla=False, default=None)
         if existing is None:
-            self._refuse_inherited("event", event_id)
+            inherited_id = self._resolve_inherited_event_id(event_id)
+            self._refuse_inherited("event", inherited_id or event_id)
         if existing is not None:
             _normalize_conditional_texts("ensure_event", kwargs, _EVENT_TEXT_LISTS)
             _check_fields("ensure_event", existing, kwargs, allow_path=True)
-            return self.update_event(event_id, **kwargs)
+            return self.update_event(existing.id, **kwargs)
         _check_field_names(
             "ensure_event", kwargs, _create_arguments(self.create_event, skip={"event_id"})
+        )
+        _check_model_lists(
+            "ensure_event",
+            Event,
+            {
+                key: value
+                for key, value in kwargs.items()
+                if key not in {"options", "conditional_titles", "conditional_descriptions"}
+            },
         )
         return self.create_event(event_id, **kwargs)
 
@@ -261,38 +427,35 @@ class EventsLayer(CoreLayer):
         Raises:
             NotFoundError: No event has this id.
             TypeError: A field name is unknown; nothing changed.
+            ValueError: The move target already uses another namespace.
         """
         kwargs: dict[str, Any] = dict(fields)
         event = self._mod_event(event_id)
+        canonical_id = event.id
         if "id" in kwargs:
             raise ValueError("Event IDs are immutable; create a new event instead")
         _normalize_conditional_texts("update_event", kwargs, _EVENT_TEXT_LISTS)
         _check_fields("update_event", event, kwargs, allow_path=True)
-        old_path = (
-            event.path
-            or self.mod_root
-            / "events"
-            / f"{self._event_namespaces.get(event_id) or 'mod'}_events.txt"
-        )
+        old_path = self._event_output_path(canonical_id, event)
         if "path" in kwargs:
-            kwargs["path"] = self._output_path(kwargs["path"])
+            target_path = self._output_path(kwargs["path"])
+            self._check_event_target_namespace(canonical_id, target_path)
+            kwargs["path"] = target_path
         for key in ("trigger", "immediate", "mean_time_to_happen"):
             if key in kwargs and isinstance(kwargs[key], str):
                 kwargs[key] = normalize_block_body(kwargs[key])
         if "options" in kwargs and isinstance(kwargs["options"], list):
-            kwargs["options"] = [_normalize_event_option(option) for option in kwargs["options"]]
+            kwargs["options"] = [
+                _normalize_event_option(copy.deepcopy(option))
+                for option in kwargs["options"]
+            ]
         _set_fields(event, kwargs, allow_path=True)
         event.touched_fields.update(kwargs)
         event.touched = True
         self._dirty_event_files.add(old_path)
-        self._dirty_event_files.add(
-            event.path
-            or self.mod_root
-            / "events"
-            / f"{self._event_namespaces.get(event_id) or 'mod'}_events.txt"
-        )
+        self._dirty_event_files.add(self._event_output_path(canonical_id, event))
         self._dirty.add("events")
-        self._dirty_events.add(event_id)
+        self._dirty_events.add(canonical_id)
         return event
 
     def delete_event(self, event_id: str) -> None:
@@ -302,42 +465,43 @@ class EventsLayer(CoreLayer):
             NotFoundError: No event has this id.
         """
         event = self._mod_event(event_id)
-        old_path = (
-            event.path
-            or self.mod_root
-            / "events"
-            / f"{self._event_namespaces.get(event_id) or 'mod'}_events.txt"
-        )
+        canonical_id = event.id
+        old_path = self._event_output_path(canonical_id, event)
         self._dirty_event_files.add(old_path)
-        del self._events[event_id]
-        self._event_namespaces.pop(event_id, None)
+        del self._events[canonical_id]
+        self._event_namespaces.pop(canonical_id, None)
         self._dirty.add("events")
-        self._dirty_events.discard(event_id)
+        self._dirty_events.discard(canonical_id)
 
     def set_event_namespace(self, event_id: str, namespace: str) -> None:
-        """Move an event to ``events/<namespace>_events.txt`` under that namespace.
+        """Move an event to ``events/<namespace>_events.txt``.
+
+        A dotted event ID keeps its own namespace declaration so saving does
+        not emit an ``add_namespace`` that disagrees with the event ID.
 
         Raises:
             NotFoundError: No event has this id.
-            ValueError: ``namespace`` is not a valid namespace.
+            ValueError: ``namespace`` is not a valid namespace or the target
+                file already uses another namespace.
         """
         event = self._mod_event(event_id)
+        canonical_id = event.id
         namespace = require_event_namespace(namespace)
-        old_path = (
-            event.path
-            or self.mod_root
-            / "events"
-            / f"{self._event_namespaces.get(event_id) or 'mod'}_events.txt"
+        old_path = self._event_output_path(canonical_id, event)
+        effective_namespace = event_namespace(canonical_id) or namespace
+        target_path = self._default_event_file(namespace)
+        self._check_event_target_namespace(
+            canonical_id, target_path, effective_namespace=effective_namespace
         )
-        event.path = self.mod_root / "events" / f"{namespace}_events.txt"
+        event.path = target_path
         event.touched = True
         self._dirty_event_files.update({old_path, event.path})
-        self._event_namespaces[event_id] = namespace
+        self._event_namespaces[canonical_id] = effective_namespace
         self._dirty.add("events")
-        self._dirty_events.add(event_id)
+        self._dirty_events.add(canonical_id)
 
     def add_event_option(self, event_id: str, option: EventOption) -> EventOption:
-        """Append an option to an event.
+        """Append an independent copy of ``option`` to an event.
 
         Returns:
             The added option.
@@ -348,19 +512,20 @@ class EventsLayer(CoreLayer):
             AlreadyExistsError: The event already has an option with this name.
         """
         event = self._mod_event(event_id)
+        canonical_id = event.id
         _check_model("add_event_option", option, "option", (EventOption,))
         if option.name and any(existing.name == option.name for existing in event.options):
             raise already_exists(
                 "event option",
                 option.name,
-                hint=f"It is in event '{event_id}'; use update_event_option() to change it.",
+                hint=f"It is in event '{canonical_id}'; use update_event_option() to change it.",
             )
-        added = _normalize_event_option(option)
+        added = _normalize_event_option(copy.deepcopy(option))
         added.touched = True
         event.options.append(added)
         event.touched = True
         self._dirty.add("events")
-        self._dirty_events.add(event_id)
+        self._dirty_events.add(canonical_id)
         return added
 
     def update_event_option(self, event_id: str, option: int | str, **fields: Unpack[EventOptionFields]) -> EventOption:
@@ -375,11 +540,12 @@ class EventsLayer(CoreLayer):
         """
         kwargs: dict[str, Any] = dict(fields)
         event = self._mod_event(event_id)
+        canonical_id = event.id
         event_option: EventOption | None
         if isinstance(option, int):
             if option < 0 or option >= len(event.options):
                 raise NotFoundError(
-                    f"Event '{event_id}' has no option {option} "
+                    f"Event '{canonical_id}' has no option {option} "
                     f"({len(event.options)} options).",
                     kind="event option",
                     id=option,
@@ -394,7 +560,7 @@ class EventsLayer(CoreLayer):
                     "event option",
                     option,
                     (candidate.name for candidate in event.options if candidate.name),
-                    where=f"event '{event_id}'",
+                    where=f"event '{canonical_id}'",
                 )
         _normalize_conditional_texts("update_event_option", kwargs, ("conditional_names",))
         _check_fields("update_event_option", event_option, kwargs)
@@ -407,5 +573,5 @@ class EventsLayer(CoreLayer):
         event_option.touched = True
         event.touched = True
         self._dirty.add("events")
-        self._dirty_events.add(event_id)
+        self._dirty_events.add(canonical_id)
         return event_option

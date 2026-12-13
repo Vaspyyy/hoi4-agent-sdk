@@ -1075,7 +1075,12 @@ def test_ensure_helpers_refuse_inherited_only_content(game_content: Mod, kind: s
 def test_new_event_in_its_namespace_file_hides_the_inherited_file_before_save(game_content: Mod) -> None:
     mod = game_content
     assert mod.get_event("game.1").title == "t"
+    # Default creation avoids accidentally replacing the inherited events/own_events.txt file.
     mod.create_event("own.1")
+    assert mod.get_event("game.1", default=None) is not None
+    assert mod.list_events(include_vanilla=True) == ["game.1", "own.1"]
+    # An explicit override targeting the inherited path hides it before and after save.
+    mod.update_event("own.1", path="events/own_events.txt")
     before = (mod.get_event("game.1", default=None), mod.list_events(include_vanilla=True))
     assert before == (None, ["own.1"])
     mod.save()
