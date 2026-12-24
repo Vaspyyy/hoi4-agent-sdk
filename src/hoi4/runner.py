@@ -46,6 +46,22 @@ _CRASH_STDERR_TOKENS: tuple[str, ...] = (
     "stack trace",
 )
 _CRASH_ARTIFACT_DIRS: tuple[str, ...] = ("crashes", "dumps", "exceptions")
+_MUTED_AUDIO_ENV: tuple[tuple[str, str], ...] = (
+    ("SDL_AUDIODRIVER", "dummy"),
+    ("PULSE_SERVER", "/nonexistent"),
+    ("PIPEWIRE_REMOTE", "/nonexistent"),
+    ("PIPEWIRE_RUNTIME_DIR", "/nonexistent"),
+)
+_MUTED_AUDIO_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("master_volume", "0.000000"),
+    ("music_volume", "0.000000"),
+    ("sound_fx_volume", "0.000000"),
+    ("ambient_volume", "0.000000"),
+    ("voice_volume", "0.000000"),
+    ("dev_master_volume", "0.000000"),
+)
+_MUTED_AUDIO_SETTING_KEYS: frozenset[str] = frozenset(key for key, _ in _MUTED_AUDIO_SETTINGS)
+_SETTING_ASSIGN_RE = re.compile(r"^\s*([A-Za-z0-9_]+)\s*=")
 
 
 @dataclass(frozen=True)
@@ -101,6 +117,7 @@ class SmokeRunConfig:
     extra_args: tuple[str, ...] = ()
     disabled_dlcs: tuple[str, ...] = ()
     xvfb: bool = False
+    mute_audio: bool = True
     dry_run: bool = False
     keep_user_dir: bool | None = None
     allow_timeout_stop: bool | None = None
@@ -440,6 +457,19 @@ def _render_isolated_mod_descriptor(mod_root: Path, *, mod_name: str | None) -> 
     return "\n".join(lines) + "\n"
 
 
+def _render_muted_settings(existing_text: str | None = None) -> str:
+    lines: list[str] = []
+    if existing_text:
+        for line in existing_text.splitlines():
+            match = _SETTING_ASSIGN_RE.match(line)
+            if match and match.group(1).lower() in _MUTED_AUDIO_SETTING_KEYS:
+                continue
+            lines.append(line)
+    for key, value in _MUTED_AUDIO_SETTINGS:
+        lines.append(f"{key}={value}")
+    return "\n".join(lines) + "\n"
+
+
 def prepare_isolated_user_dir(
     mod_root: str | Path,
     user_dir: str | Path,
@@ -447,13 +477,15 @@ def prepare_isolated_user_dir(
     hoi4_install: str | Path | None = None,
     mod_name: str | None = None,
     disabled_dlcs: Sequence[str] = (),
+    mute_audio: bool = True,
     forbidden_user_dirs: Sequence[str | Path] = (),
     home: str | Path | None = None,
     xdg_data_home: str | Path | None = None,
 ) -> Path:
     """Stage an isolated Paradox ``-userdir`` enabling only ``mod_root``.
 
-    Writes ``mod/<slug>.mod`` and ``dlc_load.json`` inside ``user_dir`` without
+    Writes ``mod/<slug>.mod``, ``dlc_load.json``, and (when ``mute_audio=True``)
+    zero-volume audio entries in ``settings.txt`` inside ``user_dir`` without
     touching ``mod_root`` or the user's live Paradox saves/settings directory.
 
     Returns:
@@ -504,6 +536,10 @@ def prepare_isolated_user_dir(
         json.dumps(dlc_load, indent=2) + "\n",
         encoding="utf-8",
     )
+    if mute_audio:
+        settings_file = resolved_user / "settings.txt"
+        existing = settings_file.read_text(encoding="utf-8-sig") if settings_file.is_file() else None
+        settings_file.write_text(_render_muted_settings(existing), encoding="utf-8")
     return descriptor_path
 
 
@@ -585,6 +621,10 @@ def build_hoi4_command(
         argv.append("-debug")
     if config.hands_off:
         argv.append("-hands_off")
+    if config.mute_audio and not any(
+        arg.strip().lower() == "-nosound" for arg in config.extra_args
+    ):
+        argv.append("-nosound")
     if tag is not None:
         argv.append(f"-start_tag={tag}")
     if speed is not None:
@@ -680,6 +720,7 @@ def run_hoi4_smoke(
     extra_args: Sequence[str] = (),
     disabled_dlcs: Sequence[str] = (),
     xvfb: bool = False,
+    mute_audio: bool = True,
     dry_run: bool = False,
     keep_user_dir: bool | None = None,
     allow_timeout_stop: bool | None = None,
@@ -724,6 +765,7 @@ def run_hoi4_smoke(
         extra_args=tuple(extra_args),
         disabled_dlcs=tuple(disabled_dlcs),
         xvfb=xvfb,
+        mute_audio=mute_audio,
         dry_run=dry_run,
         keep_user_dir=keep_user_dir,
         allow_timeout_stop=allow_timeout_stop,
@@ -779,6 +821,7 @@ def run_hoi4_smoke(
             hoi4_install=resolved_install,
             mod_name=mod_name,
             disabled_dlcs=disabled_dlcs,
+            mute_audio=config.mute_audio,
             forbidden_user_dirs=forbidden_user_dirs,
         )
 
@@ -786,6 +829,8 @@ def run_hoi4_smoke(
             raise FileNotFoundError(f"HOI4 executable does not exist: {launcher.executable}")
 
         run_env = dict(os.environ)
+        if config.mute_audio:
+            run_env.update(_MUTED_AUDIO_ENV)
         run_env.update(dict(config.env_overrides))
         runner = process_runner or _default_process_runner
         exec_result = runner(

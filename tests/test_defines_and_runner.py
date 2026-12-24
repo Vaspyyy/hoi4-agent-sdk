@@ -549,12 +549,19 @@ def test_launcher_settings_inspection_and_command_building(
         "-gdpr-compliant",
         "-debug",
         "-hands_off",
+        "-nosound",
         "-start_tag=ISR",
         "-start_speed=5",
         "-autosave=MONTHLY",
         f"-userdir={isolated.resolve()}",
         "-no_sound",
     )
+    unmuted_cmd = build_hoi4_command(
+        SmokeRunConfig(mod_root=mod_root, hoi4_install=install, mute_audio=False),
+        user_dir=isolated,
+        launcher=launcher,
+    )
+    assert "-nosound" not in unmuted_cmd
 
     # Xvfb wrapping when xvfb-run exists vs missing.
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/xvfb-run" if name == "xvfb-run" else None)
@@ -977,3 +984,44 @@ def test_run_hoi4_smoke_cli_dry_run_and_error_attribution(tmp_path: Path) -> Non
     assert err_data["status"] == "mod_errors"
     assert err_data["attributed_error_count"] == 1
     assert err_data["game_log"]["entries"][0]["relative_path"] == "events/broken.txt"
+
+
+def test_smoke_runner_mutes_audio_by_default_and_supports_unmute(tmp_path: Path) -> None:
+    install = _make_fake_install(tmp_path / "hoi4")
+    mod_root = tmp_path / "mod"
+    _write_text(mod_root / "descriptor.mod", 'name="Silent Mod"\n')
+
+    captured_envs: list[dict[str, str]] = []
+    captured_settings: list[str | None] = []
+
+    def inspect_runner(
+        command: Sequence[str],
+        _cwd: Path,
+        env: Mapping[str, str],
+        _timeout: float,
+        _grace: float,
+    ) -> ProcessExecutionResult:
+        captured_envs.append(dict(env))
+        udir = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("-userdir=")))
+        settings_path = udir / "settings.txt"
+        captured_settings.append(
+            settings_path.read_text(encoding="utf-8") if settings_path.is_file() else None
+        )
+        return ProcessExecutionResult(returncode=0, duration_seconds=0.1)
+
+    muted = run_hoi4_smoke(mod_root, install, process_runner=inspect_runner)
+    assert "-nosound" in muted.command
+    assert captured_envs[0]["SDL_AUDIODRIVER"] == "dummy"
+    assert captured_envs[0]["PULSE_SERVER"] == "/nonexistent"
+    assert captured_envs[0]["PIPEWIRE_REMOTE"] == "/nonexistent"
+    assert captured_envs[0]["PIPEWIRE_RUNTIME_DIR"] == "/nonexistent"
+    assert captured_settings[0] is not None
+    assert "master_volume=0.000000" in captured_settings[0]
+    assert "music_volume=0.000000" in captured_settings[0]
+    assert "sound_fx_volume=0.000000" in captured_settings[0]
+
+    unmuted = run_hoi4_smoke(
+        mod_root, install, mute_audio=False, process_runner=inspect_runner
+    )
+    assert "-nosound" not in unmuted.command
+    assert captured_settings[1] is None

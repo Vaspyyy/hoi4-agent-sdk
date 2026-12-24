@@ -89,6 +89,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Wrap command with 'xvfb-run -a' for headless Linux execution.",
     )
     parser.add_argument(
+        "--allow-audio",
+        action="store_true",
+        help="Do not silence HOI4 audio (audio is muted by default for headless/smoke runs).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate isolation and print the command without launching HOI4.",
@@ -144,6 +149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         extra_args=args.extra_arg,
         disabled_dlcs=args.disable_dlc,
         xvfb=args.xvfb,
+        mute_audio=not args.allow_audio,
         dry_run=args.dry_run,
         keep_user_dir=True if args.keep_user_dir else None,
         mod_name=args.mod_name,
