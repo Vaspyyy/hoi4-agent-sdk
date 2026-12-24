@@ -1447,3 +1447,72 @@ def test_east_west_wrap_seam_coastal_and_port_spawn_with_non_wrapping_railways(
     assert [
         issue for issue in Mod(tmp_path).validate(stage="build") if issue.severity == "error"
     ] == []
+
+
+def test_position_rounding_boundary_rechecks_province_membership(tmp_path: Path) -> None:
+    from hoi4.map_topology import ProvinceGrid
+    from hoi4.mapgen.hoi4_export import compute_province_centroids, export_positions_txt
+
+    # Construct a province whose arithmetic centroid lies in col=0 before rounding
+    # (x = 0.9995005...) so 3-decimal formatting ("1.000") would cross into col=1
+    # (province 2)!
+    # 2001 pixels of prov 1 in col=0 (rows 0..2000) + 1 pixel at (row=0, col=1000)
+    # -> mean_col = 1000 / 2002 = 0.4995004995 -> cand_x = 0.9995004995 -> "1.000"!
+    width, height = 1001, 2001
+    c_p1 = (180, 40, 40)
+    c_p2 = (40, 140, 180)
+    arr = np.empty((height, width, 3), dtype=np.uint8)
+    arr[:, :] = c_p2
+    arr[:, 0] = c_p1
+    arr[0, 1000] = c_p1
+    img = Image.fromarray(arr, mode="RGB")
+
+    provinces = [
+        {"province_id": 1, "rgb": c_p1, "type": "land", "territory_id": 1},
+        {"province_id": 2, "rgb": c_p2, "type": "land", "territory_id": 2},
+    ]
+
+    centroids = compute_province_centroids(provinces, img, hoi4_coords=True)
+    pos_path = tmp_path / "positions.txt"
+    written = export_positions_txt(provinces, img, pos_path, centroids=centroids)
+
+    grid_arr = np.full((height, width), 2, dtype=np.int32)
+    grid_arr[:, 0] = 1
+    grid_arr[0, 1000] = 1
+    grid = ProvinceGrid(width=width, height=height, grid=grid_arr)
+
+    # Every formatted 3-decimal coordinate written to positions.txt MUST resolve
+    # back to its owning province on ProvinceGrid.
+    for pid, (x, z) in written.items():
+        rx = float(f"{x:.3f}")
+        rz = float(f"{z:.3f}")
+        assert grid.province_at(rx, rz) == pid, (pid, (x, z), (rx, rz))
+    # Province 1 snapped to an interior pixel center in col=0 (x=0.5), NOT 1.000!
+    assert f"{written[1][0]:.3f}" == "0.500"
+    assert "0.500 " in pos_path.read_text(encoding="utf-8")
+
+    # Also verify export_positions_txt catches and snaps an explicitly supplied
+    # boundary-crossing centroid like (0.9997501, 500.5) as well as a vertical
+    # boundary-crossing centroid near the top edge (z = 2000.9998 -> 2001.000).
+    small_arr = np.empty((10, 4, 3), dtype=np.uint8)
+    small_arr[:, :] = c_p2
+    small_arr[:, 0] = c_p1
+    small_img = Image.fromarray(small_arr, mode="RGB")
+    small_grid_arr = np.full((10, 4), 2, dtype=np.int32)
+    small_grid_arr[:, 0] = 1
+    small_grid = ProvinceGrid(width=4, height=10, grid=small_grid_arr)
+
+    explicit_out = tmp_path / "explicit_positions.txt"
+    reconciled = export_positions_txt(
+        provinces,
+        small_img,
+        explicit_out,
+        centroids={
+            1: (0.9997501, 5.5),
+            2: (2.5, 9.9998),
+        },
+    )
+    for pid, (x, z) in reconciled.items():
+        assert small_grid.province_at(float(f"{x:.3f}"), float(f"{z:.3f}")) == pid
+    assert f"{reconciled[1][0]:.3f}" == "0.500"
+    assert f"{reconciled[2][1]:.3f}" == "9.500"

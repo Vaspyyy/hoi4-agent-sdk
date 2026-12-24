@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import textwrap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -784,6 +785,13 @@ def serialize_gui_window(window: GuiWindow) -> str:
         raise ValueError(
             f"GUI window kind must be 'containerWindowType' or 'windowType', got {kind!r}"
         )
+    if window.raw_block:
+        patched = (
+            _patch_gui_window_body(window.raw_block, window, "\n")
+            if window.touched_fields
+            else window.raw_block
+        )
+        return _wrap_block(kind, patched)
     lines: list[str] = [f"name = {pdx_string(window.name)}"]
     if window.position is not None:
         lines.append(_render_xy_block("position", window.position))
@@ -865,12 +873,34 @@ def serialize_gui_file(
                 updated_body = replace_assignment(updated_body, span, None)
                 continue
             window = remaining.pop(match_index)
-            if window.raw_block and not window.touched_fields:
+            target_kind = window.kind or span.key
+            kind_changed = target_kind.lower() != span.key.lower()
+            if window.raw_block and not window.touched_fields and not kind_changed:
                 continue
-            patched = _patch_gui_window_body(current_body, window, newline)
-            if window.kind and window.kind.lower() != span.key.lower():
-                rendered = serialize_gui_window(window)
-                updated_body = replace_assignment(updated_body, span, rendered)
+            patched = (
+                _patch_gui_window_body(current_body, window, newline)
+                if (window.touched_fields or not window.raw_block)
+                else current_body
+            )
+            if kind_changed:
+                if target_kind.lower() not in _WINDOW_BLOCK_KEYS:
+                    raise ValueError(
+                        "GUI window kind must be 'containerWindowType' or 'windowType', "
+                        f"got {target_kind!r}"
+                    )
+                if updated_body[span.start : span.start + len(span.key)] == span.key:
+                    updated_body = (
+                        updated_body[: span.start]
+                        + target_kind
+                        + updated_body[span.start + len(span.key) : span.body_start]
+                        + patched
+                        + updated_body[span.body_end :]
+                    )
+                else:
+                    rendered = _wrap_block(target_kind, patched)
+                    if newline != "\n":
+                        rendered = rendered.replace("\n", newline)
+                    updated_body = replace_assignment(updated_body, span, rendered)
             else:
                 updated_body = replace_assignment_body(updated_body, span, patched)
         if updated_body != body:
@@ -885,6 +915,8 @@ def serialize_gui_file(
             updated_body = body
             for window in remaining:
                 rendered = serialize_gui_window(window)
+                if newline != "\n":
+                    rendered = rendered.replace("\n", newline)
                 if updated_body.strip():
                     updated_body = append_assignment(updated_body, rendered)
                 else:
@@ -1279,7 +1311,9 @@ def _render_extra_scalar(value: object) -> str:
 
 
 def _wrap_block(key: str, body: str) -> str:
-    clean = body.strip("\n")
+    clean = textwrap.dedent(body).strip("\r\n")
+    if "\n" not in clean and "\r" not in clean:
+        clean = clean.strip()
     require_well_formed(clean, f"the body of '{key}'")
     if not clean.strip():
         return f"{key} = {{ }}"

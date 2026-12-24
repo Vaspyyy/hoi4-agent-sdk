@@ -782,3 +782,100 @@ class TestRealHoi4GuiParsingAndValidation:
             }
         ]
         assert gui_issues == [], [f"{i.code}: {i.message}" for i in gui_issues]
+
+
+class TestGuiRawMetadataPreservation:
+    _RICH_GUI = (
+        "guiTypes = {\n"
+        "\tcontainerWindowType = {\n"
+        '\t\tname = "rich_window"\n'
+        "\t\tposition = { x = 10 y = 20 }\n"
+        "\t\tsize = { width = 300 height = 200 }\n"
+        "\t\t# keep custom animation and margin metadata\n"
+        "\t\tmargin = { top = 8 bottom = 12 left = 6 right = 6 }\n"
+        "\t\tshow_position = { x = 10 y = 20 }\n"
+        "\t\thide_position = { x = -400 y = 20 }\n"
+        "\t\ticonType = {\n"
+        '\t\t\tname = "emblem"\n'
+        '\t\t\tspriteType = "GFX_emblem"\n'
+        "\t\t\tposition = { x = 5 y = 5 }\n"
+        "\t\t}\n"
+        "\t}\n"
+        "}\n"
+    )
+
+    def test_moving_window_to_new_file_preserves_unmodeled_metadata_and_comments(
+        self, tmp_path: Path
+    ) -> None:
+        src = tmp_path / "interface" / "a.gui"
+        src.parent.mkdir(parents=True)
+        src.write_text(self._RICH_GUI, encoding="utf-8")
+
+        mod = Mod(tmp_path)
+        mod.update_gui_window("rich_window", path="interface/b.gui", position=(40, 50))
+        mod.save(require_changes=True)
+
+        assert not src.exists()
+        dst_text = (tmp_path / "interface" / "b.gui").read_text(encoding="utf-8")
+        assert parse(dst_text).problems == []
+        assert "containerWindowType = {" in dst_text
+        assert "position = { x = 40 y = 50 }" in dst_text
+        assert "margin = { top = 8 bottom = 12 left = 6 right = 6 }" in dst_text
+        assert "show_position = { x = 10 y = 20 }" in dst_text
+        assert "hide_position = { x = -400 y = 20 }" in dst_text
+        assert "# keep custom animation and margin metadata" in dst_text
+        assert 'spriteType = "GFX_emblem"' in dst_text
+
+        reloaded = Mod(tmp_path).get_gui_window("rich_window")
+        assert reloaded.position == (40, 50)
+        assert reloaded.size == (300, 200)
+        assert reloaded.element_names() == {"emblem"}
+
+    def test_changing_window_kind_in_place_and_on_move_preserves_unmodeled_metadata(
+        self, tmp_path: Path
+    ) -> None:
+        src = tmp_path / "interface" / "a.gui"
+        src.parent.mkdir(parents=True)
+        src.write_text(self._RICH_GUI, encoding="utf-8")
+
+        # In-place kind change (only kind touched).
+        mod = Mod(tmp_path)
+        mod.update_gui_window("rich_window", kind="windowType")
+        mod.save(require_changes=True)
+
+        in_place_text = src.read_text(encoding="utf-8")
+        assert parse(in_place_text).problems == []
+        assert "\twindowType = {" in in_place_text
+        assert "containerWindowType = {" not in in_place_text
+        assert "margin = { top = 8 bottom = 12 left = 6 right = 6 }" in in_place_text
+        assert "show_position = { x = 10 y = 20 }" in in_place_text
+        assert "hide_position = { x = -400 y = 20 }" in in_place_text
+        assert "# keep custom animation and margin metadata" in in_place_text
+
+        # Move + kind change + field edit together into an existing file.
+        existing_dst = tmp_path / "interface" / "b.gui"
+        existing_dst.write_text(
+            'guiTypes = {\n\tcontainerWindowType = {\n\t\tname = "other_win"\n\t}\n}\n',
+            encoding="utf-8",
+        )
+        mod2 = Mod(tmp_path)
+        mod2.update_gui_window(
+            "rich_window",
+            path="interface/b.gui",
+            kind="containerWindowType",
+            moveable=True,
+        )
+        mod2.save(require_changes=True)
+
+        moved_text = existing_dst.read_text(encoding="utf-8")
+        assert parse(moved_text).problems == []
+        assert 'name = "other_win"' in moved_text
+        assert 'name = "rich_window"' in moved_text
+        assert "moveable = yes" in moved_text
+        assert "margin = { top = 8 bottom = 12 left = 6 right = 6 }" in moved_text
+        assert "show_position = { x = 10 y = 20 }" in moved_text
+        assert "hide_position = { x = -400 y = 20 }" in moved_text
+        assert "# keep custom animation and margin metadata" in moved_text
+        reloaded = Mod(tmp_path).get_gui_window("rich_window")
+        assert reloaded.kind == "containerWindowType"
+        assert reloaded.moveable is True

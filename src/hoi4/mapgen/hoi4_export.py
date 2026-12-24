@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import os
 import struct
 import tempfile
@@ -939,6 +940,48 @@ def compute_coastal_provinces(
     return _coastal_from_edges(province_data, edges)
 
 
+def _coords_match_provinces(
+    raster: _ProvinceRaster,
+    x_vals: np.ndarray,
+    y_vals: np.ndarray,
+    present: np.ndarray,
+    *,
+    hoi4_coords: bool,
+) -> np.ndarray:
+    cols = np.floor(x_vals).astype(np.int64)
+    rows = (
+        raster.height - 1 - np.floor(y_vals).astype(np.int64)
+        if hoi4_coords
+        else np.floor(y_vals).astype(np.int64)
+    )
+    in_bounds = (
+        (cols >= 0) & (cols < raster.width) & (rows >= 0) & (rows < raster.height)
+    )
+    safe_cols = np.clip(cols, 0, raster.width - 1)
+    safe_rows = np.clip(rows, 0, raster.height - 1)
+    return in_bounds & (raster.dense[safe_rows, safe_cols] == present)
+
+
+def _formatted_coord_in_province(
+    raster: _ProvinceRaster,
+    x: float,
+    y: float,
+    province_id: int,
+    *,
+    hoi4_coords: bool,
+    decimals: int,
+) -> bool:
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return False
+    rx = float(f"{x:.{decimals}f}")
+    ry = float(f"{y:.{decimals}f}")
+    col = math.floor(rx)
+    row = raster.height - 1 - math.floor(ry) if hoi4_coords else math.floor(ry)
+    if not (0 <= col < raster.width and 0 <= row < raster.height):
+        return False
+    return int(raster.ids[row, col]) == province_id
+
+
 def _centroids_from_raster(
     raster: _ProvinceRaster, *, hoi4_coords: bool = True
 ) -> dict[int, tuple[float, float]]:
@@ -968,17 +1011,44 @@ def _centroids_from_raster(
 
     # Pixel (row, col) spans [col, col + 1) x [row, row + 1); HOI4 measures z
     # from the southern edge so ProvinceGrid.province_at(x, z) maps back to
-    # row = height - 1 - floor(z), col = floor(x).
+    # row = height - 1 - floor(z), col = floor(x). Validate raw coordinates AND
+    # 3-decimal/2-decimal rounded coordinates (positions.txt / buildings.txt)
+    # so rounding near a pixel edge never steps into a neighbor province or out
+    # of bounds.
     cand_x = mean_col[present] + 0.5
-    cand_z = raster.height - (mean_row[present] + 0.5)
-    check_col = np.clip(np.floor(cand_x).astype(np.int64), 0, raster.width - 1)
-    check_row = np.clip(
-        raster.height - 1 - np.floor(cand_z).astype(np.int64), 0, raster.height - 1
+    cand_row_center = mean_row[present] + 0.5
+    cand_y = float(raster.height) - cand_row_center if hoi4_coords else cand_row_center
+    inside = (
+        _coords_match_provinces(raster, cand_x, cand_y, present, hoi4_coords=hoi4_coords)
+        & _coords_match_provinces(
+            raster, np.round(cand_x, 3), np.round(cand_y, 3), present, hoi4_coords=hoi4_coords
+        )
+        & _coords_match_provinces(
+            raster, np.round(cand_x, 2), np.round(cand_y, 2), present, hoi4_coords=hoi4_coords
+        )
     )
-    inside = raster.dense[check_row, check_col] == present
+    # Double-check any near-boundary candidates against exact decimal formatting
+    # in case binary float tie-breaking differs from np.round.
+    near_edge = inside & (
+        ((cand_x - np.floor(cand_x)) >= 0.99) | ((cand_y - np.floor(cand_y)) >= 0.99)
+    )
+    if bool(np.any(near_edge)):
+        for slot in np.flatnonzero(near_edge).tolist():
+            province_id = int(raster.sorted_ids[int(present[slot])])
+            x_val = float(cand_x[slot])
+            y_val = float(cand_y[slot])
+            if not (
+                _formatted_coord_in_province(
+                    raster, x_val, y_val, province_id, hoi4_coords=hoi4_coords, decimals=3
+                )
+                and _formatted_coord_in_province(
+                    raster, x_val, y_val, province_id, hoi4_coords=hoi4_coords, decimals=2
+                )
+            ):
+                inside[slot] = False
 
     out_x = cand_x.copy()
-    out_row_center = mean_row[present] + 0.5
+    out_row_center = cand_row_center.copy()
 
     # Snap concave or multi-part provinces whose mean fell outside their mask
     # to the interior pixel closest to the arithmetic centroid.
@@ -1039,6 +1109,63 @@ def compute_province_centroids(
     return _centroids_from_raster(raster, hoi4_coords=hoi4_coords)
 
 
+def _reconcile_rounded_positions(
+    resolved: dict[int, tuple[float, float]],
+    province_data: Sequence[Mapping[str, Any]],
+    province_image: Image.Image,
+) -> dict[int, tuple[float, float]]:
+    """Snap any centroid whose 3-decimal rounded coordinates cross outside its province."""
+    width, height = province_image.size
+    if width <= 0 or height <= 0 or not resolved:
+        return resolved
+
+    risky: list[int] = []
+    for province_id, (x, z) in resolved.items():
+        if not (math.isfinite(x) and math.isfinite(z)):
+            risky.append(province_id)
+            continue
+        rx = float(f"{x:.3f}")
+        rz = float(f"{z:.3f}")
+        if (
+            math.floor(rx) != math.floor(x)
+            or math.floor(rz) != math.floor(z)
+            or rx < 0
+            or rx >= width
+            or rz < 0
+            or rz >= height
+        ):
+            risky.append(province_id)
+    if not risky:
+        return resolved
+
+    raster = _decode_province_raster(province_data, province_image)
+    updated = dict(resolved)
+    for province_id in risky:
+        x, z = updated[province_id]
+        if _formatted_coord_in_province(
+            raster, x, z, province_id, hoi4_coords=True, decimals=3
+        ):
+            continue
+        p_rows, p_cols = np.nonzero(raster.ids == province_id)
+        if p_rows.size == 0:
+            continue
+        if math.isfinite(x) and math.isfinite(z):
+            target_col = x - 0.5
+            target_row = float(raster.height) - 0.5 - z
+        else:
+            target_col = float(np.mean(p_cols))
+            target_row = float(np.mean(p_rows))
+        dist_sq = (p_cols.astype(np.float64) - target_col) ** 2 + (
+            p_rows.astype(np.float64) - target_row
+        ) ** 2
+        best = int(np.argmin(dist_sq))
+        updated[province_id] = (
+            float(p_cols[best]) + 0.5,
+            float(raster.height) - (float(p_rows[best]) + 0.5),
+        )
+    return updated
+
+
 def export_positions_txt(
     province_data: Sequence[Mapping[str, Any]],
     province_image: Image.Image,
@@ -1050,11 +1177,16 @@ def export_positions_txt(
 
     Returns the ``{province_id: (x, z)}`` centroid mapping written to ``path``.
     """
-    resolved = (
-        {int(pid): (float(xy[0]), float(xy[1])) for pid, xy in centroids.items()}
-        if centroids is not None
-        else compute_province_centroids(province_data, province_image, hoi4_coords=True)
-    )
+    if centroids is not None:
+        resolved = _reconcile_rounded_positions(
+            {int(pid): (float(xy[0]), float(xy[1])) for pid, xy in centroids.items()},
+            province_data,
+            province_image,
+        )
+    else:
+        resolved = compute_province_centroids(
+            province_data, province_image, hoi4_coords=True
+        )
     blocks: list[str] = []
     for province_id in sorted(resolved):
         x, z = resolved[province_id]

@@ -9,6 +9,7 @@ entries to the target mod via :func:`hoi4.game_log.parse_hoi4_error_log`.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -391,6 +392,49 @@ def inspect_launcher_settings(
     )
 
 
+def _isolation_boundaries(
+    *,
+    mod_root: Path,
+    hoi4_install: Path | None,
+    forbidden_user_dirs: Sequence[str | Path] = (),
+    home: str | Path | None = None,
+    xdg_data_home: str | Path | None = None,
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    forbidden: list[Path] = list(
+        _default_platform_user_dirs(home=home, xdg_data_home=xdg_data_home)
+    )
+    detected = detect_paradox_user_dir(hoi4_install, home=home, xdg_data_home=xdg_data_home)
+    if detected is not None:
+        forbidden.append(detected)
+    for extra in forbidden_user_dirs:
+        forbidden.append(Path(extra).expanduser().resolve(strict=False))
+
+    protected = [mod_root]
+    if hoi4_install is not None:
+        protected.append(hoi4_install)
+    return tuple(forbidden), tuple(protected)
+
+
+def _assert_path_outside_boundaries(
+    resolved: Path,
+    *,
+    forbidden: Sequence[Path],
+    protected: Sequence[Path],
+) -> None:
+    for live in forbidden:
+        if resolved == live or resolved.is_relative_to(live) or live.is_relative_to(resolved):
+            raise ValueError(
+                f"Refusing to use live Paradox user directory {live} for smoke run "
+                f"(got {resolved}). Pass a dedicated isolated user_dir instead."
+            )
+
+    for root in protected:
+        if resolved == root or resolved.is_relative_to(root) or root.is_relative_to(resolved):
+            raise ValueError(
+                f"Isolated user_dir {resolved} must not overlap protected directory {root}"
+            )
+
+
 def _assert_safe_isolated_user_dir(
     user_dir: Path,
     *,
@@ -401,31 +445,59 @@ def _assert_safe_isolated_user_dir(
     xdg_data_home: str | Path | None = None,
 ) -> Path:
     resolved = user_dir.expanduser().resolve(strict=False)
-    forbidden: list[Path] = list(
-        _default_platform_user_dirs(home=home, xdg_data_home=xdg_data_home)
+    forbidden, protected = _isolation_boundaries(
+        mod_root=mod_root,
+        hoi4_install=hoi4_install,
+        forbidden_user_dirs=forbidden_user_dirs,
+        home=home,
+        xdg_data_home=xdg_data_home,
     )
-    detected = detect_paradox_user_dir(hoi4_install, home=home, xdg_data_home=xdg_data_home)
-    if detected is not None:
-        forbidden.append(detected)
-    for extra in forbidden_user_dirs:
-        forbidden.append(Path(extra).expanduser().resolve(strict=False))
-
-    for live in forbidden:
-        if resolved == live or resolved.is_relative_to(live) or live.is_relative_to(resolved):
-            raise ValueError(
-                f"Refusing to use live Paradox user directory {live} for smoke run "
-                f"(got {resolved}). Pass a dedicated isolated user_dir instead."
-            )
-
-    protected = [mod_root]
-    if hoi4_install is not None:
-        protected.append(hoi4_install)
-    for root in protected:
-        if resolved == root or resolved.is_relative_to(root) or root.is_relative_to(resolved):
-            raise ValueError(
-                f"Isolated user_dir {resolved} must not overlap protected directory {root}"
-            )
+    _assert_path_outside_boundaries(resolved, forbidden=forbidden, protected=protected)
     return resolved
+
+
+def _assert_safe_staged_path(
+    resolved_user: Path,
+    target: Path,
+    *,
+    expect_dir: bool,
+    forbidden: Sequence[Path],
+    protected: Sequence[Path],
+) -> Path:
+    try:
+        rel = target.relative_to(resolved_user)
+    except ValueError as exc:
+        raise ValueError(
+            f"Staged path {target} is not inside isolated user_dir {resolved_user}"
+        ) from exc
+
+    current = resolved_user
+    for part in rel.parts:
+        current = current / part
+        resolved_current = current.resolve(strict=False)
+        _assert_path_outside_boundaries(
+            resolved_current, forbidden=forbidden, protected=protected
+        )
+        if not resolved_current.is_relative_to(resolved_user):
+            raise ValueError(
+                f"Staged path {current} resolves outside isolated user_dir {resolved_user} "
+                f"(resolved to {resolved_current})"
+            )
+        if current.is_symlink():
+            raise ValueError(
+                f"Refusing to follow symlink inside isolated user_dir: {current}"
+            )
+
+    if target.exists():
+        if expect_dir and not target.is_dir():
+            raise ValueError(
+                f"Expected directory inside isolated user_dir, found file: {target}"
+            )
+        if not expect_dir and target.is_dir():
+            raise ValueError(
+                f"Expected file inside isolated user_dir, found directory: {target}"
+            )
+    return target
 
 
 def _render_isolated_mod_descriptor(mod_root: Path, *, mod_name: str | None) -> str:
@@ -505,6 +577,13 @@ def prepare_isolated_user_dir(
         if hoi4_install is not None
         else None
     )
+    forbidden, protected = _isolation_boundaries(
+        mod_root=resolved_mod,
+        hoi4_install=resolved_install,
+        forbidden_user_dirs=forbidden_user_dirs,
+        home=home,
+        xdg_data_home=xdg_data_home,
+    )
     resolved_user = _assert_safe_isolated_user_dir(
         Path(user_dir),
         mod_root=resolved_mod,
@@ -514,30 +593,82 @@ def prepare_isolated_user_dir(
         xdg_data_home=xdg_data_home,
     )
 
+    slug = safe_file_stem(mod_name or resolved_mod.name, fallback="smoke_mod")
     mod_dir = resolved_user / "mod"
     logs_dir = resolved_user / "logs"
     saves_dir = resolved_user / "save games"
+    descriptor_path = mod_dir / f"{slug}.mod"
+    dlc_load_path = resolved_user / "dlc_load.json"
+    settings_file = resolved_user / "settings.txt"
+
+    # Validate every resolved directory and output file before creating or
+    # modifying anything on disk so symlinks inside user_dir cannot escape.
+    for stage_dir in (mod_dir, logs_dir, saves_dir):
+        _assert_safe_staged_path(
+            resolved_user,
+            stage_dir,
+            expect_dir=True,
+            forbidden=forbidden,
+            protected=protected,
+        )
+    for crash_subdir in _CRASH_ARTIFACT_DIRS:
+        crash_dir = resolved_user / crash_subdir
+        if crash_dir.exists() or crash_dir.is_symlink():
+            _assert_safe_staged_path(
+                resolved_user,
+                crash_dir,
+                expect_dir=True,
+                forbidden=forbidden,
+                protected=protected,
+            )
+    error_log_existing = logs_dir / "error.log"
+    if error_log_existing.exists() or error_log_existing.is_symlink():
+        _assert_safe_staged_path(
+            resolved_user,
+            error_log_existing,
+            expect_dir=False,
+            forbidden=forbidden,
+            protected=protected,
+        )
+    _assert_safe_staged_path(
+        resolved_user,
+        descriptor_path,
+        expect_dir=False,
+        forbidden=forbidden,
+        protected=protected,
+    )
+    _assert_safe_staged_path(
+        resolved_user,
+        dlc_load_path,
+        expect_dir=False,
+        forbidden=forbidden,
+        protected=protected,
+    )
+    if mute_audio or settings_file.is_symlink():
+        _assert_safe_staged_path(
+            resolved_user,
+            settings_file,
+            expect_dir=False,
+            forbidden=forbidden,
+            protected=protected,
+        )
+
+    descriptor_text = _render_isolated_mod_descriptor(resolved_mod, mod_name=mod_name)
     mod_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
     saves_dir.mkdir(parents=True, exist_ok=True)
 
-    slug = safe_file_stem(mod_name or resolved_mod.name, fallback="smoke_mod")
-    descriptor_path = mod_dir / f"{slug}.mod"
-    descriptor_path.write_text(
-        _render_isolated_mod_descriptor(resolved_mod, mod_name=mod_name),
-        encoding="utf-8",
-    )
+    descriptor_path.write_text(descriptor_text, encoding="utf-8")
 
     dlc_load = {
         "enabled_mods": [f"mod/{slug}.mod"],
         "disabled_dlcs": list(disabled_dlcs),
     }
-    (resolved_user / "dlc_load.json").write_text(
+    dlc_load_path.write_text(
         json.dumps(dlc_load, indent=2) + "\n",
         encoding="utf-8",
     )
     if mute_audio:
-        settings_file = resolved_user / "settings.txt"
         existing = settings_file.read_text(encoding="utf-8-sig") if settings_file.is_file() else None
         settings_file.write_text(_render_muted_settings(existing), encoding="utf-8")
     return descriptor_path
@@ -693,10 +824,75 @@ def _default_process_runner(
     )
 
 
-def _collect_files(directory: Path) -> tuple[Path, ...]:
-    if not directory.is_dir():
+_ArtifactFingerprint: TypeAlias = tuple[int, int, int, int, bytes | None]
+_MAX_FINGERPRINT_HASH_BYTES = 4 * 1024 * 1024
+
+
+def _collect_files(directory: Path, *, root: Path | None = None) -> tuple[Path, ...]:
+    if directory.is_symlink() or not directory.is_dir():
         return ()
-    return tuple(sorted(path for path in directory.rglob("*") if path.is_file()))
+    resolved_root = root.resolve(strict=False) if root is not None else None
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+        current_dir = Path(dirpath)
+        dirnames[:] = [
+            name for name in sorted(dirnames) if not (current_dir / name).is_symlink()
+        ]
+        for name in sorted(filenames):
+            candidate = current_dir / name
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            if resolved_root is not None and not candidate.resolve(strict=False).is_relative_to(
+                resolved_root
+            ):
+                continue
+            found.append(candidate)
+    return tuple(sorted(found))
+
+
+def _file_fingerprint(
+    path: Path, *, always_hash: bool = False
+) -> _ArtifactFingerprint | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        stat = path.stat()
+        digest: bytes | None = None
+        if always_hash or stat.st_size <= _MAX_FINGERPRINT_HASH_BYTES:
+            with path.open("rb") as handle:
+                digest = hashlib.file_digest(handle, "sha256").digest()
+        return (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, digest)
+    except OSError:
+        return None
+
+
+def _snapshot_directory_artifacts(
+    directory: Path, *, root: Path
+) -> dict[Path, _ArtifactFingerprint]:
+    snapshot: dict[Path, _ArtifactFingerprint] = {}
+    for path in _collect_files(directory, root=root):
+        fp = _file_fingerprint(path)
+        if fp is not None:
+            snapshot[path] = fp
+    return snapshot
+
+
+def _new_or_updated_artifacts(
+    directory: Path,
+    before: Mapping[Path, _ArtifactFingerprint],
+    *,
+    root: Path,
+) -> tuple[Path, ...]:
+    produced: list[Path] = []
+    for path in _collect_files(directory, root=root):
+        prev = before.get(path)
+        if prev is None:
+            produced.append(path)
+            continue
+        cur = _file_fingerprint(path)
+        if cur is None or cur != prev:
+            produced.append(path)
+    return tuple(sorted(produced))
 
 
 def _stderr_indicates_crash(stderr: str) -> bool:
@@ -828,6 +1024,23 @@ def run_hoi4_smoke(
         if process_runner is None and not launcher.executable.is_file():
             raise FileNotFoundError(f"HOI4 executable does not exist: {launcher.executable}")
 
+        # Snapshot pre-existing artifacts so reusing an explicit user_dir
+        # never attributes prior-run crash dumps, saves, or stale error.log
+        # files to the current invocation.
+        error_log_candidate = isolated_dir / "logs" / "error.log"
+        pre_error_log_fp = (
+            _file_fingerprint(error_log_candidate, always_hash=True)
+            if error_log_candidate.resolve(strict=False).is_relative_to(isolated_dir)
+            else None
+        )
+        pre_crash_snapshots = {
+            subdir: _snapshot_directory_artifacts(isolated_dir / subdir, root=isolated_dir)
+            for subdir in _CRASH_ARTIFACT_DIRS
+        }
+        pre_save_snapshot = _snapshot_directory_artifacts(
+            isolated_dir / "save games", root=isolated_dir
+        )
+
         run_env = dict(os.environ)
         if config.mute_audio:
             run_env.update(_MUTED_AUDIO_ENV)
@@ -841,9 +1054,15 @@ def run_hoi4_smoke(
             config.terminate_grace_seconds,
         )
 
-        error_log_candidate = isolated_dir / "logs" / "error.log"
+        post_error_log_fp = (
+            _file_fingerprint(error_log_candidate, always_hash=True)
+            if error_log_candidate.resolve(strict=False).is_relative_to(isolated_dir)
+            else None
+        )
         error_log_path: Path | None = (
-            error_log_candidate if error_log_candidate.is_file() else None
+            error_log_candidate
+            if post_error_log_fp is not None and post_error_log_fp != pre_error_log_fp
+            else None
         )
         game_log: GameLogReport | None = (
             parse_hoi4_error_log(error_log_path, resolved_mod)
@@ -853,9 +1072,15 @@ def run_hoi4_smoke(
 
         crash_files: list[Path] = []
         for subdir in _CRASH_ARTIFACT_DIRS:
-            crash_files.extend(_collect_files(isolated_dir / subdir))
+            crash_files.extend(
+                _new_or_updated_artifacts(
+                    isolated_dir / subdir, pre_crash_snapshots[subdir], root=isolated_dir
+                )
+            )
         crash_artifacts = tuple(sorted(crash_files))
-        save_artifacts = _collect_files(isolated_dir / "save games")
+        save_artifacts = _new_or_updated_artifacts(
+            isolated_dir / "save games", pre_save_snapshot, root=isolated_dir
+        )
 
         allow_timeout = config.hands_off if allow_timeout_stop is None else allow_timeout_stop
         crashed = bool(crash_artifacts) or (

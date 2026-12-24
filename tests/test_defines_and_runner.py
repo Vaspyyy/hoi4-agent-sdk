@@ -1025,3 +1025,232 @@ def test_smoke_runner_mutes_audio_by_default_and_supports_unmute(tmp_path: Path)
     )
     assert "-nosound" not in unmuted.command
     assert captured_settings[1] is None
+
+
+def test_set_define_explicit_root_change_updates_existing_dotted_and_table_defines(
+    tmp_path: Path,
+) -> None:
+    mod_root = tmp_path / "mod"
+    defines_path = mod_root / "common" / "defines" / "01_custom.lua"
+    _write_text(
+        defines_path,
+        "-- header comment\n"
+        "NDefines.NInterface.TEST = 1 -- inline note\n"
+        "NDefines.NGame.KEEP = 42\n",
+    )
+
+    # Changing value AND root updates the root token in place, preserving comments.
+    mod = Mod(mod_root)
+    mod.set_define("NInterface", "TEST", 2, root="NDefines_Graphics")
+    mod.save(require_changes=True)
+
+    text = defines_path.read_text(encoding="utf-8")
+    assert text == (
+        "-- header comment\n"
+        "NDefines_Graphics.NInterface.TEST = 2 -- inline note\n"
+        "NDefines.NGame.KEEP = 42\n"
+    )
+    reloaded = Mod(mod_root)
+    assert reloaded.get_define("NInterface", "TEST") == 2
+    assert reloaded._defines[("NInterface", "TEST")].root == "NDefines_Graphics"
+
+    # Changing ONLY root with the same value still rewrites the file on disk.
+    reloaded.set_define("NInterface", "TEST", 2, root="NDefines")
+    reloaded.save(require_changes=True)
+    assert "NDefines.NInterface.TEST = 2 -- inline note\n" in defines_path.read_text(
+        encoding="utf-8"
+    )
+    assert Mod(mod_root)._defines[("NInterface", "TEST")].root == "NDefines"
+
+    # Changing root for an entry inside a nested table removes it from the old
+    # table (preserving siblings) and appends a dotted override under the new root.
+    table_source = (
+        "NDefines = {\n"
+        "\tNInterface = {\n"
+        "\t\tTEST = 1,\n"
+        "\t\tSIBLING = 9,\n"
+        "\t},\n"
+        "}\n"
+    )
+    patched = patch_defines_text(
+        table_source,
+        {("NInterface", "TEST"): 2},
+        roots={("NInterface", "TEST"): "NDefines_Graphics"},
+    )
+    parsed = {(d.root, d.namespace, d.key): d.value for d in parse_defines_text(patched)}
+    assert parsed == {
+        ("NDefines", "NInterface", "SIBLING"): 9,
+        ("NDefines_Graphics", "NInterface", "TEST"): 2,
+    }
+
+
+def test_reused_user_dir_excludes_previous_run_artifacts_and_reports_new_ones(
+    tmp_path: Path,
+) -> None:
+    install = _make_fake_install(tmp_path / "hoi4")
+    mod_root = tmp_path / "mod"
+    _write_text(mod_root / "descriptor.mod", 'name="Reuse Mod"\n')
+    _write_text(mod_root / "events/broken.txt", "country_event = { }\n")
+    shared_user_dir = tmp_path / "shared_userdir"
+
+    # Run 1 crashes and leaves crash dumps, a save, and a mod-attributed error.log.
+    def crash_run(
+        command: Sequence[str],
+        _cwd: Path,
+        _env: Mapping[str, str],
+        _timeout: float,
+        _grace: float,
+    ) -> ProcessExecutionResult:
+        udir = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("-userdir=")))
+        _write_text(udir / "crashes" / "old_crash" / "meta.yml", "crash: 1\n")
+        _write_text(udir / "dumps" / "old.dmp", "dump")
+        _write_text(udir / "save games" / "old.hoi4", "OLD")
+        _write_text(
+            udir / "logs" / "error.log",
+            '[12:00:00][no_game_date]: Error in file: "events/broken.txt" near line: 1\n',
+        )
+        return ProcessExecutionResult(returncode=-11, duration_seconds=0.5)
+
+    first = run_hoi4_smoke(
+        mod_root,
+        install,
+        user_dir=shared_user_dir,
+        process_runner=crash_run,
+    )
+    assert first.status == "crashed"
+    assert first.crashed is True
+    assert len(first.crash_artifacts) == 2
+    assert len(first.save_artifacts) == 1
+    assert first.error_log_path == shared_user_dir / "logs" / "error.log"
+    assert len(first.attributed_errors) == 1
+
+    # Run 2 reuses the exact same user_dir cleanly without touching old files ->
+    # none of Run 1's crash dumps, saves, or error.log may leak into Run 2!
+    def clean_noop_run(
+        _command: Sequence[str],
+        _cwd: Path,
+        _env: Mapping[str, str],
+        _timeout: float,
+        _grace: float,
+    ) -> ProcessExecutionResult:
+        return ProcessExecutionResult(returncode=0, duration_seconds=0.2)
+
+    second = run_hoi4_smoke(
+        mod_root,
+        install,
+        user_dir=shared_user_dir,
+        process_runner=clean_noop_run,
+    )
+    assert second.status == "passed"
+    assert second.crashed is False
+    assert second.crash_artifacts == ()
+    assert second.save_artifacts == ()
+    assert second.error_log_path is None
+    assert second.game_log is None
+    assert second.attributed_errors == ()
+    # Retained prior artifacts on disk are not deleted.
+    assert (shared_user_dir / "crashes" / "old_crash" / "meta.yml").is_file()
+    assert (shared_user_dir / "save games" / "old.hoi4").is_file()
+
+    # Run 3 writes a fresh save and an updated clean error.log -> ONLY Run 3's
+    # artifacts are reported (Run 1's crash dumps and old save stay excluded).
+    def fresh_artifacts_run(
+        command: Sequence[str],
+        _cwd: Path,
+        _env: Mapping[str, str],
+        _timeout: float,
+        _grace: float,
+    ) -> ProcessExecutionResult:
+        udir = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("-userdir=")))
+        _write_text(udir / "save games" / "fresh.hoi4", "NEW")
+        _write_text(udir / "logs" / "error.log", "")
+        return ProcessExecutionResult(returncode=0, duration_seconds=0.3)
+
+    third = run_hoi4_smoke(
+        mod_root,
+        install,
+        user_dir=shared_user_dir,
+        process_runner=fresh_artifacts_run,
+    )
+    assert third.status == "passed"
+    assert third.crashed is False
+    assert third.crash_artifacts == ()
+    assert [p.name for p in third.save_artifacts] == ["fresh.hoi4"]
+    assert third.error_log_path == shared_user_dir / "logs" / "error.log"
+    assert third.attributed_errors == ()
+
+
+def test_prepare_isolated_user_dir_rejects_escaping_symlinks_before_writing(
+    tmp_path: Path,
+) -> None:
+    mod_root = tmp_path / "mod"
+    _write_text(mod_root / "descriptor.mod", 'name="Symlink Test"\n')
+    live_profile = tmp_path / "live_paradox"
+    live_profile.mkdir()
+    live_settings = live_profile / "settings.txt"
+    live_settings.write_text("master_volume=1.000000\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    # 1. Symlinked settings.txt pointing into live_profile must fail BEFORE any writes.
+    u1 = tmp_path / "u1"
+    u1.mkdir()
+    try:
+        (u1 / "settings.txt").symlink_to(live_settings)
+    except OSError:
+        pytest.skip("symlinks unavailable in this environment")
+    with pytest.raises(ValueError, match=r"live Paradox|symlink|outside"):
+        prepare_isolated_user_dir(
+            mod_root,
+            u1,
+            forbidden_user_dirs=[live_profile],
+        )
+    assert live_settings.read_text(encoding="utf-8") == "master_volume=1.000000\n"
+    assert not (u1 / "dlc_load.json").exists()
+    assert not (u1 / "mod").exists()
+
+    # 2. Symlinked dlc_load.json pointing outside user_dir.
+    u2 = tmp_path / "u2"
+    u2.mkdir()
+    (u2 / "dlc_load.json").symlink_to(outside_dir / "dlc_load.json")
+    with pytest.raises(ValueError, match=r"outside|symlink"):
+        prepare_isolated_user_dir(mod_root, u2, forbidden_user_dirs=[live_profile])
+    assert not (outside_dir / "dlc_load.json").exists()
+    assert not (u2 / "mod").exists()
+
+    # 3. Symlinked mod/ subdirectory pointing into mod_root.
+    u3 = tmp_path / "u3"
+    u3.mkdir()
+    (u3 / "mod").symlink_to(mod_root)
+    with pytest.raises(ValueError, match=r"protected|outside|symlink"):
+        prepare_isolated_user_dir(mod_root, u3, forbidden_user_dirs=[live_profile])
+    assert not (mod_root / "Symlink_Test.mod").exists()
+    assert not (u3 / "dlc_load.json").exists()
+
+    # 4. Symlinked mod/<slug>.mod file pointing into live_profile.
+    u4 = tmp_path / "u4"
+    (u4 / "mod").mkdir(parents=True)
+    (u4 / "mod" / "mod.mod").symlink_to(live_profile / "hijack.mod")
+    with pytest.raises(ValueError, match=r"live Paradox|outside|symlink"):
+        prepare_isolated_user_dir(mod_root, u4, forbidden_user_dirs=[live_profile])
+    assert not (live_profile / "hijack.mod").exists()
+    assert not (u4 / "dlc_load.json").exists()
+
+    # 4b. Same check with an explicit mod_name slug.
+    u4b = tmp_path / "u4b"
+    (u4b / "mod").mkdir(parents=True)
+    (u4b / "mod" / "Symlink_Test.mod").symlink_to(live_profile / "hijack2.mod")
+    with pytest.raises(ValueError, match=r"live Paradox|outside|symlink"):
+        prepare_isolated_user_dir(
+            mod_root, u4b, mod_name="Symlink Test", forbidden_user_dirs=[live_profile]
+        )
+    assert not (live_profile / "hijack2.mod").exists()
+    assert not (u4b / "dlc_load.json").exists()
+
+    # 5. Symlinked logs/ subdirectory pointing outside user_dir.
+    u5 = tmp_path / "u5"
+    u5.mkdir()
+    (u5 / "logs").symlink_to(outside_dir)
+    with pytest.raises(ValueError, match=r"outside|symlink"):
+        prepare_isolated_user_dir(mod_root, u5, forbidden_user_dirs=[live_profile])
+    assert not (u5 / "dlc_load.json").exists()

@@ -440,12 +440,22 @@ class TestDecisionCategoryMetadata:
         assert "unknown_decision_category_scripted_gui" not in codes
 
     def test_picture_validation_recognizes_staged_import_before_save(self, tmp_path: Path) -> None:
+        from hoi4.assets import DDSExportUnsupportedError
+
         pil_image = pytest.importorskip("PIL.Image")
         src_png = tmp_path / "banner.png"
         pil_image.new("RGBA", (114, 101), (16, 22, 27, 255)).save(src_png)
 
         mod = Mod(tmp_path / "mod")
-        sprite = mod.import_decision_category_picture("situation_room", src_png)
+        try:
+            sprite = mod.import_decision_category_picture("situation_room", src_png)
+        except DDSExportUnsupportedError:  # pragma: no cover - Pillow < 12.x without DXT5 encoder
+            sprite = mod.import_ui_sprite(
+                "GFX_decision_cat_picture_situation_room",
+                src_png,
+                texture_path="gfx/interface/decisions/category_pictures/situation_room.tga",
+                gfx_file="interface/mod_decisions.gfx",
+            )
         mod.create_decision_category("ops_cat", picture=sprite)
         codes = {i.code for i in mod.validate(stage="build", validate_icons=True)}
         assert "unknown_decision_category_picture" not in codes

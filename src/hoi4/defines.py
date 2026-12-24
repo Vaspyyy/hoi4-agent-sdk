@@ -156,6 +156,8 @@ class _DefineOccurrence:
     literal_kind: str | None
     in_table: bool
     trailing_sep_end: int | None = None
+    root_start: int = 0
+    root_end: int = 0
 
 
 def default_root_for_namespace(namespace: str) -> str:
@@ -746,6 +748,8 @@ def _scan_defines(source: str) -> list[_DefineOccurrence]:
                             literal_kind=literal_kind,
                             in_table=False,
                             trailing_sep_end=trailing_sep_end,
+                            root_start=tok.start,
+                            root_end=tok.end,
                         )
                     )
                     index = after_rhs
@@ -763,6 +767,8 @@ def _scan_defines(source: str) -> list[_DefineOccurrence]:
                         value=None,
                         literal_kind=None,
                         in_table=False,
+                        root_start=tok.start,
+                        root_end=tok.end,
                     )
                 )
                 index += 6
@@ -919,10 +925,21 @@ def patch_defines_text(
             edits.append((del_start, del_end, ""))
             continue
         new_value = normalized_updates[pair]
-        found_updates.add(pair)
-        if define_values_equal(occ.value, new_value):
+        target_root = normalized_roots.get(pair)
+        root_changed = target_root is not None and target_root != occ.root
+        if root_changed and occ.in_table:
+            # An entry inside ``NDefines = { ... }`` shares its root table with
+            # siblings, so remove it here and let the append pass emit the
+            # target root override unless another occurrence already uses it.
+            del_start, del_end = _deletion_span(original, occ)
+            edits.append((del_start, del_end, ""))
             continue
-        edits.append((occ.rhs_start, occ.rhs_end, format_lua_literal(new_value)))
+        found_updates.add(pair)
+        if root_changed:
+            assert target_root is not None
+            edits.append((occ.root_start, occ.root_end, target_root))
+        if not define_values_equal(occ.value, new_value):
+            edits.append((occ.rhs_start, occ.rhs_end, format_lua_literal(new_value)))
 
     result = original
     for start, end, replacement in sorted(edits, key=lambda item: (item[0], item[1]), reverse=True):
