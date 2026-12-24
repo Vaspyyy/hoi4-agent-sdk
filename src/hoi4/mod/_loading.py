@@ -19,16 +19,19 @@ from ..countries import (
     read_country,
 )
 from ..decisions import (
+    copy_category_presentation,
     load_decision_categories_file,
     load_decisions_file,
     merge_decision_category,
 )
+from ..defines import parse_defines_text
 from ..dynamic_modifiers import (
     load_dynamic_modifiers_text,
 )
 from ..errors import LoadError, SaveRefusedError
 from ..events import load_events_file
 from ..focus import load_focus_trees
+from ..gui import load_gui_windows_text
 from ..ideas import read_ideas_text
 from ..ideologies import load_ideologies_text
 from ..layers import FolderView
@@ -75,12 +78,12 @@ class _DuplicateIdentifierError(LoadError):
     pass
 
 
-def _sorted_txt_files(directory: Path, *, exclude: Path | None = None) -> list[Path]:
-    """Every ``.txt`` file below ``directory``, top level first and sorted."""
+def _sorted_files(directory: Path, pattern: str, *, exclude: Path | None = None) -> list[Path]:
+    """Every file matching ``pattern`` below ``directory``, top level first and sorted."""
 
     files = [
         path
-        for path in directory.rglob("*.txt")
+        for path in directory.rglob(pattern)
         if path.is_file() and (exclude is None or not path.is_relative_to(exclude))
     ]
     files.sort(
@@ -90,6 +93,12 @@ def _sorted_txt_files(directory: Path, *, exclude: Path | None = None) -> list[P
         )
     )
     return files
+
+
+def _sorted_txt_files(directory: Path, *, exclude: Path | None = None) -> list[Path]:
+    """Every ``.txt`` file below ``directory``, top level first and sorted."""
+
+    return _sorted_files(directory, "*.txt", exclude=exclude)
 
 
 class LoadingLayer(CountriesLayer):
@@ -550,9 +559,7 @@ class LoadingLayer(CountriesLayer):
                         continue
                     definition = self._decision_categories.get(category.id)
                     if definition is not None:
-                        category.icon = definition.icon
-                        category.allowed = definition.allowed
-                        category.visible = definition.visible
+                        copy_category_presentation(category, definition)
                         category.definition_path = definition.definition_path
                         category.definition_raw_block = (
                             definition.definition_raw_block
@@ -691,6 +698,51 @@ class LoadingLayer(CountriesLayer):
                 raise
             except Exception as error:
                 self._record_load_error("bookmark", path, error)
+
+    def _load_defines(self) -> None:
+        directory = self.mod_root / "common" / "defines"
+        if not directory.is_dir():
+            return
+        for path in sorted(directory.glob("*.lua")):
+            if not path.is_file():
+                continue
+            try:
+                text = self._read_source(path)
+                self._original_files[path] = text
+                for entry in parse_defines_text(text, path=path):
+                    pair = (entry.namespace, entry.key)
+                    self._defines[pair] = entry
+                    self._define_sources[pair] = path
+                    tracked = self._define_files.setdefault(pair, [])
+                    if path not in tracked:
+                        tracked.append(path)
+            except Exception as error:
+                self._record_load_error("define", path, error)
+
+    def _load_gui_windows(self) -> None:
+        directory = self.mod_root / "interface"
+        if not directory.is_dir():
+            return
+        for path in _sorted_files(directory, "*.gui"):
+            try:
+                text, document = self._read_well_formed(path)
+                self._original_files[path] = self._keep_source(path, text)
+                for window in load_gui_windows_text(text, path, document=document):
+                    existing = self._gui_windows.get(window.name)
+                    if existing is not None:
+                        self._record_duplicate_identifier(
+                            "gui_window",
+                            window.name,
+                            existing.path or path,
+                            window.path or path,
+                        )
+                        continue
+                    self._gui_windows[window.name] = window
+                    self._gui_window_sources[window.name] = window.path or path
+            except _DuplicateIdentifierError:
+                raise
+            except Exception as error:
+                self._record_load_error("gui_window", path, error)
 
     def _match_idea_files_to_countries(self) -> None:
         ideas_dir = self.mod_root / "common" / "ideas"

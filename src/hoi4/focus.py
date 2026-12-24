@@ -43,10 +43,18 @@ _T = TypeVar("_T")
 
 DEFAULT_ICON = "GFX_goal_generic_construct_civilian"
 _DEFAULTS = {"x": 0, "y": 0, "cost": 10}
-_FLAG_KEYS = ("cancel_if_invalid", "continue_if_invalid", "available_if_capitulated")
+_FLAG_KEYS = (
+    "cancel_if_invalid",
+    "continue_if_invalid",
+    "available_if_capitulated",
+    "dynamic",
+)
 _BLOCK_FIELDS = (
     "available",
     "bypass",
+    "bypass_effect",
+    "cancel",
+    "cancel_effect",
     "select_effect",
     "completion_reward",
     "complete_tooltip",
@@ -168,8 +176,11 @@ def _read_tree_fields(tree: FocusTree, block: Block) -> None:
     """Fill the tree-level fields that can be edited after loading."""
 
     tree.default = _bool(block.scalar("default"))
+    tree.reset_on_civilwar = _bool(block.scalar("reset_on_civilwar"))
     position = block.block("continuous_focus_position")
     tree.continuous_focus_position = dedent_block_body(position.body) if position else ""
+    initial_pos = block.block("initial_show_position")
+    tree.initial_show_position = dedent_block_body(initial_pos.body) if initial_pos else ""
     tree.shared_focuses = _scalars(block, "shared_focus")
 
 
@@ -212,6 +223,11 @@ def _parse_focus(block: Block, constants: dict[str, str], *, kind: str = "focus"
         icon_body = item.block
         if icon_body is not None:
             icon_blocks.append(dedent_block_body(icon_body.body))
+    offsets: list[str] = []
+    for item in block.assignments("offset"):
+        offset_body = item.block
+        if offset_body is not None:
+            offsets.append(dedent_block_body(offset_body.body))
     focus = Focus(
         id=focus_id,
         x=int(_number(block, "x", constants)),
@@ -228,6 +244,8 @@ def _parse_focus(block: Block, constants: dict[str, str], *, kind: str = "focus"
         raw_block=block.body.strip(),
         icon_blocks=icon_blocks,
         kind=kind,
+        dynamic=_bool(block.scalar("dynamic")),
+        offsets=offsets,
     )
     for name in _BLOCK_FIELDS:
         value = block.block(name)
@@ -343,6 +361,9 @@ def serialize_focus_tree(tree: FocusTree) -> str:
     if tree.default is not None:
         parts.append(f"\tdefault = {'yes' if tree.default else 'no'}")
         parts.append("")
+    if tree.reset_on_civilwar is not None:
+        parts.append(f"\treset_on_civilwar = {'yes' if tree.reset_on_civilwar else 'no'}")
+        parts.append("")
     if tree.continuous_focus_position:
         require_well_formed(
             tree.continuous_focus_position, "the body of 'continuous_focus_position'"
@@ -351,6 +372,14 @@ def serialize_focus_tree(tree: FocusTree) -> str:
         for line in tree.continuous_focus_position.strip().split("\n"):
             parts.append(f"\t\t{line.strip()}")
         parts.append("\t}")
+        parts.append("")
+    if tree.initial_show_position:
+        parts.append(
+            _reindent(
+                _render_block("initial_show_position", tree.initial_show_position, compact=False),
+                "\t",
+            )
+        )
         parts.append("")
     for shared_focus in tree.shared_focuses:
         parts.append(f"\tshared_focus = {quote(shared_focus)}")
@@ -381,6 +410,8 @@ def _render_focus(focus: Focus, key: str = "focus") -> str:
     lines.append(f"\ty = {focus.y}")
     if focus.relative_position_id:
         lines.append(f"\trelative_position_id = {quote(focus.relative_position_id)}")
+    for offset_body in focus.offsets:
+        lines.append(_reindent(_render_block("offset", offset_body), "\t"))
     lines.append(f"\tcost = {_format_number(focus.cost)}")
     for key_name, groups in (
         ("prerequisite", focus.prerequisites),
@@ -622,9 +653,15 @@ def _patch_focus_tree_body(tree: FocusTree, body: str, constants: dict[str, str]
             body = set_scalar(body, "id", quote(tree.id))
         if baseline.default != tree.default:
             body = set_scalar(body, "default", _yes_no(tree.default))
+        if baseline.reset_on_civilwar != tree.reset_on_civilwar:
+            body = set_scalar(body, "reset_on_civilwar", _yes_no(tree.reset_on_civilwar))
         if baseline.continuous_focus_position != tree.continuous_focus_position:
             body = set_block(
                 body, "continuous_focus_position", tree.continuous_focus_position or None
+            )
+        if baseline.initial_show_position != tree.initial_show_position:
+            body = set_block(
+                body, "initial_show_position", tree.initial_show_position or None
             )
         if baseline.shared_focuses != tree.shared_focuses:
             body = _sync_scalar_list(body, "shared_focus", tree.shared_focuses)
@@ -719,6 +756,8 @@ def _patch_focus_body(focus: Focus, body: str, constants: dict[str, str]) -> str
         body = _sync_ref_groups(body, "mutually_exclusive", focus.mutually_exclusive)
     if baseline.icon_blocks != focus.icon_blocks:
         body = _sync_icon_blocks(body, focus.icon_blocks)
+    if baseline.offsets != focus.offsets:
+        body = _sync_offsets(body, focus.offsets)
     if baseline.icon != focus.icon:
         body = _set_plain_icon(body, focus.icon)
     return body
@@ -992,3 +1031,164 @@ def _set_plain_icon(body: str, icon: str) -> str:
     if blocks:
         return _insert_after(body, blocks[-1], f"icon = {quote(icon)}")
     return append_assignment(body, f"icon = {quote(icon)}")
+
+
+def _sync_offsets(body: str, offsets: list[str]) -> str:
+    """Make the ``offset = { ... }`` blocks of ``body`` match ``offsets``, in place."""
+
+    spans = [span for span in assignment_spans(body, "offset") if span.is_block]
+    old_keys: list[str] = []
+    for span in spans:
+        assert span.body_start is not None and span.body_end is not None
+        old_keys.append(dedent_block_body(body[span.body_start : span.body_end]))
+    new_keys = [dedent_block_body(offset_body) for offset_body in offsets]
+    return _sync_ordered_spans(
+        body,
+        spans,
+        old_keys,
+        offsets,
+        new_keys,
+        sibling_keys=("offset",),
+        update_in_place=_set_block_at,
+        render_new=lambda offset_body: _render_block("offset", offset_body),
+    )
+
+
+# ── DNF prerequisite lowering ────────────────────────────────────
+
+
+def lower_dnf_prerequisites(
+    clauses: Sequence[Sequence[str]],
+    *,
+    visual_anchor: bool = False,
+) -> tuple[list[list[str]], str]:
+    """Lower a Disjunctive Normal Form (OR of ANDs) prerequisite formula to HOI4.
+
+    Each element of ``clauses`` is a conjunction (AND) of focus IDs, and the
+    overall formula is the disjunction (OR) of all clauses:
+    ``[[A, C], [B, C]]`` means ``(A AND C) OR (B AND C)``.
+
+    HOI4 ``prerequisite`` blocks are Conjunctive Normal Form (AND of ORs).
+    This helper never flattens OR-of-ANDs:
+
+    * Empty input or any empty clause (always satisfied) returns ``([], "")``.
+    * Single-clause conjunctions and algebraically factorizable DNF formulas
+      (such as ``[[A, C], [B, C]] -> ([["A", "B"], ["C"]], "")``) are lowered
+      exclusively into HOI4 CNF ``prerequisites`` with an empty
+      ``extra_trigger``.
+    * Irreducible DNF formulas (such as ``[[A], [B, C]]``) keep any common
+      exact CNF factors in ``prerequisites`` and emit an exact HOI4
+      ``OR = { ... }`` ``has_completed_focus`` trigger body in
+      ``extra_trigger`` for the irreducible remainder, preserving the exact
+      boolean truth table.
+
+    Args:
+        clauses: DNF formula as a sequence of conjunction clauses of focus IDs.
+        visual_anchor: When true and an irreducible remainder produces a
+            non-empty ``extra_trigger``, also append a truth-table-preserving
+            OR prerequisite group containing the distinct focus IDs of the
+            irreducible remainder so the focus tree UI draws connector lines.
+
+    Returns:
+        ``(prerequisites, extra_trigger)`` where ``prerequisites`` is suitable
+        for :attr:`Focus.prerequisites` and ``extra_trigger`` is a trigger
+        block body (without outer braces) suitable for :attr:`Focus.available`,
+        or ``""`` when ``prerequisites`` alone is exact.
+
+    Raises:
+        TypeError: ``clauses`` or one of its elements is a string/bytes or a
+            focus ID is not a string.
+        ValueError: A focus ID is empty or whitespace-only.
+    """
+
+    if isinstance(clauses, (str, bytes)):
+        raise TypeError("clauses must be a sequence of focus-ID sequences, not a string")
+
+    order: dict[str, int] = {}
+    normalized: list[frozenset[str]] = []
+    for clause in clauses:
+        if isinstance(clause, (str, bytes)):
+            raise TypeError(
+                "each clause in clauses must be a sequence of focus IDs, not a string"
+            )
+        members: set[str] = set()
+        for focus_id in clause:
+            if not isinstance(focus_id, str):
+                raise TypeError(f"focus ID must be a str, got {type(focus_id).__name__}")
+            if not focus_id.strip():
+                raise ValueError("focus ID in prerequisite clause cannot be empty")
+            order.setdefault(focus_id, len(order))
+            members.add(focus_id)
+        if not members:
+            # An empty conjunction is vacuously true, so the disjunction is always true.
+            return ([], "")
+        normalized.append(frozenset(members))
+
+    if not normalized:
+        return ([], "")
+
+    # Minimize monotone DNF by absorption: keep only prime implicants
+    # (unique minimal clauses under subset inclusion).
+    unique_clauses = list(dict.fromkeys(normalized))
+    minimal = [
+        clause
+        for clause in unique_clauses
+        if not any(other < clause for other in unique_clauses)
+    ]
+
+    # Repeatedly extract exact disjoint OR-group factors G where
+    # remaining == { {g} | T for g in G, T in Q }.
+    cnf_groups: list[list[str]] = []
+    remaining: set[frozenset[str]] = set(minimal)
+    while remaining and remaining != {frozenset()}:
+        vars_present = sorted({fid for clause in remaining for fid in clause}, key=order.__getitem__)
+        by_quotient: dict[frozenset[frozenset[str]], list[str]] = {}
+        for fid in vars_present:
+            quotient = frozenset(clause - {fid} for clause in remaining if fid in clause)
+            by_quotient.setdefault(quotient, []).append(fid)
+
+        extracted: tuple[list[str], frozenset[frozenset[str]]] | None = None
+        for quotient, group in by_quotient.items():
+            if len(group) * len(quotient) == len(remaining):
+                extracted = (group, quotient)
+                break
+        if extracted is None:
+            break
+        group, quotient = extracted
+        cnf_groups.append(group)
+        remaining = set(quotient)
+
+    if remaining == {frozenset()}:
+        cnf_groups.sort(key=lambda group: min(order[fid] for fid in group))
+        return (cnf_groups, "")
+
+    ordered_remainder = sorted(
+        (sorted(clause, key=order.__getitem__) for clause in remaining),
+        key=lambda clause: tuple(order[fid] for fid in clause),
+    )
+
+    if visual_anchor:
+        anchor_group = sorted(
+            {fid for clause in ordered_remainder for fid in clause},
+            key=order.__getitem__,
+        )
+        cnf_groups.append(anchor_group)
+
+    cnf_groups.sort(key=lambda group: min(order[fid] for fid in group))
+    return (cnf_groups, _render_dnf_trigger(ordered_remainder))
+
+
+def _render_dnf_trigger(clauses: list[list[str]]) -> str:
+    """Render an irreducible monotone DNF (at least 2 non-empty clauses) as HOI4 trigger script."""
+
+    lines = ["OR = {"]
+    for clause in clauses:
+        if len(clause) == 1:
+            lines.append(f"\thas_completed_focus = {quote(clause[0])}")
+        else:
+            lines.append("\tAND = {")
+            for focus_id in clause:
+                lines.append(f"\t\thas_completed_focus = {quote(focus_id)}")
+            lines.append("\t}")
+    lines.append("}")
+    return "\n".join(lines)

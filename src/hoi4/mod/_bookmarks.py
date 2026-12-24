@@ -24,7 +24,7 @@ from ..script import (
     normalize_block_body,
 )
 from ..errors import AlreadyExistsError, NotFoundError, already_exists
-from ._core import CoreLayer
+from ._defines import DefinesLayer
 from ._shared import MISSING, _D, _Missing
 from ._shared import (
     _check_fields,
@@ -64,7 +64,7 @@ def _missing_bookmark_country(
     )
 
 
-class BookmarksLayer(CoreLayer):
+class BookmarksLayer(DefinesLayer):
     """Bookmark authoring."""
 
     # ── Bookmarks ────────────────────────────────────────────────
@@ -334,17 +334,49 @@ class BookmarksLayer(CoreLayer):
         end_date: str,
         *,
         path: str | Path = "common/defines/zz_bookmark_dates.lua",
+        tension_start_date: str | None = None,
+        sync_tension_start_date: bool = False,
     ) -> None:
-        """Stage START_DATE/END_DATE defines in the normal preview/save transaction.
+        """Stage ``START_DATE``/``END_DATE`` (and optional tension date) defines.
+
+        Patches ``NDefines.NGame.START_DATE`` and ``NDefines.NGame.END_DATE`` in
+        ``path``. When ``tension_start_date`` is provided or
+        ``sync_tension_start_date=True``, also patches
+        ``NDefines.NDiplomacy.TENSION_TIME_SCALE_START_DATE`` (HOI4's engine
+        define in ``00_defines.lua``) so non-1936 scenarios have accurate world
+        tension decay math.
 
         Raises:
-            ValueError: A date is not a valid ``Y.M.D[.H]`` date.
+            ValueError: A date is not a valid ``Y.M.D[.H]`` date, both
+                ``tension_start_date`` and ``sync_tension_start_date=True`` are
+                given, or ``path`` is not a ``.lua`` file under
+                ``common/defines/``.
         """
 
         start = require_bookmark_date(start_date, label="bookmark start date")
         end = require_bookmark_date(end_date, label="bookmark end date")
+        if tension_start_date is not None and sync_tension_start_date:
+            raise ValueError(
+                "Pass either tension_start_date or sync_tension_start_date=True, not both"
+            )
+        resolved_tension = (
+            start
+            if sync_tension_start_date
+            else (
+                require_bookmark_date(tension_start_date, label="tension start date")
+                if tension_start_date is not None
+                else None
+            )
+        )
         target = resolve_mod_output_path(self.mod_root, path)
-        if target not in self._original_files:
-            self._original_files[target] = self._read_noted_text(target)
-        self._bookmark_date_defines = (target, start, end)
+        self.set_define("NGame", "START_DATE", start, path=path)
+        self.set_define("NGame", "END_DATE", end, path=path)
+        if resolved_tension is not None:
+            self.set_define(
+                "NDiplomacy",
+                "TENSION_TIME_SCALE_START_DATE",
+                resolved_tension,
+                path=path,
+            )
+        self._bookmark_date_defines = (target, start, end, resolved_tension)
         self._dirty.add("bookmark_dates")

@@ -67,6 +67,8 @@ class LivenessSource(Protocol):
 
     def _character_scope_names(self) -> frozenset[str]: ...
 
+    def _pending_script_texts(self) -> dict[Path, str | None]: ...
+
 
 _BARE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]+")
 
@@ -539,8 +541,17 @@ def _script_fragments(mod: LivenessSource) -> list[str]:
         path for path, relative, _ in own_scripts if relative.startswith("history/countries/")
     }
     interface = mod.mod_root / "interface"
+    pending_texts = mod._pending_script_texts()
+    seen_gui_paths: set[Path] = set()
+    for path, text in sorted(pending_texts.items()):
+        if path.suffix.lower() == ".gui" and path.is_relative_to(interface):
+            seen_gui_paths.add(path)
+            if text is not None:
+                fragments.append(text)
     if interface.is_dir():
         for path in sorted(interface.rglob("*.gui")):
+            if path.resolve(strict=False) in seen_gui_paths or path in seen_gui_paths:
+                continue
             try:
                 fragments.append(read_text(path))
             except (OSError, ValueError):
@@ -739,7 +750,13 @@ def _known_localization_uses(mod: LivenessSource) -> set[str]:
     for decision in mod._decisions.values():
         result.update((decision.id, f"{decision.id}_desc"))
         if decision.custom_cost_text:
-            result.add(decision.custom_cost_text)
+            result.update(
+                (
+                    decision.custom_cost_text,
+                    f"{decision.custom_cost_text}_blocked",
+                    f"{decision.custom_cost_text}_tooltip",
+                )
+            )
     for category in mod._decision_categories.values():
         result.add(category.id)
     for character in mod._characters.values():

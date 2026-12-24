@@ -14,6 +14,7 @@ from .._disk_cache import NAMES_ON_DISK, PAIRS_ON_DISK, DiskAnalysis, string_map
 from ..characters import AdvisorRole
 from ..events import VALID_EVENT_TYPES
 from ..focus_layout import allow_branch_condition, block_allow_branch_condition
+from ..gui import gui_windows_in_text
 from ..ideas import idea_ids_in_text
 from ..parser import (
     iter_assignment_blocks,
@@ -126,6 +127,30 @@ def _sprite_names(text: str) -> frozenset[str]:
         if name is not None and name.startswith("GFX_"):
             names.add(name)
     return frozenset(names)
+
+
+def _all_sprite_names(text: str) -> frozenset[str]:
+    """The ``name`` of every sprite entry inside ``spriteTypes`` in a ``.gfx`` text."""
+
+    names: set[str] = set()
+    for container in parse(text).root.blocks("spriteTypes", fold=True):
+        for entry in container.assignments():
+            if entry.op != "=" or entry.block is None:
+                continue
+            name = entry.block.scalar("name", fold=True)
+            if name:
+                names.add(name.strip())
+    return frozenset(names)
+
+
+_GUI_WINDOWS_ON_DISK: DiskAnalysis[dict[str, frozenset[str]]] = DiskAnalysis(
+    "gui_windows",
+    lambda found: [[name, sorted(elements)] for name, elements in found.items()],
+    lambda data: {
+        str(name): frozenset(str(element) for element in elements)
+        for name, elements in data
+    },
+)
 
 
 def _name_pool_tags(text: str) -> frozenset[str]:
@@ -547,7 +572,7 @@ class CatalogsLayer(SourcesLayer):
         return pending
 
     def _render_dirty_files_best_effort(self) -> dict[Path, str | None]:
-        from ..bookmarks import patch_bookmark_dates_defines, serialize_bookmarks_file
+        from ..bookmarks import serialize_bookmarks_file
         from ..characters import serialize_characters_file
         from ..countries import (
             country_color_tags,
@@ -561,6 +586,7 @@ class CatalogsLayer(SourcesLayer):
         from ..dynamic_modifiers import serialize_dynamic_modifiers_file
         from ..events import serialize_events_file
         from ..focus import serialize_focus_file
+        from ..gui import serialize_gui_file
         from ..ideas import serialize_ideas_file
         from ..ideologies import load_ideologies_file, serialize_ideologies_file
         from ..layers import FolderView
@@ -857,21 +883,31 @@ class CatalogsLayer(SourcesLayer):
                 except Exception:
                     rendered[path] = None
 
-        if "bookmark_dates" in self._dirty and self._bookmark_date_defines is not None:
-            path, start_date, end_date = self._bookmark_date_defines
-            try:
-                rendered[path] = patch_bookmark_dates_defines(
-                    self._original_files.get(path, ""),
-                    start_date=start_date,
-                    end_date=end_date,
-                )
-            except Exception:
-                rendered[path] = None
+        if "defines" in self._dirty:
+            for path in sorted(self._dirty_define_files):
+                try:
+                    rendered[path] = self._render_define_file(path)
+                except Exception:
+                    rendered[path] = None
 
         if "focus" in self._dirty:
             for path, trees in self._group_focus_trees_by_file(dirty_only=True).items():
                 try:
                     rendered[path] = serialize_focus_file(trees, self._original_files.get(path, ""))
+                except Exception:
+                    rendered[path] = None
+
+        if "gui" in self._dirty:
+            for path in self._dirty_gui_files:
+                windows = [
+                    window for window in self._gui_windows.values() if window.path == path
+                ]
+                try:
+                    gui_text = serialize_gui_file(
+                        windows, original=self._original_files.get(path, "")
+                    )
+                    inherited = self._inherits_file(path.relative_to(self.mod_root))
+                    rendered[path] = gui_text if gui_text.strip() or inherited else None
                 except Exception:
                     rendered[path] = None
 
@@ -1024,6 +1060,108 @@ class CatalogsLayer(SourcesLayer):
             if path.suffix.lower() == ".gfx":
                 icons |= _sprite_names(decode_text(content))
         return icons
+
+    def _known_sprite_names(self) -> set[str]:
+        """Every sprite ``name`` declared in effective ``interface/**/*.gfx`` files.
+
+        Unlike ``_known_focus_icons()``, this also includes non-``GFX_`` UI
+        sprites (such as ``button_type_1`` or ``ToolTip``) and staged ``.gfx``
+        writes.
+        """
+
+        def build() -> set[str]:
+            sprites: set[str] = set()
+            for name, source in self.content_files("interface").items():
+                if not name.lower().endswith(".gfx"):
+                    continue
+                if self.mod_root / name in self._pending_asset_writes:
+                    continue
+                try:
+                    found = self._cached_result(
+                        "all_sprite_names", source, _all_sprite_names, NAMES_ON_DISK
+                    )
+                except (OSError, ValueError):
+                    continue
+                sprites |= found
+            for path, content in self._pending_asset_writes.items():
+                if path.suffix.lower() == ".gfx":
+                    sprites |= _all_sprite_names(decode_text(content))
+            return sprites
+
+        return set(self._run_cached("all_sprite_names", build))
+
+    def _known_gui_windows(self) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        """Map effective ``interface/**/*.gui`` window names to their element names.
+
+        Returns ``(window_elements, file_elements_by_window)`` where
+        ``window_elements[win]`` is the set of named controls inside ``win``,
+        and ``file_elements_by_window[win]`` is the union of all named controls
+        across sibling windows in the same ``.gui`` file (used when a
+        ``scripted_gui`` ``dynamic_lists`` entry picks its ``entry_container``
+        dynamically via scripted localisation).
+        """
+
+        def build() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+            by_file: dict[str, dict[str, set[str]]] = {}
+            pending = self._pending_script_texts()
+            mod_gui_relatives: set[str] = set()
+
+            for window in self._gui_windows.values():
+                if window.path is not None and window.path.is_relative_to(self.mod_root):
+                    rel = window.path.relative_to(self.mod_root).as_posix()
+                else:
+                    rel = f"interface/{window.name}.gui"
+                mod_gui_relatives.add(rel)
+                by_file.setdefault(rel, {}).setdefault(window.name, set()).update(
+                    window.element_names()
+                )
+
+            for path in self._dirty_gui_files:
+                if path.is_relative_to(self.mod_root):
+                    mod_gui_relatives.add(path.relative_to(self.mod_root).as_posix())
+            for path, text in pending.items():
+                if (
+                    path.is_relative_to(self.mod_root)
+                    and path.suffix.lower() == ".gui"
+                    and path.is_relative_to(self.mod_root / "interface")
+                ):
+                    rel = path.relative_to(self.mod_root).as_posix()
+                    if rel not in mod_gui_relatives and text is not None:
+                        mod_gui_relatives.add(rel)
+                        for wname, elems in gui_windows_in_text(text).items():
+                            by_file.setdefault(rel, {}).setdefault(wname, set()).update(elems)
+
+            for name, source in self.content_files("interface").items():
+                if not name.lower().endswith(".gui"):
+                    continue
+                rel = Path(name).as_posix()
+                if rel in mod_gui_relatives or self._in_mod_root(source):
+                    continue
+                try:
+                    found = self._cached_result(
+                        "gui_windows", source, gui_windows_in_text, _GUI_WINDOWS_ON_DISK
+                    )
+                except (OSError, ValueError):
+                    continue
+                for wname, elems in found.items():
+                    by_file.setdefault(rel, {}).setdefault(wname, set()).update(elems)
+
+            window_elements: dict[str, set[str]] = {}
+            file_elements_by_window: dict[str, set[str]] = {}
+            for windows_in_file in by_file.values():
+                all_in_file: set[str] = set()
+                for win_elems in windows_in_file.values():
+                    all_in_file |= win_elems
+                for wname, win_elems in windows_in_file.items():
+                    window_elements.setdefault(wname, set()).update(win_elems)
+                    file_elements_by_window.setdefault(wname, set()).update(all_in_file)
+            return window_elements, file_elements_by_window
+
+        windows, file_elems = self._run_cached("known_gui_windows", build)
+        return (
+            {name: set(elems) for name, elems in windows.items()},
+            {name: set(elems) for name, elems in file_elems.items()},
+        )
 
     def _known_sprite_textures(self) -> dict[str, str]:
         # Results of an earlier run are reused by exact file text. The texts

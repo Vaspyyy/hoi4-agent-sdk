@@ -9,14 +9,17 @@ import os
 import struct
 import tempfile
 from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, TypeAlias, runtime_checkable
 
 import numpy as np  # type: ignore[import-not-found]
 from PIL import Image  # type: ignore[import-not-found]
-from scipy.ndimage import binary_dilation  # type: ignore[import-untyped]
+from scipy.ndimage import sobel  # type: ignore[import-untyped]
 
+from ..progress import ProgressCallback as EventProgressCallback
+from ..progress import report_progress
 from .progress import CancelCallback, Progress, ProgressCallback, check_cancelled
 
 DEFAULT_MAP = """\
@@ -58,6 +61,93 @@ _WEATHER_PERIODS = (
 )
 
 _GENERATED_MANIFEST = Path("map/.hoi4-agent-sdk-generated.json")
+
+_VALID_ADJACENCY_KINDS = frozenset({"", "sea", "canal", "impassable", "lake", "river"})
+_WORLD_NORMAL_SLOPE_SCALE = 0.055
+_MAX_RAILWAY_LEVEL = 5
+_WATER_TYPES = frozenset({"ocean", "sea", "lake"})
+_OCEAN_TYPES = frozenset({"ocean", "sea"})
+_DEFAULT_RESOURCES = ("aluminium", "chromium", "oil", "rubber", "steel", "tungsten")
+
+
+@runtime_checkable
+class _RailwayLike(Protocol):
+    @property
+    def level(self) -> int: ...
+
+    @property
+    def provinces(self) -> Sequence[int]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class MapAdjacency:
+    """An explicit crossing, canal, or impassable border for ``map/adjacencies.csv``."""
+
+    from_province: int
+    to_province: int
+    kind: str = "sea"
+    through_province: int = -1
+    start_x: int = -1
+    start_y: int = -1
+    stop_x: int = -1
+    stop_y: int = -1
+    rule_name: str = ""
+    comment: str = ""
+
+    def __post_init__(self) -> None:
+        if self.from_province <= 0 or self.to_province <= 0:
+            raise ValueError(
+                "MapAdjacency from_province and to_province must be positive integers"
+            )
+        if self.from_province == self.to_province:
+            raise ValueError(
+                f"MapAdjacency cannot connect province {self.from_province} to itself"
+            )
+        normalised_kind = self.kind.strip().lower()
+        if normalised_kind not in _VALID_ADJACENCY_KINDS:
+            allowed = ", ".join(repr(item) for item in sorted(_VALID_ADJACENCY_KINDS))
+            raise ValueError(
+                f"Unsupported MapAdjacency kind {self.kind!r}; expected one of {allowed}"
+            )
+        object.__setattr__(self, "kind", normalised_kind)
+
+
+@dataclass(frozen=True, slots=True)
+class MapRailway:
+    """An authored railway line for ``map/railways.txt``."""
+
+    level: int
+    provinces: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        normalised = tuple(int(province) for province in self.provinces)
+        object.__setattr__(self, "provinces", normalised)
+        if not 1 <= self.level <= _MAX_RAILWAY_LEVEL:
+            raise ValueError(
+                f"MapRailway level must be between 1 and {_MAX_RAILWAY_LEVEL}, got {self.level}"
+            )
+        if len(normalised) < 2:
+            raise ValueError("MapRailway must include at least two provinces")
+        if any(province <= 0 for province in normalised):
+            raise ValueError("MapRailway province IDs must be positive integers")
+
+
+RailwaySpec: TypeAlias = (
+    MapRailway | _RailwayLike | tuple[int, Sequence[int]] | Sequence[int] | Mapping[str, Any]
+)
+WaterColormapInput: TypeAlias = Image.Image | Sequence[Image.Image] | Mapping[int, Image.Image]
+
+
+@dataclass(slots=True)
+class _ProvinceRaster:
+    """Decoded province-ID raster shared across adjacency, coast, and centroid passes."""
+
+    width: int
+    height: int
+    ids: np.ndarray
+    dense: np.ndarray
+    sorted_ids: np.ndarray
+    unmatched_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,72 +240,373 @@ def _packed_pixels(image: Image.Image) -> np.ndarray:
     return (array[..., 0] << 16) | (array[..., 1] << 8) | array[..., 2]
 
 
-def _packed_color(item: dict[str, Any]) -> int:
+def _packed_color(item: Mapping[str, Any]) -> int:
     return int(item["R"]) << 16 | int(item["G"]) << 8 | int(item["B"])
 
 
-def _province_id_array(
-    province_data: list[dict[str, Any]], province_image: Image.Image
-) -> tuple[np.ndarray, np.ndarray]:
+def _decode_province_raster(
+    province_data: Sequence[Mapping[str, Any]], province_image: Image.Image
+) -> _ProvinceRaster:
     pixels = _packed_pixels(province_image)
-    color_to_id = {_packed_color(item): int(item["province_id"]) for item in province_data}
-    water_ids = {
-        int(item["province_id"])
-        for item in province_data
-        if item.get("province_type") in {"ocean", "sea", "lake"}
+    height, width = int(pixels.shape[0]), int(pixels.shape[1])
+    color_to_id = {
+        _packed_color(item): _integer_id(item["province_id"]) for item in province_data
     }
-    unique, inverse = np.unique(pixels.ravel(), return_inverse=True)
-    id_lookup = np.array([color_to_id.get(int(value), -1) for value in unique], dtype=np.int64)
-    ids = id_lookup[inverse].reshape(pixels.shape)
-    return ids, np.isin(ids, list(water_ids))
+    if not color_to_id:
+        empty = np.full((height, width), -1, dtype=np.int32)
+        return _ProvinceRaster(
+            width=width,
+            height=height,
+            ids=empty,
+            dense=empty,
+            sorted_ids=np.empty(0, dtype=np.int64),
+            unmatched_count=int(pixels.size),
+        )
+    colors_arr = np.fromiter(color_to_id.keys(), dtype=np.uint32, count=len(color_to_id))
+    ids_arr = np.fromiter(color_to_id.values(), dtype=np.int64, count=len(color_to_id))
+    order = np.argsort(colors_arr)
+    sorted_colors = colors_arr[order]
+    sorted_ids = ids_arr[order]
+
+    flat = pixels.ravel()
+    positions = np.searchsorted(sorted_colors, flat)
+    clipped = np.minimum(positions, len(sorted_colors) - 1)
+    matched = sorted_colors[clipped] == flat
+    unmatched_count = int(flat.size - int(np.count_nonzero(matched)))
+    dense = np.where(matched, clipped.astype(np.int32), -1).reshape(height, width)
+    ids = np.where(matched, sorted_ids[clipped], -1).reshape(height, width)
+    return _ProvinceRaster(
+        width=width,
+        height=height,
+        ids=ids,
+        dense=dense,
+        sorted_ids=sorted_ids,
+        unmatched_count=unmatched_count,
+    )
+
+
+def _province_id_array(
+    province_data: Sequence[Mapping[str, Any]], province_image: Image.Image
+) -> tuple[np.ndarray, np.ndarray]:
+    raster = _decode_province_raster(province_data, province_image)
+    water_ids = {
+        _integer_id(item["province_id"])
+        for item in province_data
+        if item.get("province_type") in _WATER_TYPES
+    }
+    return raster.ids, np.isin(raster.ids, list(water_ids))
+
+
+def _edges_from_ids(ids: np.ndarray, *, wrap_east_west: bool = True) -> set[tuple[int, int]]:
+    pairs: list[tuple[np.ndarray, np.ndarray]] = [
+        (ids[:, :-1], ids[:, 1:]),
+        (ids[:-1, :], ids[1:, :]),
+    ]
+    if wrap_east_west and ids.shape[1] >= 2:
+        pairs.append((ids[:, :1], ids[:, -1:]))
+
+    max_id = int(ids.max()) if ids.size else -1
+    use_packed_keys = max_id < (1 << 31)
+    packed_parts: list[np.ndarray] = []
+    fallback_edges: set[tuple[int, int]] = set()
+    for left, right in pairs:
+        mask = (left != right) & (left >= 0) & (right >= 0)
+        if not bool(np.any(mask)):
+            continue
+        a = left[mask]
+        b = right[mask]
+        lo = np.minimum(a, b)
+        hi = np.maximum(a, b)
+        if use_packed_keys:
+            packed_parts.append((lo.astype(np.int64) << 32) | hi.astype(np.int64))
+        else:
+            stacked = np.stack((lo, hi), axis=1)
+            for first, second in np.unique(stacked, axis=0):
+                fallback_edges.add((int(first), int(second)))
+    if not use_packed_keys:
+        return fallback_edges
+    if not packed_parts:
+        return set()
+    unique_keys = np.unique(np.concatenate(packed_parts))
+    lo_values = (unique_keys >> 32).tolist()
+    hi_values = (unique_keys & 0xFFFFFFFF).tolist()
+    return set(zip(lo_values, hi_values, strict=True))
 
 
 def compute_adjacencies(
-    province_data: list[dict[str, Any]], province_image: Image.Image
+    province_data: list[dict[str, Any]],
+    province_image: Image.Image,
+    *,
+    wrap_east_west: bool = True,
 ) -> set[tuple[int, int]]:
-    """Find orthogonal province neighbors, including HOI4's east-west wrap."""
-    ids, _ = _province_id_array(province_data, province_image)
-    result: set[tuple[int, int]] = set()
-    horizontal = (ids[:, :-1] != ids[:, 1:]) & (ids[:, :-1] >= 0) & (ids[:, 1:] >= 0)
-    for y, x in zip(*np.where(horizontal), strict=True):
-        a, b = int(ids[y, x]), int(ids[y, x + 1])
-        result.add((min(a, b), max(a, b)))
-    vertical = (ids[:-1] != ids[1:]) & (ids[:-1] >= 0) & (ids[1:] >= 0)
-    for y, x in zip(*np.where(vertical), strict=True):
-        a, b = int(ids[y, x]), int(ids[y + 1, x])
-        result.add((min(a, b), max(a, b)))
-    for a, b in zip(ids[:, :1].ravel(), ids[:, -1:].ravel(), strict=True):
-        if a >= 0 and b >= 0 and a != b:
-            result.add((int(min(a, b)), int(max(a, b))))
-    return result
+    """Find orthogonal province neighbors, including optional HOI4 east-west wrap."""
+    raster = _decode_province_raster(province_data, province_image)
+    return _edges_from_ids(raster.ids, wrap_east_west=wrap_east_west)
+
+
+def _coastal_from_edges(
+    province_data: Sequence[Mapping[str, Any]],
+    edges: set[tuple[int, int]],
+) -> set[int]:
+    water_ids = {
+        _integer_id(item["province_id"])
+        for item in province_data
+        if item.get("province_type") in _WATER_TYPES
+    }
+    ocean_ids = {
+        _integer_id(item["province_id"])
+        for item in province_data
+        if item.get("province_type") in _OCEAN_TYPES
+    }
+    coastal: set[int] = set()
+    for first, second in edges:
+        if first in ocean_ids and second not in water_ids:
+            coastal.add(second)
+        elif second in ocean_ids and first not in water_ids:
+            coastal.add(first)
+    return coastal
 
 
 def compute_coastal_provinces(
-    province_data: list[dict[str, Any]], province_image: Image.Image
+    province_data: list[dict[str, Any]],
+    province_image: Image.Image,
+    *,
+    wrap_east_west: bool = True,
 ) -> set[int]:
-    """Find land touching ocean orthogonally, with east-west wrapping only."""
-    ids, water = _province_id_array(province_data, province_image)
-    lake_ids = {
-        int(item["province_id"]) for item in province_data if item.get("province_type") == "lake"
-    }
-    ocean_ids = {
-        int(item["province_id"])
-        for item in province_data
-        if item.get("province_type") in {"ocean", "sea"}
-    }
-    ocean = np.isin(ids, list(ocean_ids))
-    ocean_contact = binary_dilation(ocean)
-    ocean_contact[:, :1] |= ocean[:, -1:]
-    ocean_contact[:, -1:] |= ocean[:, :1]
-    candidates = ocean_contact & ~water & (ids >= 0)
-    return {int(value) for value in np.unique(ids[candidates]) if value not in lake_ids}
+    """Find land touching ocean orthogonally, with optional east-west wrapping."""
+    raster = _decode_province_raster(province_data, province_image)
+    edges = _edges_from_ids(raster.ids, wrap_east_west=wrap_east_west)
+    return _coastal_from_edges(province_data, edges)
+
+
+def _centroids_from_raster(
+    raster: _ProvinceRaster, *, hoi4_coords: bool = True
+) -> dict[int, tuple[float, float]]:
+    num_provinces = len(raster.sorted_ids)
+    if num_provinces == 0 or raster.height == 0 or raster.width == 0:
+        return {}
+
+    dense_flat = raster.dense.ravel()
+    valid_mask = dense_flat >= 0
+    if not bool(np.any(valid_mask)):
+        return {}
+
+    valid_dense = dense_flat[valid_mask]
+    valid_indices = np.flatnonzero(valid_mask)
+    rows = (valid_indices // raster.width).astype(np.float64)
+    cols = (valid_indices % raster.width).astype(np.float64)
+
+    counts = np.bincount(valid_dense, minlength=num_provinces)
+    sum_row = np.bincount(valid_dense, weights=rows, minlength=num_provinces)
+    sum_col = np.bincount(valid_dense, weights=cols, minlength=num_provinces)
+
+    present = np.flatnonzero(counts > 0)
+    mean_row = np.zeros(num_provinces, dtype=np.float64)
+    mean_col = np.zeros(num_provinces, dtype=np.float64)
+    mean_row[present] = sum_row[present] / counts[present]
+    mean_col[present] = sum_col[present] / counts[present]
+
+    # Pixel (row, col) spans [col, col + 1) x [row, row + 1); HOI4 measures z
+    # from the southern edge so ProvinceGrid.province_at(x, z) maps back to
+    # row = height - 1 - floor(z), col = floor(x).
+    cand_x = mean_col[present] + 0.5
+    cand_z = raster.height - (mean_row[present] + 0.5)
+    check_col = np.clip(np.floor(cand_x).astype(np.int64), 0, raster.width - 1)
+    check_row = np.clip(
+        raster.height - 1 - np.floor(cand_z).astype(np.int64), 0, raster.height - 1
+    )
+    inside = raster.dense[check_row, check_col] == present
+
+    out_x = cand_x.copy()
+    out_row_center = mean_row[present] + 0.5
+
+    # Snap concave or multi-part provinces whose mean fell outside their mask
+    # to the interior pixel closest to the arithmetic centroid.
+    if not bool(np.all(inside)):
+        outside_positions = np.flatnonzero(~inside)
+        bad_dense_ids = present[outside_positions]
+        bad_lookup = np.zeros(num_provinces, dtype=bool)
+        bad_lookup[bad_dense_ids] = True
+        bad_pixel_mask = bad_lookup[valid_dense]
+        bad_pixel_dense = valid_dense[bad_pixel_mask]
+        bad_pixel_rows = rows[bad_pixel_mask]
+        bad_pixel_cols = cols[bad_pixel_mask]
+
+        order = np.argsort(bad_pixel_dense, kind="mergesort")
+        sorted_bad_dense = bad_pixel_dense[order]
+        sorted_bad_rows = bad_pixel_rows[order]
+        sorted_bad_cols = bad_pixel_cols[order]
+        unique_bad, start_offsets = np.unique(sorted_bad_dense, return_index=True)
+        end_offsets = np.append(start_offsets[1:], len(sorted_bad_dense))
+        pos_by_dense = {int(k): int(pos) for pos, k in zip(outside_positions, bad_dense_ids, strict=True)}
+
+        for dense_id, start, end in zip(unique_bad, start_offsets, end_offsets, strict=True):
+            dense_int = int(dense_id)
+            p_rows = sorted_bad_rows[start:end]
+            p_cols = sorted_bad_cols[start:end]
+            dist_sq = (p_cols - mean_col[dense_int]) ** 2 + (p_rows - mean_row[dense_int]) ** 2
+            best = int(np.argmin(dist_sq))
+            slot = pos_by_dense[dense_int]
+            out_x[slot] = float(p_cols[best]) + 0.5
+            out_row_center[slot] = float(p_rows[best]) + 0.5
+
+    result: dict[int, tuple[float, float]] = {}
+    for slot, dense_id in enumerate(present.tolist()):
+        province_id = int(raster.sorted_ids[dense_id])
+        x_val = float(out_x[slot])
+        y_val = (
+            float(raster.height) - float(out_row_center[slot])
+            if hoi4_coords
+            else float(out_row_center[slot])
+        )
+        result[province_id] = (x_val, y_val)
+    return result
+
+
+def compute_province_centroids(
+    province_data: Sequence[Mapping[str, Any]],
+    province_image: Image.Image,
+    *,
+    hoi4_coords: bool = True,
+) -> dict[int, tuple[float, float]]:
+    """Compute guaranteed-interior pixel centroids for every province on ``province_image``.
+
+    When ``hoi4_coords`` is ``True`` (the default), coordinates use HOI4's
+    bottom-left origin ``(x, z)`` matching :class:`hoi4.map_topology.ProvinceGrid`.
+    When ``False``, coordinates use top-left image pixel centers ``(x, y)``.
+    """
+    raster = _decode_province_raster(province_data, province_image)
+    return _centroids_from_raster(raster, hoi4_coords=hoi4_coords)
+
+
+def export_positions_txt(
+    province_data: Sequence[Mapping[str, Any]],
+    province_image: Image.Image,
+    path: str | Path,
+    *,
+    centroids: Mapping[int, tuple[float, float]] | None = None,
+) -> dict[int, tuple[float, float]]:
+    """Write HOI4 ``map/positions.txt`` entries from valid province centroids.
+
+    Returns the ``{province_id: (x, z)}`` centroid mapping written to ``path``.
+    """
+    resolved = (
+        {int(pid): (float(xy[0]), float(xy[1])) for pid, xy in centroids.items()}
+        if centroids is not None
+        else compute_province_centroids(province_data, province_image, hoi4_coords=True)
+    )
+    blocks: list[str] = []
+    for province_id in sorted(resolved):
+        x, z = resolved[province_id]
+        pair = f"{x:.3f} {z:.3f}"
+        coords = " ".join(pair for _ in range(7))
+        blocks.append(
+            f"{province_id} = {{\n"
+            "\tposition = {\n"
+            f"\t\t{coords}\n"
+            "\t}\n"
+            "\trotation = {\n"
+            "\t\t0.000 0.000 0.000 0.000 0.000 0.000 0.000\n"
+            "\t}\n"
+            "\theight = {\n"
+            "\t\t0.000 0.000 0.000 0.000 0.000 0.000 0.000\n"
+            "\t}\n"
+            "}\n"
+        )
+    _write(path, "".join(blocks))
+    return resolved
+
+
+def _normalise_continents(continents: Sequence[str] | None) -> tuple[str, ...]:
+    if continents is None:
+        return ("continent_1",)
+    names = tuple(str(name).strip() for name in continents)
+    if not names:
+        raise ValueError("continents must contain at least one continent name")
+    seen: set[str] = set()
+    for name in names:
+        if not name or any(ch.isspace() or ch in '{}"=;' for ch in name):
+            raise ValueError(f"Invalid HOI4 continent identifier: {name!r}")
+        if name in seen:
+            raise ValueError(f"Duplicate continent name: {name!r}")
+        seen.add(name)
+    return names
+
+
+def export_continent_txt(continents: Sequence[str], path: str | Path) -> None:
+    """Write ``map/continent.txt`` for the supplied ordered continent names.
+
+    Raises:
+        ValueError: If ``continents`` is empty or contains invalid/duplicate names.
+    """
+    names = _normalise_continents(continents)
+    if len(names) == 1:
+        content = f"continents = {{ {names[0]} }}\n"
+    else:
+        body = "".join(f"\t{name}\n" for name in names)
+        content = f"continents = {{\n{body}}}\n"
+    _write(path, content)
+
+
+def _resolve_continent_index(
+    province_id: int,
+    province_type: str,
+    item: Mapping[str, Any],
+    continent_lookup: Mapping[str, int] | None,
+    continent_count: int | None,
+    province_continents: Mapping[int, int | str] | None,
+) -> int:
+    raw: object = None
+    if province_continents is not None and province_id in province_continents:
+        raw = province_continents[province_id]
+    elif item.get("continent") is not None:
+        raw = item["continent"]
+
+    if raw is None:
+        return 0 if province_type in _WATER_TYPES else 1
+    if isinstance(raw, bool):
+        raise ValueError(f"Continent for province {province_id} cannot be a boolean: {raw!r}")
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValueError(
+                f"Continent index for province {province_id} must be non-negative, got {raw}"
+            )
+        if continent_count is not None and raw > continent_count:
+            raise ValueError(
+                f"Continent index {raw} for province {province_id} exceeds "
+                f"defined continent count ({continent_count})"
+            )
+        return raw
+    if isinstance(raw, str):
+        key = raw.strip()
+        if continent_lookup is None or key not in continent_lookup:
+            raise ValueError(
+                f"Unknown continent name {raw!r} for province {province_id}"
+            )
+        return continent_lookup[key]
+    raise ValueError(f"Unsupported continent value for province {province_id}: {raw!r}")
 
 
 def export_definition_csv(
     province_data: list[dict[str, Any]],
     path: str | Path,
     coastal: set[int] | None = None,
+    *,
+    continents: Sequence[str] | None = None,
+    province_continents: Mapping[int, int | str] | None = None,
 ) -> None:
+    """Write ``map/definition.csv`` with optional custom continent indices.
+
+    Raises:
+        ValueError: If a province references an invalid or unknown continent.
+    """
+    continent_lookup: dict[str, int] | None = None
+    continent_count: int | None = None
+    if continents is not None:
+        names = _normalise_continents(continents)
+        continent_lookup = {name: index + 1 for index, name in enumerate(names)}
+        continent_count = len(names)
+
     output = io.StringIO(newline="")
     writer = csv.writer(output, delimiter=";", lineterminator="\n")
     writer.writerow([0, 0, 0, 0, "land", "false", "unknown", 0])
@@ -226,6 +617,14 @@ def export_definition_csv(
         default_terrain = {"land": "plains", "ocean": "ocean", "sea": "ocean", "lake": "lakes"}
         terrain = item.get("province_terrain", default_terrain.get(province_type, "plains"))
         province_id = int(item["province_id"])
+        continent_index = _resolve_continent_index(
+            province_id,
+            province_type,
+            item,
+            continent_lookup,
+            continent_count,
+            province_continents,
+        )
         writer.writerow(
             [
                 province_id,
@@ -235,9 +634,53 @@ def export_definition_csv(
                 hoi4_type,
                 "true" if province_id in coastal else "false",
                 terrain,
-                0 if province_type in {"ocean", "sea", "lake"} else 1,
+                continent_index,
             ]
         )
+    _write(path, output.getvalue())
+
+
+def export_adjacencies_csv(
+    custom_adjacencies: Sequence[MapAdjacency],
+    path: str | Path,
+    *,
+    include_terminator: bool | None = None,
+) -> None:
+    """Write ``map/adjacencies.csv`` with optional custom strait/canal/impassable rows."""
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, delimiter=";", lineterminator="\n")
+    writer.writerow(
+        [
+            "From",
+            "To",
+            "Type",
+            "Through",
+            "start_x",
+            "start_y",
+            "stop_x",
+            "stop_y",
+            "adjacency_rule_name",
+            "Comment",
+        ]
+    )
+    for adj in custom_adjacencies:
+        writer.writerow(
+            [
+                adj.from_province,
+                adj.to_province,
+                adj.kind,
+                adj.through_province,
+                adj.start_x,
+                adj.start_y,
+                adj.stop_x,
+                adj.stop_y,
+                adj.rule_name,
+                adj.comment,
+            ]
+        )
+    emit_terminator = bool(custom_adjacencies) if include_terminator is None else include_terminator
+    if emit_terminator:
+        writer.writerow([-1, -1, "", -1, -1, -1, -1, -1, -1, ""])
     _write(path, output.getvalue())
 
 
@@ -267,13 +710,68 @@ def _palette_from_install(hoi4_install: str | Path | None, filename: str) -> lis
         return list(image.getpalette() or _default_palette())[:768]
 
 
-def _save_indexed_bmp(
-    path: Path, size: tuple[int, int], fill_index: int, palette: list[int]
+def _pad_palette(palette: Sequence[int] | None, fallback: list[int]) -> list[int]:
+    if not palette:
+        return list(fallback[:768])
+    values = list(palette[:768])
+    if len(values) < 768:
+        values.extend(fallback[len(values) : 768])
+    return values
+
+
+def _save_indexed_image_bmp(
+    path: Path,
+    image: Image.Image,
+    fallback_palette: list[int],
+    *,
+    grayscale: bool = False,
 ) -> None:
+    """Write an 8-bit indexed or grayscale BMP compliant with HOI4's loader."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    image = Image.new("P", size, fill_index)
-    image.putpalette(palette)
-    image.save(path, format="BMP")
+    if grayscale:
+        if image.mode in {"I;16", "I;16L", "I;16B"}:
+            arr8 = np.clip(
+                np.rint(np.asarray(image, dtype=np.float32) / 256.0), 0.0, 255.0
+            ).astype(np.uint8)
+        elif image.mode == "F":
+            arr8 = np.clip(np.rint(np.asarray(image, dtype=np.float32)), 0.0, 255.0).astype(
+                np.uint8
+            )
+        else:
+            arr8 = np.asarray(image.convert("L"), dtype=np.uint8)
+        indexed = Image.fromarray(arr8, mode="P")
+        indexed.putpalette(_pad_palette(fallback_palette, _default_palette()))
+    elif image.mode == "P":
+        indexed = image.copy()
+        indexed.putpalette(_pad_palette(image.getpalette(), fallback_palette))
+    elif image.mode == "L":
+        indexed = Image.fromarray(np.asarray(image, dtype=np.uint8), mode="P")
+        indexed.putpalette(_pad_palette(fallback_palette, _default_palette()))
+    else:
+        rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        palette = _pad_palette(fallback_palette, _default_palette())
+        pal_rgb = np.asarray(palette, dtype=np.float32).reshape(256, 3)
+        packed = (
+            (rgb[..., 0].astype(np.uint32) << 16)
+            | (rgb[..., 1].astype(np.uint32) << 8)
+            | rgb[..., 2].astype(np.uint32)
+        )
+        unique_colors, inverse = np.unique(packed.ravel(), return_inverse=True)
+        unique_rgb = np.stack(
+            (
+                (unique_colors >> 16) & 0xFF,
+                (unique_colors >> 8) & 0xFF,
+                unique_colors & 0xFF,
+            ),
+            axis=1,
+        ).astype(np.float32)
+        diffs = unique_rgb[:, None, :] - pal_rgb[None, :, :]
+        nearest = np.argmin(np.sum(diffs * diffs, axis=2), axis=1).astype(np.uint8)
+        indices = nearest[inverse].reshape(rgb.shape[:2])
+        indexed = Image.fromarray(indices, mode="P")
+        indexed.putpalette(palette)
+
+    indexed.save(path, format="BMP")
     with path.open("r+b") as handle:
         handle.seek(46)
         handle.write(struct.pack("<I", 0))
@@ -281,38 +779,165 @@ def _save_indexed_bmp(
         handle.write(struct.pack("<I", 0))
 
 
+def _save_indexed_bmp(
+    path: Path, size: tuple[int, int], fill_index: int, palette: list[int]
+) -> None:
+    image = Image.new("P", size, fill_index)
+    image.putpalette(palette)
+    _save_indexed_image_bmp(path, image, palette)
+
+
+def compute_world_normal(
+    heightmap_image: Image.Image,
+    *,
+    strength: float = 1.0,
+    target_size: tuple[int, int] | None = None,
+) -> Image.Image:
+    """Compute a HOI4 RGB normal map from a heightmap using Sobel gradients.
+
+    HOI4's ``world_normal.bmp`` is half the width and height of ``heightmap.bmp``
+    and encodes unit surface normals ``(nx, ny, nz)`` where flat terrain is
+    ``(128, 128, 255)``, east-rising terrain tilts R below 128, and south-rising
+    terrain tilts G above 128.
+
+    Raises:
+        ValueError: If ``strength`` is negative or ``target_size`` is non-positive.
+    """
+    if strength < 0:
+        raise ValueError(f"normal strength must be non-negative, got {strength}")
+    if target_size is None:
+        size = (max(1, heightmap_image.width // 2), max(1, heightmap_image.height // 2))
+    else:
+        size = (int(target_size[0]), int(target_size[1]))
+        if size[0] <= 0 or size[1] <= 0:
+            raise ValueError(f"target_size dimensions must be positive, got {size}")
+
+    if heightmap_image.mode in {"I;16", "I;16L", "I;16B"}:
+        height_arr = np.asarray(heightmap_image, dtype=np.float32) / 256.0
+        gray = Image.fromarray(np.clip(height_arr, 0.0, 255.0), mode="F")
+    elif heightmap_image.mode == "F":
+        gray = heightmap_image
+    else:
+        gray = heightmap_image.convert("L")
+
+    if gray.size != size:
+        gray = gray.resize(size, Image.Resampling.BILINEAR)
+
+    elevation = np.asarray(gray, dtype=np.float32)
+    gx = sobel(elevation, axis=1, mode="nearest") / 8.0
+    gy = sobel(elevation, axis=0, mode="nearest") / 8.0
+
+    scale = float(_WORLD_NORMAL_SLOPE_SCALE * strength)
+    dx = -gx * scale
+    dy = gy * scale
+    dz = np.ones_like(elevation, dtype=np.float32)
+    inv_norm = 1.0 / np.sqrt(dx * dx + dy * dy + dz * dz)
+
+    nx = dx * inv_norm
+    ny = dy * inv_norm
+    nz = dz * inv_norm
+
+    red = np.clip(np.rint(128.0 + 127.0 * nx), 0.0, 255.0).astype(np.uint8)
+    green = np.clip(np.rint(128.0 + 127.0 * ny), 0.0, 255.0).astype(np.uint8)
+    blue = np.clip(np.rint(128.0 + 127.0 * nz), 0.0, 255.0).astype(np.uint8)
+    rgb = np.stack((red, green, blue), axis=2)
+    return Image.fromarray(rgb, mode="RGB")
+
+
+def export_map_bitmaps(
+    size: tuple[int, int],
+    map_dir: str | Path,
+    hoi4_install: str | Path | None = None,
+    *,
+    heightmap_image: Image.Image | None = None,
+    rivers_image: Image.Image | None = None,
+    terrain_bmp_image: Image.Image | None = None,
+    cities_image: Image.Image | None = None,
+    trees_image: Image.Image | None = None,
+    world_normal_image: Image.Image | None = None,
+    normal_strength: float = 1.0,
+) -> None:
+    """Export HOI4 map BMP layers, falling back to flat placeholders where omitted.
+
+    When ``heightmap_image`` is supplied and ``world_normal_image`` is omitted,
+    ``world_normal.bmp`` is automatically derived via :func:`compute_world_normal`.
+
+    Raises:
+        ValueError: If a full-resolution bitmap does not match ``size``.
+    """
+    for image, label in (
+        (heightmap_image, "heightmap_image"),
+        (rivers_image, "rivers_image"),
+        (terrain_bmp_image, "terrain_bmp_image"),
+        (cities_image, "cities_image"),
+    ):
+        if image is not None and image.size != size:
+            raise ValueError(
+                f"{label} dimensions {image.size} must match province map size {size}"
+            )
+
+    target = Path(map_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    terrain_palette = _palette_from_install(hoi4_install, "terrain.bmp")
+    rivers_palette = _palette_from_install(hoi4_install, "rivers.bmp")
+    height_palette = _palette_from_install(hoi4_install, "heightmap.bmp")
+    trees_palette = _palette_from_install(hoi4_install, "trees.bmp")
+    cities_palette = (
+        _palette_from_install(hoi4_install, "cities.bmp")
+        if hoi4_install is not None and (Path(hoi4_install) / "map" / "cities.bmp").is_file()
+        else terrain_palette
+    )
+
+    if terrain_bmp_image is not None:
+        _save_indexed_image_bmp(target / "terrain.bmp", terrain_bmp_image, terrain_palette)
+    else:
+        _save_indexed_bmp(target / "terrain.bmp", size, 0, terrain_palette)
+
+    if rivers_image is not None:
+        _save_indexed_image_bmp(target / "rivers.bmp", rivers_image, rivers_palette)
+    else:
+        _save_indexed_bmp(target / "rivers.bmp", size, 255, rivers_palette)
+
+    if heightmap_image is not None:
+        _save_indexed_image_bmp(
+            target / "heightmap.bmp", heightmap_image, height_palette, grayscale=True
+        )
+    else:
+        _save_indexed_bmp(target / "heightmap.bmp", size, 128, height_palette)
+
+    if trees_image is not None:
+        _save_indexed_image_bmp(target / "trees.bmp", trees_image, trees_palette)
+    else:
+        tree_size = (max(1, round(size[0] * 0.3)), max(1, round(size[1] * 0.3)))
+        _save_indexed_bmp(target / "trees.bmp", tree_size, 0, trees_palette)
+
+    if cities_image is not None:
+        _save_indexed_image_bmp(target / "cities.bmp", cities_image, cities_palette)
+    else:
+        _save_indexed_bmp(target / "cities.bmp", size, 0, cities_palette)
+
+    normal_size = (max(1, size[0] // 2), max(1, size[1] // 2))
+    if world_normal_image is not None:
+        world_normal_image.convert("RGB").save(target / "world_normal.bmp", format="BMP")
+    elif heightmap_image is not None:
+        compute_world_normal(
+            heightmap_image, strength=normal_strength, target_size=normal_size
+        ).save(target / "world_normal.bmp", format="BMP")
+    else:
+        Image.new("RGB", normal_size, (128, 128, 255)).save(
+            target / "world_normal.bmp", format="BMP"
+        )
+
+
 def export_flat_map_bitmaps(
     size: tuple[int, int], map_dir: str | Path, hoi4_install: str | Path | None = None
 ) -> None:
-    target = Path(map_dir)
-    terrain_palette = _palette_from_install(hoi4_install, "terrain.bmp")
-    _save_indexed_bmp(target / "terrain.bmp", size, 0, terrain_palette)
-    _save_indexed_bmp(
-        target / "rivers.bmp", size, 255, _palette_from_install(hoi4_install, "rivers.bmp")
-    )
-    _save_indexed_bmp(
-        target / "heightmap.bmp",
-        size,
-        128,
-        _palette_from_install(hoi4_install, "heightmap.bmp"),
-    )
-    tree_size = (max(1, round(size[0] * 0.3)), max(1, round(size[1] * 0.3)))
-    _save_indexed_bmp(
-        target / "trees.bmp", tree_size, 0, _palette_from_install(hoi4_install, "trees.bmp")
-    )
-    _save_indexed_bmp(target / "cities.bmp", size, 0, terrain_palette)
-    Image.new("RGB", (max(1, size[0] // 2), max(1, size[1] // 2)), (128, 128, 255)).save(
-        target / "world_normal.bmp", format="BMP"
-    )
+    """Export flat placeholder BMP layers for all HOI4 map rasters."""
+    export_map_bitmaps(size, map_dir, hoi4_install)
 
 
-def _write_flat_dds(
-    path: Path,
-    width: int,
-    height: int,
-    color: tuple[int, int, int, int],
-) -> None:
-    header = struct.pack(
+def _dds_rgba_header(width: int, height: int) -> bytes:
+    return struct.pack(
         "<4s I I I I I I I 44x I I I I I I I I I I I I I",
         b"DDS ",
         124,
@@ -336,8 +961,105 @@ def _write_flat_dds(
         0,
         0,
     )
+
+
+def _write_flat_dds(
+    path: Path,
+    width: int,
+    height: int,
+    color: tuple[int, int, int, int],
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(header + bytes(color) * width * height)
+    path.write_bytes(_dds_rgba_header(width, height) + bytes(color) * width * height)
+
+
+def _write_image_dds(path: Path, image: Image.Image) -> None:
+    rgba = image.convert("RGBA")
+    width, height = rgba.size
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(_dds_rgba_header(width, height) + rgba.tobytes())
+
+
+def _resolve_water_colormaps(
+    colormap_water_images: WaterColormapInput | None,
+) -> dict[int, Image.Image]:
+    if colormap_water_images is None:
+        return {}
+    if isinstance(colormap_water_images, Image.Image):
+        base = colormap_water_images
+        return {
+            0: base,
+            1: base.resize(
+                (max(1, base.width // 2), max(1, base.height // 2)), Image.Resampling.BILINEAR
+            ),
+            2: base.resize(
+                (max(1, base.width // 4), max(1, base.height // 4)), Image.Resampling.BILINEAR
+            ),
+        }
+    if isinstance(colormap_water_images, Mapping):
+        invalid = [key for key in colormap_water_images if key not in {0, 1, 2}]
+        if invalid:
+            raise ValueError(
+                f"colormap_water_images mapping keys must be in {{0, 1, 2}}, got {invalid}"
+            )
+        resolved = {int(key): value for key, value in colormap_water_images.items()}
+        if 0 in resolved:
+            base = resolved[0]
+            for level, factor in ((1, 2), (2, 4)):
+                if level not in resolved:
+                    resolved[level] = base.resize(
+                        (max(1, base.width // factor), max(1, base.height // factor)),
+                        Image.Resampling.BILINEAR,
+                    )
+        return resolved
+
+    items = list(colormap_water_images)
+    if not items:
+        return {}
+    if len(items) > 3:
+        raise ValueError(
+            f"colormap_water_images accepts at most 3 mip levels (0, 1, 2), got {len(items)}"
+        )
+    resolved = dict(enumerate(items))
+    if 1 not in resolved:
+        base = resolved[0]
+        resolved[1] = base.resize(
+            (max(1, base.width // 2), max(1, base.height // 2)), Image.Resampling.BILINEAR
+        )
+    if 2 not in resolved:
+        prev = resolved[1]
+        resolved[2] = prev.resize(
+            (max(1, prev.width // 2), max(1, prev.height // 2)), Image.Resampling.BILINEAR
+        )
+    return resolved
+
+
+def _export_terrain_colormaps(
+    terrain_dir: Path,
+    size: tuple[int, int],
+    *,
+    colormap_rgb_image: Image.Image | None = None,
+    colormap_water_images: WaterColormapInput | None = None,
+) -> None:
+    width, height = size
+    rgb_target = terrain_dir / "colormap_rgb_cityemissivemask_a.dds"
+    if colormap_rgb_image is not None:
+        _write_image_dds(rgb_target, colormap_rgb_image)
+    else:
+        _write_flat_dds(rgb_target, width, height, (127, 140, 80, 255))
+
+    water_by_level = _resolve_water_colormaps(colormap_water_images)
+    for level, factor in enumerate((1, 2, 4)):
+        target = terrain_dir / f"colormap_water_{level}.dds"
+        if level in water_by_level:
+            _write_image_dds(target, water_by_level[level])
+        else:
+            _write_flat_dds(
+                target,
+                max(1, width // factor),
+                max(1, height // factor),
+                (30, 50, 120, 255),
+            )
 
 
 def export_strategic_regions(
@@ -455,18 +1177,44 @@ def export_states(
         (0, "wasteland"),
     )
     for territory in territory_data:
-        if territory.get("territory_type", "land") in {"ocean", "sea", "lake"}:
+        if territory.get("territory_type", "land") in _WATER_TYPES:
             continue
         territory_id = int(territory["territory_id"])
         provinces = [int(value) for value in territory.get("province_ids", [])]
-        category = next(name for threshold, name in categories if len(provinces) >= threshold)
+        raw_category = territory.get("state_category") or territory.get("category")
+        category = (
+            str(raw_category)
+            if raw_category
+            else next(name for threshold, name in categories if len(provinces) >= threshold)
+        )
+        raw_manpower = territory.get("manpower")
+        manpower = int(raw_manpower) if raw_manpower is not None else len(provinces) * 25000
         province_list = " ".join(str(value) for value in sorted(provinces))
         history: list[str] = []
-        center = _territory_center_province(territory, water_ids)
-        if center is not None:
-            history.append(f"\t\tvictory_points = {{ {center} 1 }}")
+        owner = territory.get("owner")
+        if owner:
+            history.append(f"\t\towner = {owner}")
+        raw_cores = territory.get("cores", territory.get("add_core_of"))
+        if raw_cores:
+            for core_tag in raw_cores:
+                history.append(f"\t\tadd_core_of = {core_tag}")
+        raw_vps = territory.get("victory_points")
+        if raw_vps is not None:
+            vp_pairs = (
+                raw_vps.items() if isinstance(raw_vps, Mapping) else raw_vps
+            )
+            for vp_province, vp_value in vp_pairs:
+                history.append(
+                    f"\t\tvictory_points = {{ {_integer_id(vp_province)} {int(vp_value)} }}"
+                )
+        else:
+            center = _territory_center_province(territory, water_ids)
+            if center is not None:
+                history.append(f"\t\tvictory_points = {{ {center} 1 }}")
+        raw_infra = territory.get("infrastructure")
+        infra = int(raw_infra) if raw_infra is not None else min(5, len(provinces) // 8)
         history.append("\t\tbuildings = {")
-        history.append(f"\t\t\tinfrastructure = {min(5, len(provinces) // 8)}")
+        history.append(f"\t\t\tinfrastructure = {infra}")
         for province_id in provinces:
             if province_id in coastal:
                 history.extend(
@@ -477,13 +1225,25 @@ def export_states(
                     )
                 )
         history.append("\t\t}")
+
+        raw_resources = territory.get("resources")
+        if isinstance(raw_resources, Mapping):
+            res_map: dict[str, int | float] = dict.fromkeys(_DEFAULT_RESOURCES, 0)
+            for key, value in raw_resources.items():
+                res_map[str(key)] = value
+            resources_body = " ".join(f"{key}={value}" for key, value in res_map.items())
+        else:
+            resources_body = " ".join(f"{key}=0" for key in _DEFAULT_RESOURCES)
+
+        impassable_line = "\timpassable = yes\n" if territory.get("impassable") else ""
         content = (
             "state={\n"
             f"\tid={territory_id}\n"
             f'\tname="STATE_{territory_id}"\n'
-            f"\tmanpower = {len(provinces) * 25000}\n"
+            f"\tmanpower = {manpower}\n"
             f"\tstate_category = {category}\n"
-            "\tresources={ aluminium=0 chromium=0 oil=0 rubber=0 steel=0 tungsten=0 }\n"
+            f"{impassable_line}"
+            f"\tresources={{ {resources_body} }}\n"
             "\thistory={\n" + "\n".join(history) + "\n\t}\n"
             f"\tprovinces={{ {province_list} }}\n"
             "\tlocal_supplies=0.0\n"
@@ -535,19 +1295,92 @@ def export_buildings_txt(
     _write(path, "\n".join(lines) + ("\n" if lines else ""))
 
 
+def _normalise_supply_nodes(
+    custom_supply_nodes: Sequence[int | tuple[int, int]],
+) -> list[tuple[int, int]]:
+    rows: list[tuple[int, int]] = []
+    seen: set[int] = set()
+    for entry in custom_supply_nodes:
+        if isinstance(entry, tuple):
+            if len(entry) != 2:
+                raise ValueError(
+                    f"Supply node tuple must be (level, province_id), got {entry!r}"
+                )
+            level, province_id = int(entry[0]), int(entry[1])
+        else:
+            level, province_id = 1, int(entry)
+        if level < 1:
+            raise ValueError(f"Supply node level must be >= 1, got {level}")
+        if province_id <= 0:
+            raise ValueError(f"Supply node province ID must be positive, got {province_id}")
+        if province_id in seen:
+            continue
+        seen.add(province_id)
+        rows.append((level, province_id))
+    return rows
+
+
 def export_supply_nodes(
     province_data: list[dict[str, Any]],
     territory_data: list[dict[str, Any]],
     path: str | Path,
+    *,
+    custom_supply_nodes: Sequence[int | tuple[int, int]] | None = None,
 ) -> None:
+    """Write ``map/supply_nodes.txt``, using ``custom_supply_nodes`` when provided.
+
+    Raises:
+        ValueError: If ``custom_supply_nodes`` contains invalid levels or province IDs.
+    """
+    if custom_supply_nodes is not None:
+        rows = _normalise_supply_nodes(custom_supply_nodes)
+        _write(path, "".join(f"{level} {province_id}\n" for level, province_id in rows))
+        return
     water_ids = _water_province_ids(province_data)
     centers = sorted(
         center
         for territory in territory_data
-        if territory.get("territory_type", "land") not in {"ocean", "sea", "lake"}
+        if territory.get("territory_type", "land") not in _WATER_TYPES
         and (center := _territory_center_province(territory, water_ids)) is not None
     )
     _write(path, "".join(f"1 {province_id}\n" for province_id in centers))
+
+
+def _normalise_railway(spec: RailwaySpec) -> MapRailway:
+    if isinstance(spec, MapRailway):
+        return spec
+    if isinstance(spec, _RailwayLike):
+        return MapRailway(
+            level=int(spec.level),
+            provinces=tuple(int(value) for value in spec.provinces),
+        )
+    if isinstance(spec, Mapping):
+        if "provinces" not in spec:
+            raise ValueError(f"Railway mapping must include 'provinces': {spec!r}")
+        return MapRailway(
+            level=int(spec.get("level", 1)),
+            provinces=tuple(int(value) for value in spec["provinces"]),
+        )
+    if isinstance(spec, tuple) and len(spec) == 2:
+        first, second = spec
+        if (
+            isinstance(first, int)
+            and not isinstance(first, bool)
+            and isinstance(second, Sequence)
+            and not isinstance(second, (str, bytes))
+        ):
+            return MapRailway(
+                level=int(first),
+                provinces=tuple(int(value) for value in second),
+            )
+    if isinstance(spec, Sequence) and not isinstance(spec, (str, bytes)):
+        provinces: list[int] = []
+        for value in spec:
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise ValueError(f"Unsupported railway specification: {spec!r}")
+            provinces.append(int(value))
+        return MapRailway(level=1, provinces=tuple(provinces))
+    raise ValueError(f"Unsupported railway specification: {spec!r}")
 
 
 def _shortest_path(
@@ -577,14 +1410,31 @@ def export_railways_txt(
     province_data: list[dict[str, Any]] | None = None,
     territory_data: list[dict[str, Any]] | None = None,
     adjacencies: set[tuple[int, int]] | None = None,
+    *,
+    custom_railways: Sequence[RailwaySpec] | None = None,
 ) -> None:
+    """Write ``map/railways.txt``, using ``custom_railways`` when provided.
+
+    Raises:
+        ValueError: If a custom railway entry has an invalid level or province list.
+    """
+    if custom_railways is not None:
+        custom_lines: list[str] = []
+        for spec in custom_railways:
+            railway = _normalise_railway(spec)
+            custom_lines.append(
+                f"{railway.level} {len(railway.provinces)} "
+                + " ".join(str(value) for value in railway.provinces)
+            )
+        _write(path, "\n".join(custom_lines) + ("\n" if custom_lines else ""))
+        return
     if not province_data or not territory_data or not adjacencies:
         _write(path, "")
         return
     water = {
         int(item["province_id"])
         for item in province_data
-        if item.get("province_type") in {"ocean", "sea", "lake"}
+        if item.get("province_type") in _WATER_TYPES
     }
     graph: dict[int, set[int]] = {}
     for a, b in adjacencies:
@@ -595,7 +1445,7 @@ def export_railways_txt(
     province_to_territory: dict[int, int] = {}
     centers: dict[int, int] = {}
     for territory in territory_data:
-        if territory.get("territory_type") in {"ocean", "sea", "lake"}:
+        if territory.get("territory_type") in _WATER_TYPES:
             continue
         territory_id = int(territory["territory_id"])
         province_ids = [int(value) for value in territory.get("province_ids", [])]
@@ -689,22 +1539,29 @@ def export_territory_history(
     _write(path, output.getvalue())
 
 
+def _loc_label(item: Mapping[str, Any], id_key: str, default_prefix: str) -> str:
+    raw = item.get("name")
+    text = str(raw) if raw else f"{default_prefix} {item[id_key]}"
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _export_localisation(
     province_data: list[dict[str, Any]],
     territory_data: list[dict[str, Any]],
     localisation_dir: Path,
 ) -> None:
     province_lines = ["l_english:"] + [
-        f' PROV{item["province_id"]}:0 "Province {item["province_id"]}"' for item in province_data
+        f' PROV{item["province_id"]}:0 "{_loc_label(item, "province_id", "Province")}"'
+        for item in province_data
     ]
     region_lines = ["l_english:"] + [
-        f' STRATEGICREGION_{item["territory_id"]}:0 "Region {item["territory_id"]}"'
+        f' STRATEGICREGION_{item["territory_id"]}:0 "{_loc_label(item, "territory_id", "Region")}"'
         for item in territory_data
     ]
     land_territories = [
         item
         for item in territory_data
-        if item.get("territory_type", "land") not in {"ocean", "sea", "lake"}
+        if item.get("territory_type", "land") not in _WATER_TYPES
     ]
     _write(
         localisation_dir / "generated_provinces_l_english.yml",
@@ -718,7 +1575,7 @@ def _export_localisation(
     )
     if land_territories:
         state_lines = ["l_english:"] + [
-            f' STATE_{item["territory_id"]}:0 "State {item["territory_id"]}"'
+            f' STATE_{item["territory_id"]}:0 "{_loc_label(item, "territory_id", "State")}"'
             for item in land_territories
         ]
         _write(
@@ -739,28 +1596,39 @@ def _write_map_text_files(
     territory_data: list[dict[str, Any]],
     adjacencies: set[tuple[int, int]],
     coastal: set[int],
-) -> None:
+    *,
+    province_image: Image.Image | None = None,
+    continents: Sequence[str] | None = None,
+    custom_adjacencies: Sequence[MapAdjacency] | None = None,
+    adjacency_rules_text: str | None = None,
+    generate_positions: bool = False,
+    centroids: Mapping[int, tuple[float, float]] | None = None,
+    custom_railways: Sequence[RailwaySpec] | None = None,
+    custom_supply_nodes: Sequence[int | tuple[int, int]] | None = None,
+) -> int:
     _write(map_dir / "default.map", DEFAULT_MAP)
-    _write(map_dir / "continent.txt", "continents = { continent_1 }\n")
-    _write(map_dir / "positions.txt", "")
-    _write(map_dir / "adjacency_rules.txt", "# No custom adjacency rules.\n")
-    output = io.StringIO(newline="")
-    writer = csv.writer(output, delimiter=";", lineterminator="\n")
-    writer.writerow(
-        [
-            "From",
-            "To",
-            "Type",
-            "Through",
-            "start_x",
-            "start_y",
-            "stop_x",
-            "stop_y",
-            "adjacency_rule_name",
-            "Comment",
-        ]
+    export_continent_txt(_normalise_continents(continents), map_dir / "continent.txt")
+    positions_count = 0
+    if generate_positions:
+        if province_image is None and centroids is None:
+            raise ValueError("province_image or centroids is required when generate_positions=True")
+        assert province_image is not None or centroids is not None
+        exported_positions = export_positions_txt(
+            province_data,
+            province_image if province_image is not None else Image.new("RGB", (1, 1)),
+            map_dir / "positions.txt",
+            centroids=centroids,
+        )
+        positions_count = len(exported_positions)
+    else:
+        _write(map_dir / "positions.txt", "")
+    _write(
+        map_dir / "adjacency_rules.txt",
+        adjacency_rules_text
+        if adjacency_rules_text is not None
+        else "# No custom adjacency rules.\n",
     )
-    _write(map_dir / "adjacencies.csv", output.getvalue())
+    export_adjacencies_csv(custom_adjacencies or (), map_dir / "adjacencies.csv")
     _write(map_dir / "seasons.txt", SEASONS)
     _write(map_dir / "ambient_object.txt", "# Generated map: no ambient objects.\n")
     weather = "".join(
@@ -769,8 +1637,30 @@ def _write_map_text_files(
         for item in territory_data
     )
     _write(map_dir / "weatherpositions.txt", weather)
-    export_railways_txt(map_dir / "railways.txt", province_data, territory_data, adjacencies)
-    export_supply_nodes(province_data, territory_data, map_dir / "supply_nodes.txt")
+
+    railway_adjacencies = adjacencies
+    if custom_adjacencies and custom_railways is None:
+        blocked = {
+            (min(adj.from_province, adj.to_province), max(adj.from_province, adj.to_province))
+            for adj in custom_adjacencies
+            if adj.kind == "impassable"
+        }
+        if blocked:
+            railway_adjacencies = adjacencies - blocked
+
+    export_railways_txt(
+        map_dir / "railways.txt",
+        province_data,
+        territory_data,
+        railway_adjacencies,
+        custom_railways=custom_railways,
+    )
+    export_supply_nodes(
+        province_data,
+        territory_data,
+        map_dir / "supply_nodes.txt",
+        custom_supply_nodes=custom_supply_nodes,
+    )
     adjacent_sea = _coastal_sea_neighbors(province_data, adjacencies)
     export_buildings_txt(
         province_data, territory_data, map_dir / "buildings.txt", coastal, adjacent_sea
@@ -778,6 +1668,7 @@ def _write_map_text_files(
     _write(map_dir / "unitstacks.txt", "")
     _write(map_dir / "colors.txt", "color = { 86 124 27 }\n")
     _write(map_dir / "cities.txt", 'types_source = "map/cities.bmp"\n')
+    return positions_count
 
 
 def _write_supply_area(territory_data: list[dict[str, Any]], directory: Path) -> None:
@@ -852,10 +1743,10 @@ def _commit_staged_tree(staged_root: Path, destination: Path) -> None:
             raise
 
 
-def export_all_map_files(
-    province_data: list[dict[str, Any]],
+def _export_all_map_files_impl(
+    provinces: list[dict[str, Any]],
     province_image: Image.Image,
-    territory_data: list[dict[str, Any]],
+    territories: list[dict[str, Any]],
     mod_root: str | Path,
     *,
     coastal: set[int] | None = None,
@@ -864,16 +1755,29 @@ def export_all_map_files(
     total_conversion: TotalConversionProfile | None = None,
     progress_fn: ProgressCallback | None = None,
     cancel_fn: CancelCallback | None = None,
+    heightmap_image: Image.Image | None = None,
+    rivers_image: Image.Image | None = None,
+    terrain_bmp_image: Image.Image | None = None,
+    cities_image: Image.Image | None = None,
+    trees_image: Image.Image | None = None,
+    world_normal_image: Image.Image | None = None,
+    normal_strength: float = 1.0,
+    colormap_rgb_image: Image.Image | None = None,
+    colormap_water_images: WaterColormapInput | None = None,
+    custom_adjacencies: Sequence[MapAdjacency] | None = None,
+    adjacency_rules_text: str | None = None,
+    continents: Sequence[str] | None = None,
+    province_continents: Mapping[int, int | str] | None = None,
+    generate_positions: bool = False,
+    custom_railways: Sequence[RailwaySpec] | None = None,
+    custom_supply_nodes: Sequence[int | tuple[int, int]] | None = None,
+    wrap_east_west: bool = True,
+    precomputed_raster: _ProvinceRaster | None = None,
+    precomputed_centroids: Mapping[int, tuple[float, float]] | None = None,
 ) -> dict[str, str]:
-    """Export a generated map, checking cancellation between each major phase.
-
-    Files are built in a sibling staging directory. Cancellation or a failed
-    generation phase therefore leaves an existing mod untouched; completed
-    files are moved into place only after every phase succeeds.
-    """
     destination = Path(mod_root)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    provinces, territories = _normalise_records(province_data, territory_data)
+    resolved_continents = _normalise_continents(continents)
     progress = Progress(10, progress_fn)
     progress.report(0)
     check_cancelled(cancel_fn)
@@ -890,41 +1794,82 @@ def export_all_map_files(
                 root, total_conversion, hoi4_install
             )
 
+        need_raster = (
+            adjacencies is None
+            or coastal is None
+            or (generate_positions and precomputed_centroids is None)
+        )
+        raster = (
+            precomputed_raster
+            if precomputed_raster is not None
+            else (_decode_province_raster(provinces, province_image) if need_raster else None)
+        )
+        image_edges: set[tuple[int, int]] | None = None
+        if raster is not None and (adjacencies is None or coastal is None):
+            image_edges = _edges_from_ids(raster.ids, wrap_east_west=wrap_east_west)
         if adjacencies is None:
-            adjacencies = compute_adjacencies(provinces, province_image)
+            assert image_edges is not None
+            adjacencies = image_edges
         if coastal is None:
-            coastal = compute_coastal_provinces(provinces, province_image)
+            assert image_edges is not None
+            coastal = _coastal_from_edges(provinces, image_edges)
+        centroids = precomputed_centroids
+        if generate_positions and centroids is None:
+            assert raster is not None
+            centroids = _centroids_from_raster(raster, hoi4_coords=True)
         progress.advance()
         check_cancelled(cancel_fn)
 
-        export_definition_csv(provinces, map_dir / "definition.csv", coastal)
+        export_definition_csv(
+            provinces,
+            map_dir / "definition.csv",
+            coastal,
+            continents=resolved_continents,
+            province_continents=province_continents,
+        )
         export_provinces_bmp(province_image, map_dir / "provinces.bmp")
         progress.advance()
         check_cancelled(cancel_fn)
 
-        export_flat_map_bitmaps(province_image.size, map_dir, hoi4_install)
-        progress.advance()
-        check_cancelled(cancel_fn)
-
-        terrain_dir = map_dir / "terrain"
-        width, height = province_image.size
-        _write_flat_dds(
-            terrain_dir / "colormap_rgb_cityemissivemask_a.dds",
-            width,
-            height,
-            (127, 140, 80, 255),
+        export_map_bitmaps(
+            province_image.size,
+            map_dir,
+            hoi4_install,
+            heightmap_image=heightmap_image,
+            rivers_image=rivers_image,
+            terrain_bmp_image=terrain_bmp_image,
+            cities_image=cities_image,
+            trees_image=trees_image,
+            world_normal_image=world_normal_image,
+            normal_strength=normal_strength,
         )
-        for level, factor in enumerate((1, 2, 4)):
-            _write_flat_dds(
-                terrain_dir / f"colormap_water_{level}.dds",
-                max(1, width // factor),
-                max(1, height // factor),
-                (30, 50, 120, 255),
-            )
         progress.advance()
         check_cancelled(cancel_fn)
 
-        _write_map_text_files(map_dir, provinces, territories, adjacencies, coastal)
+        _export_terrain_colormaps(
+            map_dir / "terrain",
+            province_image.size,
+            colormap_rgb_image=colormap_rgb_image,
+            colormap_water_images=colormap_water_images,
+        )
+        progress.advance()
+        check_cancelled(cancel_fn)
+
+        positions_count = _write_map_text_files(
+            map_dir,
+            provinces,
+            territories,
+            adjacencies,
+            coastal,
+            province_image=province_image,
+            continents=resolved_continents,
+            custom_adjacencies=custom_adjacencies,
+            adjacency_rules_text=adjacency_rules_text,
+            generate_positions=generate_positions,
+            centroids=centroids,
+            custom_railways=custom_railways,
+            custom_supply_nodes=custom_supply_nodes,
+        )
         progress.advance()
         check_cancelled(cancel_fn)
 
@@ -966,8 +1911,424 @@ def export_all_map_files(
         "states": f"{len(states)} files",
         "localisation": "ok",
         **(
+            {"positions.txt": f"{positions_count} entries"}
+            if generate_positions
+            else {}
+        ),
+        **(
+            {"adjacencies.csv": f"{len(custom_adjacencies)} custom"}
+            if custom_adjacencies
+            else {}
+        ),
+        **(
             {"total_conversion": f"enabled ({scaffold_files} scaffold files)"}
             if total_conversion is not None
             else {}
         ),
     }
+
+
+def export_all_map_files(
+    province_data: list[dict[str, Any]],
+    province_image: Image.Image,
+    territory_data: list[dict[str, Any]],
+    mod_root: str | Path,
+    *,
+    coastal: set[int] | None = None,
+    adjacencies: set[tuple[int, int]] | None = None,
+    hoi4_install: str | Path | None = None,
+    total_conversion: TotalConversionProfile | None = None,
+    progress_fn: ProgressCallback | None = None,
+    cancel_fn: CancelCallback | None = None,
+    heightmap_image: Image.Image | None = None,
+    rivers_image: Image.Image | None = None,
+    terrain_bmp_image: Image.Image | None = None,
+    cities_image: Image.Image | None = None,
+    trees_image: Image.Image | None = None,
+    world_normal_image: Image.Image | None = None,
+    normal_strength: float = 1.0,
+    colormap_rgb_image: Image.Image | None = None,
+    colormap_water_images: WaterColormapInput | None = None,
+    custom_adjacencies: Sequence[MapAdjacency] | None = None,
+    adjacency_rules_text: str | None = None,
+    continents: Sequence[str] | None = None,
+    province_continents: Mapping[int, int | str] | None = None,
+    generate_positions: bool = False,
+    custom_railways: Sequence[RailwaySpec] | None = None,
+    custom_supply_nodes: Sequence[int | tuple[int, int]] | None = None,
+    wrap_east_west: bool = True,
+) -> dict[str, str]:
+    """Export a generated or authored map, checking cancellation between phases.
+
+    Files are built in a sibling staging directory. Cancellation or a failed
+    generation phase therefore leaves an existing mod untouched; completed
+    files are moved into place only after every phase succeeds.
+
+    Raises:
+        ValueError: If supplied bitmaps, continents, railways, or supply nodes
+            are invalid.
+        GenerationCancelled: If ``cancel_fn`` signals cancellation.
+    """
+    provinces, territories = _normalise_records(province_data, territory_data)
+    return _export_all_map_files_impl(
+        provinces,
+        province_image,
+        territories,
+        mod_root,
+        coastal=coastal,
+        adjacencies=adjacencies,
+        hoi4_install=hoi4_install,
+        total_conversion=total_conversion,
+        progress_fn=progress_fn,
+        cancel_fn=cancel_fn,
+        heightmap_image=heightmap_image,
+        rivers_image=rivers_image,
+        terrain_bmp_image=terrain_bmp_image,
+        cities_image=cities_image,
+        trees_image=trees_image,
+        world_normal_image=world_normal_image,
+        normal_strength=normal_strength,
+        colormap_rgb_image=colormap_rgb_image,
+        colormap_water_images=colormap_water_images,
+        custom_adjacencies=custom_adjacencies,
+        adjacency_rules_text=adjacency_rules_text,
+        continents=continents,
+        province_continents=province_continents,
+        generate_positions=generate_positions,
+        custom_railways=custom_railways,
+        custom_supply_nodes=custom_supply_nodes,
+        wrap_east_west=wrap_east_west,
+    )
+
+
+def _extract_rgb(record: Mapping[str, Any], province_id: int) -> tuple[int, int, int]:
+    if all(channel in record for channel in ("R", "G", "B")):
+        rgb = (int(record["R"]), int(record["G"]), int(record["B"]))
+    elif "rgb" in record:
+        raw = record["rgb"]
+        if len(raw) != 3:
+            raise ValueError(f"Province {province_id} rgb must have 3 channels, got {raw!r}")
+        rgb = (int(raw[0]), int(raw[1]), int(raw[2]))
+    elif "color" in record:
+        raw = record["color"]
+        if len(raw) != 3:
+            raise ValueError(f"Province {province_id} color must have 3 channels, got {raw!r}")
+        rgb = (int(raw[0]), int(raw[1]), int(raw[2]))
+    else:
+        raise ValueError(
+            f"Province {province_id} metadata must provide R/G/B, rgb, or color"
+        )
+    if any(not 0 <= channel <= 255 for channel in rgb):
+        raise ValueError(f"Province {province_id} RGB out of range 0..255: {rgb}")
+    if rgb == (0, 0, 0):
+        raise ValueError(f"Province {province_id} cannot use reserved black color (0, 0, 0)")
+    return rgb
+
+
+def _normalise_mask_metadata(
+    province_metadata: Sequence[Mapping[str, Any]],
+    state_metadata: Sequence[Mapping[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if not province_metadata:
+        raise ValueError("province_metadata must contain at least one province")
+
+    provinces: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    seen_colors: dict[tuple[int, int, int], int] = {}
+    province_by_id: dict[int, dict[str, Any]] = {}
+
+    for raw in province_metadata:
+        if "province_id" not in raw:
+            raise ValueError(f"Province metadata entry missing 'province_id': {raw!r}")
+        province_id = _integer_id(raw["province_id"])
+        if province_id <= 0:
+            raise ValueError(f"province_id must be positive, got {province_id}")
+        if province_id in seen_ids:
+            raise ValueError(f"Duplicate province_id in province_metadata: {province_id}")
+        seen_ids.add(province_id)
+
+        red, green, blue = _extract_rgb(raw, province_id)
+        rgb = (red, green, blue)
+        if rgb in seen_colors:
+            raise ValueError(
+                f"Duplicate RGB color {rgb} shared by provinces "
+                f"{seen_colors[rgb]} and {province_id}"
+            )
+        seen_colors[rgb] = province_id
+
+        entry = dict(raw)
+        entry["province_id"] = province_id
+        entry["R"] = red
+        entry["G"] = green
+        entry["B"] = blue
+        province_type = str(entry.get("province_type", entry.get("type", "land"))).strip().lower()
+        entry["province_type"] = province_type
+        if "province_terrain" not in entry and "terrain" in entry:
+            entry["province_terrain"] = entry["terrain"]
+        raw_tid = entry.get("territory_id")
+        if raw_tid in (None, ""):
+            raw_tid = entry.get("state_id")
+        if raw_tid not in (None, ""):
+            entry["territory_id"] = _integer_id(raw_tid)
+        provinces.append(entry)
+        province_by_id[province_id] = entry
+
+    territories_by_id: dict[int, dict[str, Any]] = {}
+    territory_pid_sets: dict[int, set[int]] = {}
+    territory_order: list[int] = []
+    if state_metadata is not None:
+        for raw_state in state_metadata:
+            raw_tid = raw_state.get("territory_id")
+            if raw_tid in (None, ""):
+                raw_tid = raw_state.get("state_id")
+            if raw_tid in (None, ""):
+                raise ValueError(
+                    f"State metadata entry missing 'state_id'/'territory_id': {raw_state!r}"
+                )
+            territory_id = _integer_id(raw_tid)
+            if territory_id <= 0:
+                raise ValueError(f"state_id/territory_id must be positive, got {territory_id}")
+            if territory_id in territories_by_id:
+                raise ValueError(
+                    f"Duplicate state_id/territory_id in state_metadata: {territory_id}"
+                )
+            item = dict(raw_state)
+            item["territory_id"] = territory_id
+            raw_pids = item.get("province_ids")
+            if raw_pids is None:
+                raw_pids = item.get("provinces", [])
+            pids = [_integer_id(value) for value in raw_pids]
+            for pid in pids:
+                if pid not in province_by_id:
+                    raise ValueError(
+                        f"State/territory {territory_id} references unknown province {pid}"
+                    )
+                existing_tid = province_by_id[pid].get("territory_id")
+                if existing_tid not in (None, "") and int(existing_tid) != territory_id:
+                    raise ValueError(
+                        f"Province {pid} assigned to conflicting territories "
+                        f"{existing_tid} and {territory_id}"
+                    )
+                province_by_id[pid]["territory_id"] = territory_id
+            deduped_pids = list(dict.fromkeys(pids))
+            item["province_ids"] = deduped_pids
+            territories_by_id[territory_id] = item
+            territory_pid_sets[territory_id] = set(deduped_pids)
+            territory_order.append(territory_id)
+
+    unassigned_land: list[int] = []
+    unassigned_sea: list[int] = []
+    unassigned_lakes: list[int] = []
+    for province in provinces:
+        pid = int(province["province_id"])
+        tid = province.get("territory_id")
+        if tid in (None, ""):
+            if province["province_type"] in _OCEAN_TYPES:
+                unassigned_sea.append(pid)
+            elif province["province_type"] == "lake":
+                unassigned_lakes.append(pid)
+            else:
+                unassigned_land.append(pid)
+            continue
+        tid_int = int(tid)
+        if tid_int not in territories_by_id:
+            territories_by_id[tid_int] = {
+                "territory_id": tid_int,
+                "province_ids": [],
+            }
+            territory_pid_sets[tid_int] = set()
+            territory_order.append(tid_int)
+        if pid not in territory_pid_sets[tid_int]:
+            territory_pid_sets[tid_int].add(pid)
+            territories_by_id[tid_int]["province_ids"].append(pid)
+
+    next_tid = max(territories_by_id, default=0) + 1
+    for unassigned_ids, fallback_type in (
+        (unassigned_land, "land"),
+        (unassigned_sea, "ocean"),
+        (unassigned_lakes, "lake"),
+    ):
+        if not unassigned_ids:
+            continue
+        territories_by_id[next_tid] = {
+            "territory_id": next_tid,
+            "territory_type": fallback_type,
+            "province_ids": unassigned_ids,
+        }
+        territory_order.append(next_tid)
+        for pid in unassigned_ids:
+            province_by_id[pid]["territory_id"] = next_tid
+        next_tid += 1
+
+    territories: list[dict[str, Any]] = []
+    for tid in territory_order:
+        territory = territories_by_id[tid]
+        if not territory["province_ids"]:
+            raise ValueError(f"State/territory {tid} has no provinces")
+        member_types = {
+            province_by_id[pid]["province_type"] for pid in territory["province_ids"]
+        }
+        has_ocean = bool(member_types & _OCEAN_TYPES)
+        has_non_ocean = bool(member_types - _OCEAN_TYPES)
+        if has_ocean and has_non_ocean:
+            raise ValueError(
+                f"State/territory {tid} cannot mix land/lake and sea/ocean provinces"
+            )
+        explicit_type = territory.get("territory_type") or territory.get("type")
+        if explicit_type:
+            territory["territory_type"] = str(explicit_type).strip().lower()
+        elif member_types and member_types <= _OCEAN_TYPES:
+            territory["territory_type"] = "ocean"
+        elif member_types == {"lake"}:
+            territory["territory_type"] = "lake"
+        else:
+            territory["territory_type"] = "land"
+        territories.append(territory)
+
+    return provinces, territories
+
+
+def export_from_province_mask(
+    provinces_image: Image.Image,
+    province_metadata: Sequence[Mapping[str, Any]],
+    mod_root: str | Path,
+    *,
+    state_metadata: Sequence[Mapping[str, Any]] | None = None,
+    territory_metadata: Sequence[Mapping[str, Any]] | None = None,
+    coastal: set[int] | None = None,
+    adjacencies: set[tuple[int, int]] | None = None,
+    hoi4_install: str | Path | None = None,
+    total_conversion: TotalConversionProfile | None = None,
+    heightmap_image: Image.Image | None = None,
+    rivers_image: Image.Image | None = None,
+    terrain_bmp_image: Image.Image | None = None,
+    cities_image: Image.Image | None = None,
+    trees_image: Image.Image | None = None,
+    world_normal_image: Image.Image | None = None,
+    normal_strength: float = 1.0,
+    colormap_rgb_image: Image.Image | None = None,
+    colormap_water_images: WaterColormapInput | None = None,
+    custom_adjacencies: Sequence[MapAdjacency] | None = None,
+    adjacency_rules_text: str | None = None,
+    continents: Sequence[str] | None = None,
+    province_continents: Mapping[int, int | str] | None = None,
+    generate_positions: bool = False,
+    custom_railways: Sequence[RailwaySpec] | None = None,
+    custom_supply_nodes: Sequence[int | tuple[int, int]] | None = None,
+    wrap_east_west: bool = True,
+    strict_colors: bool = False,
+    progress_fn: ProgressCallback | None = None,
+    event_progress: EventProgressCallback | None = None,
+    cancel_fn: CancelCallback | None = None,
+) -> dict[str, str]:
+    """Export a complete HOI4 map directly from an authored RGB province mask.
+
+    Skips Voronoi generation and decodes ``provinces_image`` once with NumPy
+    to derive province centroids, pixel adjacencies, coastal flags, and
+    optional ``positions.txt`` entries, scaling cleanly to 12,000+ provinces.
+
+    Raises:
+        ValueError: If metadata is empty, contains duplicate IDs/colors, has
+            conflicting state assignments, or ``strict_colors=True`` encounters
+            unmapped pixels.
+        GenerationCancelled: If ``cancel_fn`` signals cancellation.
+    """
+    if state_metadata is not None and territory_metadata is not None:
+        raise ValueError("Pass only one of state_metadata or territory_metadata")
+    check_cancelled(cancel_fn)
+    if progress_fn is not None:
+        progress_fn(0)
+    report_progress(
+        event_progress,
+        operation="map_export",
+        phase="mask_decode",
+        current=0,
+        total=100,
+        message="Decoding pre-baked province mask",
+    )
+
+    states_input = state_metadata if state_metadata is not None else territory_metadata
+    provinces, territories = _normalise_mask_metadata(province_metadata, states_input)
+    raster = _decode_province_raster(provinces, provinces_image)
+    if strict_colors and raster.unmatched_count > 0:
+        raise ValueError(
+            f"provinces_image contains {raster.unmatched_count} pixel(s) "
+            "whose RGB color is missing from province_metadata"
+        )
+    check_cancelled(cancel_fn)
+
+    centroids = _centroids_from_raster(raster, hoi4_coords=True)
+    for province in provinces:
+        pid = int(province["province_id"])
+        if ("x" not in province or "y" not in province) and pid in centroids:
+            cx, cz = centroids[pid]
+            province.setdefault("x", cx)
+            province.setdefault("y", cz)
+    for territory in territories:
+        if "x" not in territory or "y" not in territory:
+            member_coords = [
+                centroids[pid] for pid in territory.get("province_ids", []) if pid in centroids
+            ]
+            if member_coords:
+                territory.setdefault(
+                    "x", sum(coord[0] for coord in member_coords) / len(member_coords)
+                )
+                territory.setdefault(
+                    "y", sum(coord[1] for coord in member_coords) / len(member_coords)
+                )
+
+    def wrapped_progress(percent: int) -> None:
+        overall = 10 + round(percent * 90 / 100)
+        if progress_fn is not None:
+            progress_fn(overall)
+        report_progress(
+            event_progress,
+            operation="map_export",
+            phase="export",
+            current=overall,
+            total=100,
+            message=f"Export: {percent}%",
+        )
+
+    report = _export_all_map_files_impl(
+        provinces,
+        provinces_image,
+        territories,
+        mod_root,
+        coastal=coastal,
+        adjacencies=adjacencies,
+        hoi4_install=hoi4_install,
+        total_conversion=total_conversion,
+        progress_fn=wrapped_progress if (progress_fn is not None or event_progress is not None) else None,
+        cancel_fn=cancel_fn,
+        heightmap_image=heightmap_image,
+        rivers_image=rivers_image,
+        terrain_bmp_image=terrain_bmp_image,
+        cities_image=cities_image,
+        trees_image=trees_image,
+        world_normal_image=world_normal_image,
+        normal_strength=normal_strength,
+        colormap_rgb_image=colormap_rgb_image,
+        colormap_water_images=colormap_water_images,
+        custom_adjacencies=custom_adjacencies,
+        adjacency_rules_text=adjacency_rules_text,
+        continents=continents,
+        province_continents=province_continents,
+        generate_positions=generate_positions,
+        custom_railways=custom_railways,
+        custom_supply_nodes=custom_supply_nodes,
+        wrap_east_west=wrap_east_west,
+        precomputed_raster=raster,
+        precomputed_centroids=centroids,
+    )
+    if progress_fn is not None:
+        progress_fn(100)
+    report_progress(
+        event_progress,
+        operation="map_export",
+        phase="done",
+        current=100,
+        total=100,
+        message="Province mask export complete",
+    )
+    return report

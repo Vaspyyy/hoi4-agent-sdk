@@ -26,9 +26,16 @@ from ..characters import (
     Character,
 )
 from ..decisions import (
+    copy_category_presentation,
+    has_category_presentation,
     load_decision_categories_file,
     load_decisions_file,
     merge_decision_category,
+)
+from ..defines import (
+    DefineValue,
+    LuaDefine,
+    patch_defines_text,
 )
 from ..dynamic_modifiers import (
     DynamicModifier,
@@ -37,6 +44,7 @@ from ..dynamic_modifiers import (
 from ..errors import Hoi4Error, ReadOnlyError, not_found
 from ..events import load_events_file
 from ..focus import load_focus_trees
+from ..gui import GuiWindow, load_gui_windows_text
 from ..ideas import read_ideas_file
 from ..ideologies import Ideology
 from ..layers import ContentLayers, ContentView, FolderView, relative_content_path, replace_paths
@@ -352,6 +360,31 @@ SECTIONS = SectionRegistry((
         folders=("common/bookmarks",),
     ),
     Section(
+        "defines", "_load_defines",
+        data=(
+            ("_defines", dict),
+            ("_define_sources", dict),
+            ("_define_files", dict),
+        ),
+        pending=(
+            ("_dirty_defines", set),
+            ("_dirty_define_files", set),
+            ("_deleted_defines_by_file", dict),
+        ),
+        dirty_names=("defines",),
+        folders=("common/defines",),
+    ),
+    Section(
+        "gui", "_load_gui_windows",
+        data=(("_gui_windows", dict), ("_gui_window_sources", dict)),
+        pending=(
+            ("_dirty_gui_windows", set),
+            ("_dirty_gui_files", set),
+        ),
+        dirty_names=("gui",),
+        folders=("interface",),
+    ),
+    Section(
         "localisation", "_load_localization",
         data=(
             ("_loc_entries", dict),
@@ -395,7 +428,7 @@ _GLOBAL_PENDING: tuple[tuple[str, Callable[[], object]], ...] = (
 
 # Text files whose state on disk is recorded, so a save does not overwrite a
 # change made behind the SDK's back.
-_BASELINE_SUFFIXES = frozenset({".txt", ".yml", ".gfx", ".lua", ".mod"})
+_BASELINE_SUFFIXES = frozenset({".txt", ".yml", ".gfx", ".gui", ".lua", ".mod"})
 
 
 # ``(size, mtime_ns, racy)`` of a file. File times have a coarse resolution:
@@ -554,6 +587,11 @@ class CoreLayer:
     _dynamic_modifiers: dict[str, DynamicModifier]
     _dynamic_modifier_sources: dict[str, Path]
     _bookmarks: list[Bookmark]
+    _defines: dict[tuple[str, str], LuaDefine]
+    _define_sources: dict[tuple[str, str], Path]
+    _define_files: dict[tuple[str, str], list[Path]]
+    _gui_windows: dict[str, GuiWindow]
+    _gui_window_sources: dict[str, Path]
     _loc_entries: dict[str, str]
     _loc_sources: dict[str, Path]
     _foreign_loc_entries: dict[str, dict[str, str]]
@@ -590,7 +628,12 @@ class CoreLayer:
     _dirty_dynamic_modifier_files: set[Path]
     _dirty_bookmarks: set[tuple[Path, int | None]]
     _dirty_bookmark_files: set[Path]
-    _bookmark_date_defines: tuple[Path, str, str] | None
+    _bookmark_date_defines: tuple[Path, str, str, str | None] | None
+    _dirty_defines: set[tuple[str, str]]
+    _dirty_define_files: set[Path]
+    _deleted_defines_by_file: dict[Path, set[tuple[str, str]]]
+    _dirty_gui_windows: set[str]
+    _dirty_gui_files: set[Path]
     _dirty_loc_keys: set[str]
     _dirty_loc_files: set[Path]
     _foreign_dirty_loc_keys: dict[str, set[str]]
@@ -1357,10 +1400,23 @@ class CoreLayer:
             )
         elif directory == "common/decisions":
             self._install_inherited_decisions(load_decisions_file(target, text=original))
+        elif relative.is_relative_to(Path("interface")) and relative.suffix.lower() == ".gui":
+            windows = load_gui_windows_text(original, target)
+            seen_names: set[str] = set()
+            for window in windows:
+                if window.name in self._gui_windows or window.name in seen_names:
+                    raise ValueError(
+                        f"Inherited GUI window {window.name!r} conflicts with another definition"
+                    )
+                seen_names.add(window.name)
+            for window in windows:
+                window.path = target
+                self._gui_windows[window.name] = window
+                self._gui_window_sources[window.name] = target
         else:
             raise ValueError(
                 "Inherited loading supports focus, event, idea, on-action, decision, "
-                "decision category, bookmark and dynamic modifier files"
+                "decision category, bookmark, dynamic modifier and GUI files"
             )
         self._original_files[target] = original
         # Not a saved edit, but not on disk either: discard() drops it.
@@ -1402,9 +1458,7 @@ class CoreLayer:
             if existing is None:
                 self._decision_categories[definition.id] = definition
                 continue
-            existing.icon = definition.icon
-            existing.allowed = definition.allowed
-            existing.visible = definition.visible
+            copy_category_presentation(existing, definition)
             existing.definition_path = definition.definition_path
             existing.definition_raw_block = definition.definition_raw_block
 
@@ -1449,13 +1503,11 @@ class CoreLayer:
         values instead of dropping them.
         """
 
-        if category.definition_raw_block or category.icon or category.allowed or category.visible:
+        if category.definition_raw_block or has_category_presentation(category):
             return
         definition = self._inherited_category_definition(category.id)
         if definition is not None:
-            category.icon = definition.icon
-            category.allowed = definition.allowed
-            category.visible = definition.visible
+            copy_category_presentation(category, definition)
 
     def _inherited_category_definition(self, category_id: str) -> DecisionCategory | None:
         """What ``common/decisions/categories`` of a lower layer defines as ``category_id``.
@@ -1523,7 +1575,12 @@ class CoreLayer:
         if base is not None:
             files: list[tuple[Path, Path]] = []
             for folder in kind.folders:
-                for relative, source in base.glob(folder, "*.txt").items():
+                listing = (
+                    base.rglob(folder, kind.pattern)
+                    if kind.recursive
+                    else base.glob(folder, kind.pattern)
+                )
+                for relative, source in listing.items():
                     if not self._mod_hides_inherited(relative):
                         files.append((relative, source))
             # Stable: the file name order stays within one layer.
@@ -1593,6 +1650,7 @@ class CoreLayer:
         ("_dirty_on_action_files", ("_on_action_occurrences",)),
         ("_dirty_character_files", ("_characters",)),
         ("_dirty_bookmark_files", ("_bookmarks",)),
+        ("_dirty_gui_files", ("_gui_windows",)),
         ("_dirty_oob_files", ("_oobs",)),
     )
 
@@ -1637,6 +1695,7 @@ class CoreLayer:
         ("_dirty_ideas", "_ideas"),
         ("_dirty_decision_categories", "_decision_categories"),
         ("_dirty_dynamic_modifiers", "_dynamic_modifiers"),
+        ("_dirty_gui_windows", "_gui_windows"),
         ("_dirty_on_actions", "_on_action_occurrences"),
         ("_dirty_characters", "_characters"),
     )
@@ -2006,6 +2065,32 @@ class CoreLayer:
         self._scan_cache.clear()
         self._drop_inherited_lookups()
         self._equipment_unlock_cache = None
+
+    def _render_define_file(self, path: Path) -> str | None:
+        """Render one dirty ``common/defines/*.lua`` file from staged define edits."""
+
+        original = self._original_files.get(path, "")
+        updates: dict[tuple[str, str], DefineValue] = {}
+        roots: dict[tuple[str, str], str] = {}
+        for pair in sorted(self._dirty_defines):
+            entry = self._defines.get(pair)
+            if entry is not None and self._define_sources.get(pair) == path:
+                updates[pair] = entry.value
+                roots[pair] = entry.root
+        deletions = set(self._deleted_defines_by_file.get(path, ())) - set(updates)
+        if not updates and not deletions and not original and not path.exists():
+            return None
+        rendered_text = patch_defines_text(
+            original,
+            updates,
+            deletions=deletions,
+            roots=roots,
+        )
+        if rendered_text.strip():
+            return rendered_text
+        if self._inherits_file(path.relative_to(self.mod_root)):
+            return rendered_text
+        return None
 
     def _display_path(self, path: Path) -> str:
         return (

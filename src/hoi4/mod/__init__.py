@@ -65,7 +65,9 @@ only the ones it does not already reach through another base.
 * ``_ideas``: Idea (national spirit) authoring. Uses ``_countries``.
 * ``_ideologies``: Ideology authoring. Uses only ``_core``.
 * ``_dynamic_modifiers``: Dynamic modifier authoring. Uses only ``_core``.
-* ``_bookmarks``: Bookmark authoring. Uses only ``_core``.
+* ``_defines``: Lua defines authoring. Uses only ``_core``.
+* ``_bookmarks``: Bookmark authoring. Uses ``_defines``.
+* ``_gui``: GUI window authoring (``interface/*.gui``). Uses only ``_core``.
 * ``_context``: Country context reports, icon suggestions and territory checks. Uses
   ``_catalogs``, ``_countries``, ``_states``.
 * ``_focus``: Focus tree authoring and layout. Uses ``_localisation``, ``_context``,
@@ -106,6 +108,7 @@ from ._decisions import DecisionsLayer
 from ._dynamic_modifiers import DynamicModifiersLayer
 from ._events import EventsLayer
 from ._focus import FocusLayer
+from ._gui import GuiLayer
 from ._ideas import IdeasLayer
 from ._ideologies import IdeologiesLayer
 from ._on_actions import OnActionsLayer
@@ -121,6 +124,7 @@ class Mod(
     ValidationLayer,
     AssetsLayer,
     FocusLayer,
+    GuiLayer,
     BookmarksLayer,
     DynamicModifiersLayer,
     IdeologiesLayer,

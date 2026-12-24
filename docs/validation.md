@@ -106,7 +106,9 @@ the content checks read them the way the game does:
   focus is named by its `text = KEY` when it has one; a country by `TAG` or
   an ideology variant such as `TAG_fascism`; an idea by its `name = KEY` or
   its id.
-- An event namespace may be declared by an `add_namespace` in any event file
+- An event id must use `<namespace>.<integer>` format (`invalid_event_id_format`
+  flags dotless ids, invalid namespaces, and non-numeric suffixes). An event
+  namespace may be declared by an `add_namespace` in any event file
   of the game, a base mod or the mod, compared without regard to case. A
   file may declare several. Wherever an event id is looked up (references,
   `unfired_event`), its namespace (the text before the last dot) is compared
@@ -192,6 +194,7 @@ without it. See [internals/disk_cache.md](internals/disk_cache.md).
 | `duplicate_event_id` | error | An event ID is defined more than once. |
 | `duplicate_focus_id` | error | A focus ID is defined more than once in one tree. |
 | `duplicate_focus_tree_id` | error | A focus tree ID is defined more than once. |
+| `duplicate_gui_window_name` | error | A GUI window name is defined more than once. |
 | `duplicate_idea_id` | error | An idea ID is defined more than once. |
 | `duplicate_identifier` | error | A loaded object id is defined more than once. |
 | `duplicate_ideology_id` | error | An ideology ID is defined more than once. |
@@ -217,6 +220,7 @@ without it. See [internals/disk_cache.md](internals/disk_cache.md).
 | `invalid_decision_category_layout` | error | Decision-category metadata belongs in common/decisions/categories. |
 | `invalid_dynamic_modifier_id` | error | A dynamic modifier ID is invalid. |
 | `invalid_dynamic_modifier_script` | error | A dynamic modifier contains malformed script. |
+| `invalid_event_id_format` | error | An event id must use <namespace>.<integer> format (a valid namespace followed by a dot and an integer). |
 | `invalid_event_type` | error | An event block type is not one HOI4 knows. |
 | `invalid_focus_kind` | error | A focus block kind (focus, shared_focus, joint_focus) is not allowed where it is. |
 | `invalid_idea_desc_key` | error | Idea descriptions use the fixed <idea_id>_desc localization key, not a desc assignment. |
@@ -303,6 +307,7 @@ without it. See [internals/disk_cache.md](internals/disk_cache.md).
 | `unknown_oob_ship_definition` | error | A ship uses an unknown unit definition. |
 | `unknown_oob_template` | error | A starting division refers to an undefined template. |
 | `unknown_oob_unit_type` | error | A division template uses an unknown sub-unit type. |
+| `unknown_scripted_gui_window` | error | A scripted_gui entry references a GUI window name not defined in interface/*.gui. |
 | `unknown_state_province` | error | A state lists a province that does not exist. |
 | `unknown_strategic_region_province` | error | A strategic region lists a province that does not exist. |
 | `unrecruited_character` | error | A character created for immediate recruitment is not recruited. |
@@ -352,6 +357,8 @@ without it. See [internals/disk_cache.md](internals/disk_cache.md).
 | `unknown_assigned_idea` | warning | Country history assigns an idea ID not loaded by the SDK. |
 | `unknown_character_trait` | warning | A character uses a trait no trait file defines. |
 | `unknown_country_scope` | warning | Script scopes into a tag that no country tag, tag alias or dynamic tag of the game, a base mod or the mod declares. |
+| `unknown_decision_category_picture` | warning | Decision category picture did not resolve to a sprite in interface files. |
+| `unknown_decision_category_scripted_gui` | warning | Decision category references a scripted_gui that no common/scripted_guis file defines. |
 | `unknown_decision_icon` | warning | Decision or decision category icon did not resolve to a sprite (the game's own decisions have about 20 such names). |
 | `unknown_effect_token` | warning | Effect token is absent from installed-game documentation. |
 | `unknown_equipment_reference` | warning | Effect script references an equipment ID not found in configured data. |
@@ -359,9 +366,11 @@ without it. See [internals/disk_cache.md](internals/disk_cache.md).
 | `unknown_focus_icon` | warning | Focus icon GFX key was not found in interface files. |
 | `unknown_focus_search_filter` | warning | A focus search filter has no GFX_<filter> sprite in the game, a base mod or the mod. |
 | `unknown_focus_tree_reference` | warning | Effect script references a focus tree ID not loaded by the SDK. |
+| `unknown_gui_sprite` | warning | A GUI element references a spriteType or quadTextureSprite not declared in interface/*.gfx. |
 | `unknown_idea_icon` | warning | Idea picture stem did not resolve to a GFX_idea_ sprite. |
 | `unknown_idea_reference` | warning | Effect script references an idea ID not loaded from the mod or configured HOI4 install. |
 | `unknown_modifier_token` | warning | Modifier token is absent from installed-game documentation. |
+| `unknown_scripted_gui_element` | warning | A scripted_gui effect, trigger, property or dynamic list references an element name not found in its GUI window. |
 | `unknown_state_core` | warning | A state core is not a known country tag. |
 | `unknown_state_owner` | warning | A state owner is not a known country tag. |
 | `unknown_state_reference` | warning | Focus effect script scopes into a state id that does not exist. |

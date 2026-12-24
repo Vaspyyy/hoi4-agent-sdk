@@ -216,6 +216,16 @@ class CountryPackageLayer(OobValidationLayer, ContextLayer, OobsLayer, Character
                     focus.select_effect,
                     tree.path,
                 )
+                add_script(
+                    f"focus {focus.id} cancel_effect",
+                    focus.cancel_effect,
+                    tree.path,
+                )
+                add_script(
+                    f"focus {focus.id} bypass_effect",
+                    focus.bypass_effect,
+                    tree.path,
+                )
         for event in self._events.values():
             add_script(f"event {event.id} immediate", event.immediate, event.path)
             for index, option in enumerate(event.options):

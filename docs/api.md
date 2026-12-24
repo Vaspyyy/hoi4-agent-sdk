@@ -587,7 +587,7 @@ mod.create_event("sic.2", mean_time_to_happen="{ days = 1 }")  # normalized to d
 |--------|-------------|
 | `list_events(*, include_vanilla=False) -> list[str]` | All loaded events |
 | `get_event(event_id, *, include_vanilla=True, default=...) -> Event` | Raises `NotFoundError` with close matches if not found |
-| `create_event(event_id, *, title="", description="", event_type="country_event", picture="GFX_report_event_generic", is_triggered_only=False, fire_only_once=None, trigger="", immediate="", mean_time_to_happen="", options=None, overwrite=False, conditional_titles=None, conditional_descriptions=None) -> Event` | Creates event. Raises if the event exists unless `overwrite=True`. Default option auto-generated if none provided. Dotted IDs infer the namespace: the text before the last dot. Conditional titles and descriptions are written before the plain fallback. |
+| `create_event(event_id, *, title="", description="", event_type="country_event", picture="GFX_report_event_generic", is_triggered_only=False, fire_only_once=None, trigger="", immediate="", mean_time_to_happen="", options=None, overwrite=False, conditional_titles=None, conditional_descriptions=None, timeout_days=None, hidden=None, major=None) -> Event` | Creates event. Raises if the event exists unless `overwrite=True`. Default option auto-generated if none provided. Dotted IDs infer the namespace: the text before the last dot. Conditional titles and descriptions are written before the plain fallback. |
 | `ensure_event(event_id, **fields) -> Event` | Idempotent create-or-update wrapper. Raises `ReadOnlyError` when only the game or a base mod defines the id. |
 | `update_event(event_id, **fields) -> Event` | Update any Event field, including `conditional_titles` and `conditional_descriptions` |
 | `update_event_option(event_id, option, **fields) -> EventOption` | Update one option by zero-based index or option name. Supports `name`, `conditional_names`, `effect`, `trigger`, and `ai_chance`. |
@@ -768,7 +768,7 @@ patches those files separately.
 | `list_decisions(*, include_vanilla=False) -> list[str]` | Loaded decisions |
 | `get_decision(decision_id, *, include_vanilla=True, default=...) -> Decision` | Get a decision |
 | `get_decision_category(category_id, *, include_vanilla=True, default=...) -> DecisionCategory` | Get a category |
-| `create_decision_category(category_id, *, icon="", allowed="", visible="", path=None, category_path=None, overwrite=False) -> DecisionCategory` | Create or route a category. `path` targets decision content; optional `category_path` must be under `common/decisions/categories`. Raises if it exists unless `overwrite=True`. |
+| `create_decision_category(category_id, *, icon="", picture="", priority=None, scripted_gui="", visibility_type="", allowed="", visible="", on_map_area="", path=None, category_path=None, overwrite=False) -> DecisionCategory` | Create or route a category. `path` targets decision content; optional `category_path` must be under `common/decisions/categories`. Raises if it exists unless `overwrite=True`. |
 | `create_decision(category_id, decision_id, *, icon="", cost=None, days_remove=None, fire_only_once=None, available="", visible="", complete_effect="", remove_effect="", ai_will_do="", path=None, overwrite=False, days_mission_timeout=None, activation="", timeout_effect="", cancel_trigger="", cancel_effect="", is_good=None, selectable_mission=None, target_trigger="", targets=(), target_array="", target_root_trigger="", state_target=None, targets_dynamic=None, target_non_existing=None, on_map_mode="", allowed="", days_re_enable=None, war_with_on_remove="", custom_cost_trigger="", custom_cost_text="", cancel_if_not_visible=None, modifier="", remove_trigger="", highlight_states="", priority=None) -> Decision` | Create a decision in a category. Raises if it exists unless `overwrite=True`. A category the mod does not define is extended in the mod's decisions file without writing a category definition (that would replace the game's); with a game install, a category that no one defines raises `NotFoundError` (create it with `create_decision_category()` first). Also accepts every mission, targeted, and general field listed below by keyword. |
 | `ensure_decision_category(category_id, **fields) -> DecisionCategory` | Idempotent create-or-update wrapper. Raises `ReadOnlyError` when only the game or a base mod defines the id. |
 | `ensure_decision(category_id, decision_id, **fields) -> Decision` | Idempotent create-or-update wrapper; an existing decision in another category raises `ValueError`. Raises `ReadOnlyError` when only the game or a base mod defines the id. |
@@ -894,7 +894,7 @@ SDK output as an error and removes it when the idea is edited.
 |--------|-------------|
 | `list_ideas(*, include_vanilla=False) -> list[str]` | All loaded ideas |
 | `get_idea(idea_id, *, include_vanilla=True, default=...) -> Idea` | Raises `NotFoundError` if not found |
-| `create_idea(idea_id, *, icon="generic_political_support", modifier=None, category="country", path=None, overwrite=False, removal_cost=None) -> Idea` | Creates idea. `icon` is the compatibility name for the bare `picture` stem; an input `GFX_idea_` prefix is accepted and stripped. Raises if the idea exists unless `overwrite=True`. Does not accept `desc`; set the `{idea_id}_desc` localization key with `set_loc()` instead. |
+| `create_idea(idea_id, *, icon="generic_political_support", modifier=None, category="country", path=None, overwrite=False, removal_cost=None, available="", cancel="", on_add="", on_remove="", hidden_modifier=None, targeted_modifier=(), equipment_bonus="") -> Idea` | Creates idea. `icon` is the compatibility name for the bare `picture` stem; an input `GFX_idea_` prefix is accepted and stripped. Raises if the idea exists unless `overwrite=True`. Does not accept `desc`; set the `{idea_id}_desc` localization key with `set_loc()` instead. |
 | `ensure_idea(idea_id, *, merge_modifier=False, **fields) -> Idea` | Idempotent create-or-update wrapper using the same modifier semantics as `update_idea()`. Raises `ReadOnlyError` when only the game or a base mod defines the id. |
 | `update_idea(idea_id, *, merge_modifier=False, **fields) -> Idea` | Updates fields. A supplied `modifier` replaces the full mapping, so `modifier={}` removes the block. Pass `merge_modifier=True` for key-by-key merging. Saving rewrites only the values that differ and keeps repeated keys such as `custom_modifier_tooltip`. |
 | `delete_idea(idea_id) -> None` | Stage the deletion; raises `NotFoundError` |
@@ -1576,6 +1576,17 @@ entire `modifier` mapping. It preserves unknown blocks, unrelated comments, and
 sibling definitions. All non-reserved scalar assignments belong to the modeled
 `modifier` mapping. Use `update_dynamic_modifier()` for targeted field changes.
 
+### GUI window methods
+
+| Method | Description |
+|--------|-------------|
+| `list_gui_windows(*, include_vanilla=False) -> list[str]` | Lists loaded `interface/*.gui` window names (`containerWindowType` / `windowType`). |
+| `get_gui_window(window_name, *, include_vanilla=True, default=...) -> GuiWindow` | Gets one GUI window by name. |
+| `create_gui_window(name, *, kind="containerWindowType", position=None, size=None, orientation="", origo="", moveable=None, clipping=None, fade_time=None, fade_type="", click_to_front=None, show_sound="", hide_sound="", elements=None, extra=None, path=None, overwrite=False) -> GuiWindow` | Creates a `containerWindowType` (or `windowType`) in `interface/<name>.gui`. |
+| `update_gui_window(window_name, **fields) -> GuiWindow` | Source-patches modeled window fields or child elements in place. |
+| `ensure_gui_window(name, **fields) -> GuiWindow` | Creates the GUI window if missing, or updates the existing mod window in place. |
+| `delete_gui_window(window_name) -> None` | Stages deletion of one GUI window while preserving siblings and comments; raises `NotFoundError`. |
+
 ### Bookmark methods
 
 | Method | Description |
@@ -1588,7 +1599,7 @@ sibling definitions. All non-reserved scalar assignments belong to the modeled
 | `update_bookmark_country(bookmark_name, tag, *, occurrence=0, **fields) -> BookmarkCountry` | Patches one repeated tag occurrence using a zero-based index. |
 | `delete_bookmark_country(bookmark_name, tag, *, occurrence=0) -> None` | Deletes one repeated tag occurrence using a zero-based index; raises `NotFoundError` for a missing bookmark or entry. |
 | `delete_bookmark(name) -> None` | Stages deletion of a bookmark; raises `NotFoundError`. |
-| `set_bookmark_date_range(start_date, end_date, *, path="common/defines/zz_bookmark_dates.lua") -> None` | Stages `START_DATE` and `END_DATE` defines in the normal transaction. |
+| `set_bookmark_date_range(start_date, end_date, *, path="common/defines/zz_bookmark_dates.lua", tension_start_date=None, sync_tension_start_date=False) -> None` | Stages `START_DATE` and `END_DATE` defines (and optionally `NDefines.NDiplomacy.TENSION_TIME_SCALE_START_DATE`) in the normal transaction. |
 
 The date helper edits every active literal `NDefines.NGame.START_DATE` and
 `NDefines.NGame.END_DATE` Lua assignment. It skips Lua comments and string
@@ -1645,6 +1656,15 @@ default. A custom `effect` replaces that body, so it must retain a top-level
 There is no `dynamic_country_ideas` API, because HOI4 does not load that
 container. Validation reports `unsupported_dynamic_country_ideas` as an error
 when old generated content still contains it.
+
+### Defines methods
+
+| Method | Description |
+|--------|-------------|
+| `list_defines(include_vanilla=False, *, namespace=None) -> list[tuple[str, str]]` | Sorted `(namespace, key)` pairs of the mod's Lua defines, optionally including inherited vanilla defines or filtering by namespace. |
+| `get_define(namespace, key, default=..., *, include_vanilla=True) -> DefineValue` | Gets the literal value of `NDefines.<namespace>.<key>` from the mod or inherited game files. |
+| `set_define(namespace, key, value, *, path=None, root=None) -> None` | Stages a source-preserving literal Lua define override in `common/defines/*.lua` for strings, ints, floats, booleans, or flat scalar arrays. |
+| `delete_define(namespace, key) -> None` | Stages deletion of a mod-authored Lua define while keeping comments and unrelated Lua statements; raises `ReadOnlyError` for vanilla-only defines. |
 
 ## Release gate
 
@@ -1773,6 +1793,8 @@ and political rendering and procedural generation require the `map` extra:
 | `import_decision_category_icon(name, src_image, *, size=(52, 40), resize_mode="contain", gfx_file=None, dds_compression="DXT5", overwrite=False) -> str` | Stage a decision category icon and return its `GFX_decision_category_<name>` sprite |
 | `import_decision_category_picture(name, src_image, *, size=(114, 101), resize_mode="cover", gfx_file=None, dds_compression="DXT5", overwrite=False) -> str` | Stage a category banner and return its `GFX_decision_cat_picture_<name>` sprite |
 | `import_event_picture(name, src_image, *, news=False, size=None, resize_mode="cover", gfx_file=None, dds_compression="DXT5", overwrite=False) -> str` | Stage an event picture and return its `GFX_report_event_<name>` (or, with `news=True`, `GFX_news_event_<name>`) sprite |
+| `import_ui_sprite(sprite_name, src_image, *, texture_path=None, gfx_file=None, size=None, resize_mode="contain", dds_compression="DXT5", no_of_frames=None, overwrite=False) -> str` | Stage a custom UI sprite texture (preserving native size when `size=None`) and merge its `SpriteType` into `interface/*.gfx` |
+| `register_sprite(sprite_name, texturefile, *, gfx_file=None, no_of_frames=None, overwrite=False) -> str` | Stage a `SpriteType` declaration in `interface/*.gfx` pointing at `texturefile` (without requiring Pillow) |
 
 The `import_*` methods need Pillow (the `assets` extra). With
 `overwrite=False`, a different existing texture or sprite raises

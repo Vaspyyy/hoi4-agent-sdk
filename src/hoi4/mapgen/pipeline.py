@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -7,7 +8,14 @@ from PIL import Image  # type: ignore[import-not-found]
 
 from ..progress import ProgressCallback as EventProgressCallback
 from ..progress import report_progress
-from .hoi4_export import TotalConversionProfile, export_all_map_files
+from .hoi4_export import (
+    MapAdjacency,
+    RailwaySpec,
+    TotalConversionProfile,
+    WaterColormapInput,
+    export_all_map_files,
+    export_from_province_mask,
+)
 from .progress import CancelCallback, ProgressCallback
 from .province_generator import generate_provinces
 from .territory_generator import GenerationResult, generate_territories
@@ -69,6 +77,23 @@ def generate_and_export_map(
     config: MapGenerationConfig | None = None,
     hoi4_install: str | Path | None = None,
     total_conversion: TotalConversionProfile | None = None,
+    heightmap_image: Image.Image | None = None,
+    rivers_image: Image.Image | None = None,
+    terrain_bmp_image: Image.Image | None = None,
+    cities_image: Image.Image | None = None,
+    trees_image: Image.Image | None = None,
+    world_normal_image: Image.Image | None = None,
+    normal_strength: float = 1.0,
+    colormap_rgb_image: Image.Image | None = None,
+    colormap_water_images: WaterColormapInput | None = None,
+    custom_adjacencies: Sequence[MapAdjacency] | None = None,
+    adjacency_rules_text: str | None = None,
+    continents: Sequence[str] | None = None,
+    province_continents: Mapping[int, int | str] | None = None,
+    generate_positions: bool = False,
+    custom_railways: Sequence[RailwaySpec] | None = None,
+    custom_supply_nodes: Sequence[int | tuple[int, int]] | None = None,
+    wrap_east_west: bool = True,
     progress_fn: ProgressCallback | None = None,
     event_progress: EventProgressCallback | None = None,
     cancel_fn: CancelCallback | None = None,
@@ -122,6 +147,23 @@ def generate_and_export_map(
         mod_root,
         hoi4_install=hoi4_install,
         total_conversion=total_conversion,
+        heightmap_image=heightmap_image,
+        rivers_image=rivers_image,
+        terrain_bmp_image=terrain_bmp_image,
+        cities_image=cities_image,
+        trees_image=trees_image,
+        world_normal_image=world_normal_image,
+        normal_strength=normal_strength,
+        colormap_rgb_image=colormap_rgb_image,
+        colormap_water_images=colormap_water_images,
+        custom_adjacencies=custom_adjacencies,
+        adjacency_rules_text=adjacency_rules_text,
+        continents=continents,
+        province_continents=province_continents,
+        generate_positions=generate_positions,
+        custom_railways=custom_railways,
+        custom_supply_nodes=custom_supply_nodes,
+        wrap_east_west=wrap_east_west,
         progress_fn=_phase_callback(progress_fn, event_progress, 70, 30, "export"),
         cancel_fn=cancel_fn,
     )
@@ -136,3 +178,11 @@ def generate_and_export_map(
         message="Map generation complete",
     )
     return GeneratedMap(territories=territories, provinces=provinces, export_report=report)
+
+
+__all__ = [
+    "GeneratedMap",
+    "MapGenerationConfig",
+    "export_from_province_mask",
+    "generate_and_export_map",
+]

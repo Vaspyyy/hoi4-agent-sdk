@@ -141,6 +141,9 @@ def _event_from_block(block: Block, event_type: str, path: Path | None) -> Event
         event.picture = picture
     event.is_triggered_only = block.scalar("is_triggered_only") == "yes"
     event.fire_only_once = _read_bool(block, "fire_only_once")
+    event.timeout_days = _read_int(block, "timeout_days", fold=True)
+    event.hidden = _read_bool(block, "hidden", fold=True)
+    event.major = _read_bool(block, "major", fold=True)
     event.trigger = _block_body(block, "trigger")
     event.immediate = _block_body(block, "immediate")
     event.mean_time_to_happen = _block_body(block, "mean_time_to_happen")
@@ -162,13 +165,32 @@ def _parse_body(body: str) -> Block:
     return parse(body).root
 
 
-def _read_bool(block: Block, key: str) -> bool | None:
-    value = block.scalar(key)
-    if value == "yes":
+def _read_bool(block: Block, key: str, *, fold: bool = False) -> bool | None:
+    value = block.scalar(key, fold=fold)
+    if value is None:
+        return None
+    lowered = value.lower()
+    if lowered == "yes":
         return True
-    if value == "no":
+    if lowered == "no":
         return False
     return None
+
+
+def _read_int(block: Block, key: str, *, fold: bool = False) -> int | None:
+    value = block.scalar(key, fold=fold)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _format_int_scalar(value: int, label: str) -> str:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{label} must be an int, got {type(value).__name__}")
+    return str(value)
 
 
 def _block_body(block: Block, key: str) -> str:
@@ -304,12 +326,22 @@ def serialize_event(event: Event) -> str:
         parts.append(f"\t{line}")
     for line in _render_text_entries("desc", event.description, event.conditional_descriptions):
         parts.append(f"\t{line}")
-    parts.append(f"\tpicture = {quote(event.picture)}")
+    if event.picture:
+        parts.append(f"\tpicture = {quote(event.picture)}")
 
     if event.is_triggered_only:
         parts.append("\tis_triggered_only = yes")
     if event.fire_only_once is not None:
         parts.append(f"\tfire_only_once = {'yes' if event.fire_only_once else 'no'}")
+    if event.timeout_days is not None:
+        rendered_timeout = _format_int_scalar(
+            event.timeout_days, f"timeout_days of event '{event.id}'"
+        )
+        parts.append(f"\ttimeout_days = {rendered_timeout}")
+    if event.hidden is not None:
+        parts.append(f"\thidden = {'yes' if event.hidden else 'no'}")
+    if event.major is not None:
+        parts.append(f"\tmajor = {'yes' if event.major else 'no'}")
 
     for key, value in (
         ("trigger", event.trigger),
@@ -437,6 +469,22 @@ def _patch_event_body(event: Event, body: str) -> str:
     if event.fire_only_once != source.fire_only_once:
         value = None if event.fire_only_once is None else ("yes" if event.fire_only_once else "no")
         body = _set_scalar_near(body, "fire_only_once", value, anchors)
+    anchors = ("fire_only_once", *anchors)
+    if event.timeout_days != source.timeout_days:
+        value = (
+            None
+            if event.timeout_days is None
+            else _format_int_scalar(event.timeout_days, f"timeout_days of event '{event.id}'")
+        )
+        body = _set_scalar_near(body, "timeout_days", value, anchors, fold=True)
+    anchors = ("timeout_days", *anchors)
+    if event.hidden != source.hidden:
+        value = None if event.hidden is None else ("yes" if event.hidden else "no")
+        body = _set_scalar_near(body, "hidden", value, anchors, fold=True)
+    anchors = ("hidden", *anchors)
+    if event.major != source.major:
+        value = None if event.major is None else ("yes" if event.major else "no")
+        body = _set_scalar_near(body, "major", value, anchors, fold=True)
     for key, value, old in (
         ("trigger", event.trigger, source.trigger),
         ("immediate", event.immediate, source.immediate),
@@ -817,14 +865,36 @@ def _patch_conditional_entry(body: str, item: Assignment, entry: EventText) -> s
     return replace_assignment_body(body, span, inner)
 
 
-def _last_of(body: str, keys: tuple[str, ...]) -> Assignment | None:
+def _last_of(body: str, keys: tuple[str, ...], *, fold: bool = False) -> Assignment | None:
     """The last top-level assignment whose key is in ``keys``, or ``None``."""
 
+    wanted = {key.lower() for key in keys} if fold else set(keys)
     found: Assignment | None = None
     for item in _parse_body(body).assignments():
-        if item.name in keys:
+        name = item.name.lower() if fold else item.name
+        if name in wanted:
             found = item
     return found
+
+
+def _set_folded_scalar(body: str, key: str, value: str | None) -> str:
+    """Set or remove ``key = value`` matching ``key`` without regard to case."""
+
+    matches = [
+        item for item in _parse_body(body).assignments(key, fold=True) if item.op == "="
+    ]
+    if value is None:
+        for item in reversed(matches):
+            body = replace_assignment(body, _span(item), None)
+        return body
+    if not matches:
+        return set_scalar(body, key, value)
+    first = matches[0]
+    if type(first.value) is Scalar:
+        if first.value.value.lower() == value.lower():
+            return body
+        return body[: first.value.start] + value + body[first.value.end :]
+    return replace_assignment(body, _span(first), f"{first.name} = {value}")
 
 
 def _set_scalar_near(
@@ -834,13 +904,18 @@ def _set_scalar_near(
     anchors: tuple[str, ...],
     *,
     text: bool = False,
+    fold: bool = False,
 ) -> str:
     """Set ``key = value``; a new statement goes after the last of ``anchors``."""
 
-    if value is None or _parse_body(body).first(key) is not None:
+    if value is None or _parse_body(body).first(key, fold=fold) is not None:
+        if fold and not text:
+            return _set_folded_scalar(body, key, value)
         return _set_text_scalar(body, key, value) if text else set_scalar(body, key, value)
     rendered = quote(value) if text else value
-    return _insert_statement(body, f"{key} = {rendered}", after=_last_of(body, anchors))
+    return _insert_statement(
+        body, f"{key} = {rendered}", after=_last_of(body, anchors, fold=fold)
+    )
 
 
 def _set_block_before_options(body: str, key: str, value: str | None) -> str:
