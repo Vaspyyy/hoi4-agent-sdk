@@ -874,6 +874,25 @@ def _edges_from_ids(ids: np.ndarray, *, wrap_east_west: bool = True) -> set[tupl
     return set(zip(lo_values, hi_values, strict=True))
 
 
+def _wrap_seam_edges_from_ids(ids: np.ndarray) -> set[tuple[int, int]]:
+    """Find province pairs touching across HOI4's East-West cylindrical seam."""
+    if ids.shape[1] < 2:
+        return set()
+    left = ids[:, 0]
+    right = ids[:, -1]
+    mask = (left != right) & (left >= 0) & (right >= 0)
+    if not bool(np.any(mask)):
+        return set()
+    a = left[mask]
+    b = right[mask]
+    lo = np.minimum(a, b)
+    hi = np.maximum(a, b)
+    return {
+        (int(first), int(second))
+        for first, second in zip(lo.tolist(), hi.tolist(), strict=True)
+    }
+
+
 def compute_adjacencies(
     province_data: list[dict[str, Any]],
     province_image: Image.Image,
@@ -2142,6 +2161,7 @@ def _write_map_text_files(
     adjacencies: set[tuple[int, int]],
     coastal: set[int],
     *,
+    coastal_adjacencies: set[tuple[int, int]] | None = None,
     province_image: Image.Image | None = None,
     continents: Sequence[str] | None = None,
     custom_adjacencies: Sequence[MapAdjacency] | None = None,
@@ -2206,7 +2226,10 @@ def _write_map_text_files(
         map_dir / "supply_nodes.txt",
         custom_supply_nodes=custom_supply_nodes,
     )
-    adjacent_sea = _coastal_sea_neighbors(province_data, adjacencies)
+    adjacent_sea = _coastal_sea_neighbors(
+        province_data,
+        coastal_adjacencies if coastal_adjacencies is not None else adjacencies,
+    )
     export_buildings_txt(
         province_data, territory_data, map_dir / "buildings.txt", coastal, adjacent_sea
     )
@@ -2356,6 +2379,7 @@ def _export_all_map_files_impl(
         need_raster = (
             adjacencies is None
             or coastal is None
+            or (not wrap_east_west and bool(coastal))
             or validate_province_boxes
             or (generate_positions and precomputed_centroids is None)
         )
@@ -2377,15 +2401,28 @@ def _export_all_map_files_impl(
                 raise ValueError(
                     f"Province bounding box exceeds HOI4 engine limits: {summary}{extra}"
                 )
-        image_edges: set[tuple[int, int]] | None = None
-        if raster is not None and (adjacencies is None or coastal is None):
-            image_edges = _edges_from_ids(raster.ids, wrap_east_west=wrap_east_west)
+        # HOI4 always wraps provinces.bmp cylindrically East-West (x=W-1 <-> x=0)
+        # when checking coastal flags and port spawns, even on regional maps
+        # where land railways/topology use wrap_east_west=False.
         if adjacencies is None:
-            assert image_edges is not None
-            adjacencies = image_edges
+            assert raster is not None
+            adjacencies = _edges_from_ids(raster.ids, wrap_east_west=wrap_east_west)
+            coastal_adjacencies = (
+                adjacencies
+                if wrap_east_west
+                else adjacencies | _wrap_seam_edges_from_ids(raster.ids)
+            )
+        elif coastal is None:
+            assert raster is not None
+            coastal_adjacencies = adjacencies | _edges_from_ids(
+                raster.ids, wrap_east_west=True
+            )
+        elif not wrap_east_west and raster is not None:
+            coastal_adjacencies = adjacencies | _wrap_seam_edges_from_ids(raster.ids)
+        else:
+            coastal_adjacencies = adjacencies
         if coastal is None:
-            assert image_edges is not None
-            coastal = _coastal_from_edges(provinces, image_edges)
+            coastal = _coastal_from_edges(provinces, coastal_adjacencies)
         repaired_naval_count = 0
         if repair_naval_regions:
             territories, provinces, repaired_naval_count = repair_fractioned_naval_regions(
@@ -2439,6 +2476,7 @@ def _export_all_map_files_impl(
             territories,
             adjacencies,
             coastal,
+            coastal_adjacencies=coastal_adjacencies,
             province_image=province_image,
             continents=resolved_continents,
             custom_adjacencies=custom_adjacencies,

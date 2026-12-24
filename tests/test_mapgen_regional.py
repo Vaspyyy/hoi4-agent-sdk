@@ -767,7 +767,11 @@ class TestPrebakedProvinceMaskExport:
         assert progress_log[0] == 0 and progress_log[-1] == 100
         assert event_log[0].phase == "mask_decode" and event_log[-1].phase == "done"
 
-        # With wrap_east_west=False, Amman (6) on eastern edge does NOT wrap into Med Sea (100)!
+        # HOI4 always wraps provinces.bmp East-West (x=W-1 <-> x=0) for coastal
+        # flags and port spawns even when wrap_east_west=False disables wrapping
+        # for regional land railways/topology. Thus Amman (6) on x=23 wraps into
+        # Med Sea (100) on x=0 and must be coastal, while Jerusalem (3) and
+        # Negev (5) stay strictly inland.
         defs = {
             int(row[0]): row
             for row in csv.reader(
@@ -775,9 +779,11 @@ class TestPrebakedProvinceMaskExport:
                 delimiter=";",
             )
         }
-        assert defs[1][5] == "true" and defs[1][7] == "1"   # Tel Aviv: coastal, levant
-        assert defs[2][5] == "true" and defs[2][7] == "2"   # Sinai: coastal, egypt
-        assert defs[6][5] == "false" and defs[6][7] == "3"  # Amman: inland, arabia
+        assert defs[1][5] == "true" and defs[1][7] == "1"   # Tel Aviv: direct coast, levant
+        assert defs[2][5] == "true" and defs[2][7] == "2"   # Sinai: direct coast, egypt
+        assert defs[3][5] == "false" and defs[3][7] == "1"  # Jerusalem: inland, levant
+        assert defs[5][5] == "false" and defs[5][7] == "1"  # Negev: inland, levant
+        assert defs[6][5] == "true" and defs[6][7] == "3"   # Amman: E-W seam coast, arabia
         assert defs[100][4] == "sea" and defs[100][7] == "0"
 
         # State files carry custom manpower, VPs, resources, infrastructure.
@@ -804,6 +810,12 @@ class TestPrebakedProvinceMaskExport:
         for entry in buildings:
             pid = grid.province_at(entry.x, entry.z)
             assert pid in state_provs[entry.state_id]
+        spawns_by_state = {
+            entry.state_id: entry.adjacent_sea_province
+            for entry in buildings
+            if entry.building == "naval_base_spawn"
+        }
+        assert spawns_by_state == {1: 100, 3: 100}
 
         # Full SDK build-stage validation passes with ZERO errors and ZERO map warnings!
         issues = Mod(tmp_path).validate(stage="build")
@@ -1016,9 +1028,12 @@ class TestPrebakedProvinceMaskExport:
             csv.reader((tmp_path / "map/definition.csv").read_text(encoding="utf-8").splitlines(), delimiter=";")
         )
         assert len(def_rows) == 601  # null row + 600 provinces
-        # Exactly 20 coastal provinces (column 5 bordering sea column 4 across 20 rows).
+        # HOI4 always wraps provinces.bmp East-West cylindrically when evaluating
+        # coastal flags and port spawns, so both column 5 (bordering sea col 4)
+        # and east-edge column 29 (wrapping to sea col 0) are exported as coastal
+        # (40 total) even with wrap_east_west=False for regional railways/topology.
         coastal_rows = [row for row in def_rows[1:] if row[5] == "true"]
-        assert len(coastal_rows) == 20
+        assert len(coastal_rows) == 40
 
         # world_normal.bmp is half resolution and non-flat.
         wn = np.asarray(Image.open(tmp_path / "map/world_normal.bmp"))
@@ -1328,3 +1343,107 @@ def test_unowned_impassable_margin_state_skips_missing_state_owner_warning(
         if issue.code == "missing_state_owner"
     ]
     assert missing_owner_states == [2]
+
+
+def test_east_west_wrap_seam_coastal_and_port_spawn_with_non_wrapping_railways(
+    tmp_path: Path,
+) -> None:
+    from hoi4.map_editing import parse_map_buildings
+    from hoi4.mapgen import export_from_province_mask
+
+    # 32x16 regional map (wrap_east_west=False):
+    # Top band (y=0..7):
+    #   x=0..7:   prov 1 (ocean, SR 5)
+    #   x=8..15:  prov 2 (land, state 1)  -> direct coast to sea 1
+    #   x=16..23: prov 3 (land, state 1)  -> inland (only borders land + lake)
+    #   x=24..31: prov 4 (land, state 2)  -> touches sea 1 ONLY across x=31 <-> x=0
+    # Bottom band (y=8..15):
+    #   x=0..7:   prov 5 (land, state 3)  -> touches sea 1 at y=7|8, and touches
+    #                                        prov 6 ONLY across x=0 <-> x=31
+    #   x=8..23:  prov 7 (lake, SR 6)     -> separates prov 5 from inland states
+    #   x=24..31: prov 6 (land, state 4)  -> inland, touches prov 4 above and
+    #                                        prov 5 only across the E-W wrap seam
+    c_sea = (10, 40, 180)
+    c_lake = (40, 170, 210)
+    c_p2 = (180, 60, 40)
+    c_p3 = (60, 180, 60)
+    c_p4 = (180, 160, 40)
+    c_p5 = (160, 80, 180)
+    c_p6 = (200, 120, 70)
+    arr = np.zeros((16, 32, 3), dtype=np.uint8)
+    arr[0:8, 0:8] = c_sea
+    arr[0:8, 8:16] = c_p2
+    arr[0:8, 16:24] = c_p3
+    arr[0:8, 24:32] = c_p4
+    arr[8:16, 0:8] = c_p5
+    arr[8:16, 8:24] = c_lake
+    arr[8:16, 24:32] = c_p6
+    img = Image.fromarray(arr, mode="RGB")
+
+    provinces = [
+        {"province_id": 1, "rgb": c_sea, "type": "ocean", "territory_id": 5},
+        {"province_id": 2, "rgb": c_p2, "type": "land", "territory_id": 1},
+        {"province_id": 3, "rgb": c_p3, "type": "land", "territory_id": 1},
+        {"province_id": 4, "rgb": c_p4, "type": "land", "territory_id": 2},
+        {"province_id": 5, "rgb": c_p5, "type": "land", "territory_id": 3},
+        {"province_id": 6, "rgb": c_p6, "type": "land", "territory_id": 4},
+        {"province_id": 7, "rgb": c_lake, "type": "lake", "territory_id": 6},
+    ]
+    states = [
+        {"state_id": 1, "territory_type": "land", "province_ids": [2, 3]},
+        {"state_id": 2, "territory_type": "land", "province_ids": [4]},
+        {"state_id": 3, "territory_type": "land", "province_ids": [5]},
+        {"state_id": 4, "territory_type": "land", "province_ids": [6]},
+        {"state_id": 5, "territory_type": "ocean", "province_ids": [1]},
+        {"state_id": 6, "territory_type": "lake", "province_ids": [7]},
+    ]
+    export_from_province_mask(
+        img,
+        provinces,
+        tmp_path,
+        state_metadata=states,
+        wrap_east_west=False,
+    )
+
+    def_rows = {
+        int(row[0]): row
+        for row in csv.reader(
+            (tmp_path / "map/definition.csv").read_text(encoding="utf-8").splitlines(),
+            delimiter=";",
+        )
+        if row and row[0].isdigit()
+    }
+    # Direct coasts (2, 5) AND E-W wrap-seam coast (4) must be coastal; inland (3, 6) stay false.
+    assert def_rows[2][5] == "true"
+    assert def_rows[3][5] == "false"
+    assert def_rows[4][5] == "true"
+    assert def_rows[5][5] == "true"
+    assert def_rows[6][5] == "false"
+
+    buildings, malformed = parse_map_buildings(
+        (tmp_path / "map/buildings.txt").read_text(encoding="utf-8")
+    )
+    assert malformed == []
+    spawns_by_state = {
+        entry.state_id: entry.adjacent_sea_province
+        for entry in buildings
+        if entry.building == "naval_base_spawn"
+    }
+    assert spawns_by_state == {1: 1, 2: 1, 3: 1}
+
+    # Railways MUST still respect wrap_east_west=False: interior states 1-2-4 connect,
+    # while state 3 (prov 5) does NOT connect to state 4 (prov 6) across x=0 <-> x=31.
+    railways_lines = [
+        line.strip()
+        for line in (tmp_path / "map/railways.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    railway_paths = [
+        tuple(int(tok) for tok in line.split()[2:])
+        for line in railways_lines
+    ]
+    assert railway_paths, "expected interior railways between states 1, 2, and 4"
+    assert all(5 not in path for path in railway_paths), railway_paths
+    assert [
+        issue for issue in Mod(tmp_path).validate(stage="build") if issue.severity == "error"
+    ] == []
