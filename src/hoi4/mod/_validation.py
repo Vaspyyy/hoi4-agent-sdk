@@ -449,6 +449,11 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
         mod_tags, error = parse_tags(mod_colors)
         if error is not None:
             return [error]
+        if (
+            self._mod_replaces_path(Path("common/countries/colors.txt"))
+            or self._mod_replaces_path(Path("common/country_tags"))
+        ):
+            return []
         vanilla_tags, error = parse_tags(vanilla_colors)
         if error is not None:
             return [error]
