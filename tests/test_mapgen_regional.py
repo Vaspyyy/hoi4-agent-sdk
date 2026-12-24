@@ -1056,3 +1056,61 @@ def test_new_mapgen_public_exports() -> None:
     assert expected <= set(mapgen.__all__)
     for name in expected:
         assert hasattr(mapgen, name)
+
+
+def test_map_localization_keys_count_as_used_in_release_liveness(tmp_path: Path) -> None:
+    map_dir = tmp_path / "map"
+    (map_dir / "supplyareas").mkdir(parents=True)
+    (map_dir / "continent.txt").write_text(
+        "continents = {\n\tlevant\n\tarabia\n}\n",
+        encoding="utf-8",
+    )
+    (map_dir / "adjacency_rules.txt").write_text(
+        """adjacency_rule = {
+    name = "BAB_EL_MANDEB_STRAIT"
+    is_disabled = {
+        has_global_flag = bab_el_mandeb_closed
+        tooltip = bab_el_mandeb_closed_tt
+    }
+    icon = 1
+}
+""",
+        encoding="utf-8",
+    )
+    (map_dir / "supplyareas" / "1-Levant.txt").write_text(
+        'supply_area = {\n\tid = 1\n\tname = "CUSTOM_SUPPLY_AREA_NAME"\n\tstates = { 1 }\n}\n',
+        encoding="utf-8",
+    )
+    mod = Mod(tmp_path)
+    for key, text in {
+        "PROV1": "Jerusalem",
+        "PROV2048": "Haifa",
+        "SUPPLYAREA_1": "Levant Supply Area",
+        "CUSTOM_SUPPLY_AREA_NAME": "Levant Supply Area",
+        "levant": "Levant",
+        "levant_adj": "Levantine",
+        "arabia": "Arabia",
+        "arabia_adj": "Arabian",
+        "BAB_EL_MANDEB_STRAIT": "Bab el-Mandeb",
+        "bab_el_mandeb_closed_tt": "Closed by blockade",
+        "PROV_NOT_A_PROVINCE": "Unused bogus key",
+        "UNRELATED_UNUSED_KEY": "Unused key",
+    }.items():
+        mod.set_loc(key, text)
+
+    report = mod.analyze_content_liveness()
+    for used_key in (
+        "PROV1",
+        "PROV2048",
+        "SUPPLYAREA_1",
+        "CUSTOM_SUPPLY_AREA_NAME",
+        "levant",
+        "levant_adj",
+        "arabia",
+        "arabia_adj",
+        "BAB_EL_MANDEB_STRAIT",
+        "bab_el_mandeb_closed_tt",
+    ):
+        assert used_key not in report.unused_localization, used_key
+    assert "PROV_NOT_A_PROVINCE" in report.unused_localization
+    assert "UNRELATED_UNUSED_KEY" in report.unused_localization
