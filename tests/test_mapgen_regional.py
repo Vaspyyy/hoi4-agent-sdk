@@ -1516,3 +1516,47 @@ def test_position_rounding_boundary_rechecks_province_membership(tmp_path: Path)
         assert small_grid.province_at(float(f"{x:.3f}"), float(f"{z:.3f}")) == pid
     assert f"{reconciled[1][0]:.3f}" == "0.500"
     assert f"{reconciled[2][1]:.3f}" == "9.500"
+
+
+def test_repair_x_crossings_rejects_connectivity_breaking_candidates() -> None:
+    from collections import deque
+
+    from hoi4.mapgen import find_x_crossings, repair_x_crossings
+
+    # Every candidate replacement at the central crossing (1, 1) removes an
+    # articulation pixel from provinces 1..4; repair_x_crossings must reject all
+    # connectivity-breaking moves rather than splitting a province.
+    matrix = [
+        [5, 1, 2, 6],
+        [1, 1, 2, 2],
+        [3, 3, 4, 4],
+        [7, 3, 4, 8],
+    ]
+    palette = {pid: (pid * 25, 40 + pid * 15, 220 - pid * 20) for pid in range(1, 9)}
+    arr = np.array([[palette[pid] for pid in row] for row in matrix], dtype=np.uint8)
+    img = Image.fromarray(arr, mode="RGB")
+
+    assert find_x_crossings(img, wrap_east_west=False) == [(1, 1)]
+    repaired, changed = repair_x_crossings(img, wrap_east_west=False)
+    assert changed == 0
+    out_arr = np.asarray(repaired)
+    assert np.array_equal(out_arr, arr)
+    assert find_x_crossings(repaired, wrap_east_west=False) == [(1, 1)]
+
+    # Verify every province 1..4 remains a single 4-connected component.
+    for pid in (1, 2, 3, 4):
+        coords = {
+            (int(r), int(c))
+            for r, c in np.argwhere(np.all(out_arr == np.array(palette[pid]), axis=-1))
+        }
+        assert len(coords) == 3
+        start = next(iter(coords))
+        seen = {start}
+        q = deque([start])
+        while q:
+            r, c = q.popleft()
+            for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
+                if (nr, nc) in coords and (nr, nc) not in seen:
+                    seen.add((nr, nc))
+                    q.append((nr, nc))
+        assert seen == coords, f"province {pid} was disconnected: {coords}"

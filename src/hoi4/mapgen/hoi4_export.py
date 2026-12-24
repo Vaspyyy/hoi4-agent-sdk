@@ -444,10 +444,11 @@ def repair_x_crossings(
     """Deterministically eliminate 2x2 X-crossings while preserving province connectivity.
 
     Replaces one corner pixel per invalid 2x2 window with an orthogonal neighbor
-    from the same window, preferring simple points (preserving local 4-connectivity),
+    from the same window, requiring a local simple point (preserving 4-connectivity),
     avoiding new crossings, never erasing a 1-pixel province, and (when
     ``province_data`` is provided) preserving ``province_type`` (land vs sea) and
-    ``territory_id`` boundaries.
+    ``territory_id`` boundaries. Crossings where every candidate would disconnect
+    its province are left untouched rather than splitting a province.
 
     Returns:
         ``(repaired_rgb_image, pixels_changed)``.
@@ -511,10 +512,14 @@ def repair_x_crossings(
                 (wy + 1, wx1, br, tr),
                 (wy + 1, wx1, br, bl),
             )
-            best_score: tuple[int, int, int, int, int, int, int, int, int] | None = None
+            best_score: tuple[int, int, int, int, int, int, int, int] | None = None
             best_move: tuple[int, int, int, int] | None = None
             for py, px, old_color, new_color in options:
                 if old_color == new_color or counts.get(old_color, 0) <= 1:
+                    continue
+                if not _is_local_simple_point(
+                    packed, py, px, old_color, wrap_east_west=wrap_east_west
+                ):
                     continue
                 before = _incident_x_crossings(packed, py, px, wrap_east_west=wrap_east_west)
                 packed[py, px] = new_color
@@ -522,9 +527,6 @@ def repair_x_crossings(
                 packed[py, px] = old_color
                 if after >= before:
                     continue
-                simple = _is_local_simple_point(
-                    packed, py, px, old_color, wrap_east_west=wrap_east_west
-                )
                 same_type = (
                     color_type.get(old_color) == color_type.get(new_color)
                     if old_color in color_type and new_color in color_type
@@ -537,7 +539,6 @@ def repair_x_crossings(
                 )
                 score = (
                     0 if after == 0 else 1,
-                    0 if simple else 1,
                     0 if same_type else 1,
                     0 if same_territory else 1,
                     after - before,
