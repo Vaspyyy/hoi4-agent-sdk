@@ -1462,7 +1462,7 @@ def validate_state(
             )
         )
 
-    if not state.owner and known_tags is not None:
+    if not state.owner and not state.impassable and known_tags is not None:
         errors.append(
             ValidationIssue(
                 message=f"State {state.id} has no owner",

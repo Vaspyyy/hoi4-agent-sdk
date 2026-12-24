@@ -1291,3 +1291,40 @@ def test_map_localization_keys_count_as_used_in_release_liveness(tmp_path: Path)
         assert used_key not in report.unused_localization, used_key
     assert "PROV_NOT_A_PROVINCE" in report.unused_localization
     assert "UNRELATED_UNUSED_KEY" in report.unused_localization
+
+
+def test_unowned_impassable_margin_state_skips_missing_state_owner_warning(
+    tmp_path: Path,
+) -> None:
+    states_dir = tmp_path / "history" / "states"
+    states_dir.mkdir(parents=True)
+    (states_dir / "1-Margin.txt").write_text(
+        "state = {\n"
+        "\tid = 1\n"
+        '\tname = "STATE_1"\n'
+        "\tmanpower = 1000\n"
+        "\tstate_category = wasteland\n"
+        "\timpassable = yes\n"
+        "\thistory = { }\n"
+        "\tprovinces = { 1 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (states_dir / "2-Playable.txt").write_text(
+        "state = {\n"
+        "\tid = 2\n"
+        '\tname = "STATE_2"\n'
+        "\tmanpower = 1000\n"
+        "\tstate_category = rural\n"
+        "\thistory = { }\n"
+        "\tprovinces = { 2 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    mod = Mod(tmp_path)
+    missing_owner_states = [
+        issue.state_id
+        for issue in mod.validate(stage="build")
+        if issue.code == "missing_state_owner"
+    ]
+    assert missing_owner_states == [2]
