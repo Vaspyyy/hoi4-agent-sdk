@@ -241,7 +241,12 @@ def _packed_pixels(image: Image.Image) -> np.ndarray:
 
 
 def _packed_color(item: Mapping[str, Any]) -> int:
-    return int(item["R"]) << 16 | int(item["G"]) << 8 | int(item["B"])
+    if "R" in item and "G" in item and "B" in item:
+        return int(item["R"]) << 16 | int(item["G"]) << 8 | int(item["B"])
+    raw = item.get("rgb", item.get("color"))
+    if raw is not None and len(raw) == 3:
+        return int(raw[0]) << 16 | int(raw[1]) << 8 | int(raw[2])
+    raise KeyError("Province metadata entry must provide R/G/B, rgb, or color")
 
 
 def _decode_province_raster(
@@ -295,6 +300,511 @@ def _province_id_array(
         if item.get("province_type") in _WATER_TYPES
     }
     return raster.ids, np.isin(raster.ids, list(water_ids))
+
+
+def _is_x_crossing_2x2(tl: int, tr: int, bl: int, br: int) -> bool:
+    if tl in (tr, bl) or br in (tr, bl):
+        return False
+    # Either all 4 corners are distinct, or it is a diagonal checkerboard (tl == br and tr == bl).
+    return (tl != br and tr != bl) or (tl == br and tr == bl)
+
+
+def _find_x_crossing_coords(packed: np.ndarray, *, wrap_east_west: bool = False) -> list[tuple[int, int]]:
+    height, width = int(packed.shape[0]), int(packed.shape[1])
+    if height < 2 or width < 2:
+        return []
+    tl = packed[:-1, :-1]
+    tr = packed[:-1, 1:]
+    bl = packed[1:, :-1]
+    br = packed[1:, 1:]
+    four_distinct = (
+        (tl != tr) & (tl != bl) & (tl != br) & (tr != bl) & (tr != br) & (bl != br)
+    )
+    checker = (tl == br) & (tr == bl) & (tl != tr)
+    ys, xs = np.where(four_distinct | checker)
+    coords: list[tuple[int, int]] = [
+        (int(x), int(y)) for y, x in zip(ys.tolist(), xs.tolist(), strict=True)
+    ]
+    if wrap_east_west and width >= 2:
+        wtl = packed[:-1, width - 1]
+        wtr = packed[:-1, 0]
+        wbl = packed[1:, width - 1]
+        wbr = packed[1:, 0]
+        w_four = (
+            (wtl != wtr) & (wtl != wbl) & (wtl != wbr) & (wtr != wbl) & (wtr != wbr) & (wbl != wbr)
+        )
+        w_check = (wtl == wbr) & (wtr == wbl) & (wtl != wtr)
+        for y in np.where(w_four | w_check)[0].tolist():
+            coords.append((width - 1, int(y)))
+    coords.sort(key=lambda item: (item[1], item[0]))
+    return coords
+
+
+def find_x_crossings(
+    provinces_image: Image.Image,
+    *,
+    wrap_east_west: bool = False,
+) -> list[tuple[int, int]]:
+    """Return sorted ``(x, y)`` top-left coordinates of every invalid 2x2 X-crossing.
+
+    Flags both 4-distinct-province corners and diagonal checkerboards, which HOI4
+    rejects with ``Map invalid X crossing``.
+    """
+
+    packed = _packed_pixels(provinces_image)
+    return _find_x_crossing_coords(packed, wrap_east_west=wrap_east_west)
+
+
+def _incident_x_crossings(
+    packed: np.ndarray,
+    py: int,
+    px: int,
+    *,
+    wrap_east_west: bool,
+) -> int:
+    height, width = int(packed.shape[0]), int(packed.shape[1])
+    count = 0
+    for dy in (-1, 0):
+        wy = py + dy
+        if wy < 0 or wy + 1 >= height:
+            continue
+        for dx in (-1, 0):
+            wx = px + dx
+            if wrap_east_west:
+                wx0 = wx % width
+                wx1 = (wx + 1) % width
+            else:
+                if wx < 0 or wx + 1 >= width:
+                    continue
+                wx0 = wx
+                wx1 = wx + 1
+            if _is_x_crossing_2x2(
+                int(packed[wy, wx0]),
+                int(packed[wy, wx1]),
+                int(packed[wy + 1, wx0]),
+                int(packed[wy + 1, wx1]),
+            ):
+                count += 1
+    return count
+
+
+def _is_local_simple_point(
+    packed: np.ndarray,
+    py: int,
+    px: int,
+    color: int,
+    *,
+    wrap_east_west: bool,
+) -> bool:
+    """Return True if removing ``(py, px)`` preserves local 4-connectivity of ``color``."""
+
+    height, width = int(packed.shape[0]), int(packed.shape[1])
+
+    def has_color(ny: int, nx: int) -> bool:
+        if ny < 0 or ny >= height:
+            return False
+        if wrap_east_west:
+            nx %= width
+        elif nx < 0 or nx >= width:
+            return False
+        return int(packed[ny, nx]) == color
+
+    ring: set[tuple[int, int]] = set()
+    ortho_neighbors: list[tuple[int, int]] = []
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            if has_color(py + dy, px + dx):
+                ring.add((dy, dx))
+                if abs(dy) + abs(dx) == 1:
+                    ortho_neighbors.append((dy, dx))
+    if len(ortho_neighbors) <= 1:
+        return True
+    visited: set[tuple[int, int]] = {ortho_neighbors[0]}
+    queue: deque[tuple[int, int]] = deque([ortho_neighbors[0]])
+    while queue:
+        cy, cx = queue.popleft()
+        for step_y, step_x in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nxt = (cy + step_y, cx + step_x)
+            if nxt in ring and nxt not in visited:
+                visited.add(nxt)
+                queue.append(nxt)
+    return all(nb in visited for nb in ortho_neighbors)
+
+
+def repair_x_crossings(
+    provinces_image: Image.Image,
+    *,
+    wrap_east_west: bool = False,
+    max_passes: int = 32,
+) -> tuple[Image.Image, int]:
+    """Deterministically eliminate 2x2 X-crossings while preserving province connectivity.
+
+    Replaces one corner pixel per invalid 2x2 window with an orthogonal neighbor
+    from the same window, preferring simple points (preserving local 4-connectivity),
+    avoiding new crossings, and never erasing a 1-pixel province.
+
+    Returns:
+        ``(repaired_rgb_image, pixels_changed)``.
+
+    Raises:
+        ValueError: ``max_passes`` is less than 1.
+    """
+
+    if max_passes < 1:
+        raise ValueError(f"max_passes must be >= 1, got {max_passes}")
+    packed = _packed_pixels(provinces_image).copy()
+    height, width = int(packed.shape[0]), int(packed.shape[1])
+    if height < 2 or width < 2:
+        return provinces_image.convert("RGB").copy(), 0
+
+    unique_colors, unique_counts = np.unique(packed, return_counts=True)
+    counts: dict[int, int] = {
+        int(color): int(count)
+        for color, count in zip(unique_colors.tolist(), unique_counts.tolist(), strict=True)
+    }
+
+    repairs = 0
+    for _ in range(max_passes):
+        coords = _find_x_crossing_coords(packed, wrap_east_west=wrap_east_west)
+        if not coords:
+            break
+        changed_in_pass = 0
+        for wx, wy in coords:
+            wx1 = (wx + 1) % width if wrap_east_west else wx + 1
+            tl = int(packed[wy, wx])
+            tr = int(packed[wy, wx1])
+            bl = int(packed[wy + 1, wx])
+            br = int(packed[wy + 1, wx1])
+            if not _is_x_crossing_2x2(tl, tr, bl, br):
+                continue
+
+            # 8 orthogonal single-pixel replacement candidates inside this 2x2 window.
+            options = (
+                (wy, wx, tl, tr),
+                (wy, wx, tl, bl),
+                (wy, wx1, tr, tl),
+                (wy, wx1, tr, br),
+                (wy + 1, wx, bl, tl),
+                (wy + 1, wx, bl, br),
+                (wy + 1, wx1, br, tr),
+                (wy + 1, wx1, br, bl),
+            )
+            best_score: tuple[int, int, int, int, int, int, int] | None = None
+            best_move: tuple[int, int, int, int] | None = None
+            for py, px, old_color, new_color in options:
+                if old_color == new_color or counts.get(old_color, 0) <= 1:
+                    continue
+                before = _incident_x_crossings(packed, py, px, wrap_east_west=wrap_east_west)
+                packed[py, px] = new_color
+                after = _incident_x_crossings(packed, py, px, wrap_east_west=wrap_east_west)
+                packed[py, px] = old_color
+                if after >= before:
+                    continue
+                simple = _is_local_simple_point(
+                    packed, py, px, old_color, wrap_east_west=wrap_east_west
+                )
+                score = (
+                    0 if after == 0 else 1,
+                    0 if simple else 1,
+                    after - before,
+                    -counts.get(old_color, 0),
+                    -counts.get(new_color, 0),
+                    py,
+                    px,
+                )
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_move = (py, px, old_color, new_color)
+
+            if best_move is not None:
+                py, px, old_color, new_color = best_move
+                packed[py, px] = new_color
+                counts[old_color] = counts.get(old_color, 1) - 1
+                counts[new_color] = counts.get(new_color, 0) + 1
+                repairs += 1
+                changed_in_pass += 1
+        if changed_in_pass == 0:
+            break
+
+    rgb = np.empty((height, width, 3), dtype=np.uint8)
+    rgb[..., 0] = ((packed >> 16) & 0xFF).astype(np.uint8)
+    rgb[..., 1] = ((packed >> 8) & 0xFF).astype(np.uint8)
+    rgb[..., 2] = (packed & 0xFF).astype(np.uint8)
+    return Image.fromarray(rgb, mode="RGB"), repairs
+
+
+def _oversized_boxes_from_raster(
+    raster: _ProvinceRaster,
+    *,
+    max_width: int | None = None,
+    max_height: int | None = None,
+) -> list[dict[str, int]]:
+    limit_w = max_width if max_width is not None else max(1, raster.width // 8 - 2)
+    limit_h = max_height if max_height is not None else max(1, raster.height // 8 - 2)
+    if limit_w < 1 or limit_h < 1:
+        raise ValueError(f"max_width and max_height must be >= 1, got ({limit_w}, {limit_h})")
+    num_provinces = int(raster.sorted_ids.size)
+    if num_provinces == 0:
+        return []
+    flat = raster.dense.ravel()
+    valid = flat >= 0
+    if not np.any(valid):
+        return []
+    indices = flat[valid]
+    flat_pos = np.flatnonzero(valid)
+    ys, xs = np.divmod(flat_pos, raster.width)
+
+    min_x = np.full(num_provinces, raster.width, dtype=np.int64)
+    max_x = np.full(num_provinces, -1, dtype=np.int64)
+    min_y = np.full(num_provinces, raster.height, dtype=np.int64)
+    max_y = np.full(num_provinces, -1, dtype=np.int64)
+    np.minimum.at(min_x, indices, xs)
+    np.maximum.at(max_x, indices, xs)
+    np.minimum.at(min_y, indices, ys)
+    np.maximum.at(max_y, indices, ys)
+
+    present = max_x >= 0
+    box_w = max_x - min_x + 1
+    box_h = max_y - min_y + 1
+    oversized = np.flatnonzero(present & ((box_w > limit_w) | (box_h > limit_h)))
+    rows: list[dict[str, int]] = []
+    for idx in oversized.tolist():
+        rows.append(
+            {
+                "province_id": int(raster.sorted_ids[idx]),
+                "width": int(box_w[idx]),
+                "height": int(box_h[idx]),
+                "max_width": int(limit_w),
+                "max_height": int(limit_h),
+                "min_x": int(min_x[idx]),
+                "max_x": int(max_x[idx]),
+                "min_y": int(min_y[idx]),
+                "max_y": int(max_y[idx]),
+            }
+        )
+    rows.sort(key=lambda item: item["province_id"])
+    return rows
+
+
+def find_oversized_province_boxes(
+    province_data: Sequence[Mapping[str, Any]],
+    province_image: Image.Image,
+    *,
+    max_width: int | None = None,
+    max_height: int | None = None,
+) -> list[dict[str, int]]:
+    """Return provinces whose bounding box exceeds HOI4's ``TOO LARGE BOX`` limit.
+
+    By default uses HOI4's engine thresholds (``width > W // 8 - 2`` or
+    ``height > H // 8 - 2``, i.e. ``>= W // 8 - 1`` / ``>= H // 8 - 1``).
+    """
+
+    raster = _decode_province_raster(province_data, province_image)
+    return _oversized_boxes_from_raster(raster, max_width=max_width, max_height=max_height)
+
+
+def _sea_adjacency_graph(
+    sea_ids: set[int],
+    adjacencies: set[tuple[int, int]],
+) -> dict[int, set[int]]:
+    graph: dict[int, set[int]] = {pid: set() for pid in sea_ids}
+    for first, second in adjacencies:
+        if first in sea_ids and second in sea_ids:
+            graph[first].add(second)
+            graph[second].add(first)
+    return graph
+
+
+def _connected_components_in_set(
+    members: Sequence[int],
+    graph: Mapping[int, set[int]],
+) -> list[list[int]]:
+    member_set = set(members)
+    visited: set[int] = set()
+    components: list[list[int]] = []
+    for start in sorted(member_set):
+        if start in visited:
+            continue
+        comp: list[int] = []
+        queue: deque[int] = deque([start])
+        visited.add(start)
+        while queue:
+            node = queue.popleft()
+            comp.append(node)
+            for nb in sorted(graph.get(node, ())):
+                if nb in member_set and nb not in visited:
+                    visited.add(nb)
+                    queue.append(nb)
+        comp.sort()
+        components.append(comp)
+    # Main component first: largest province count, tie-break smallest min province ID.
+    components.sort(key=lambda item: (-len(item), item[0]))
+    return components
+
+
+def find_fractioned_naval_regions(
+    territory_data: Sequence[Mapping[str, Any]],
+    province_data: Sequence[Mapping[str, Any]],
+    adjacencies: set[tuple[int, int]],
+) -> list[dict[str, Any]]:
+    """Return naval strategic regions whose sea provinces are not 4-connected.
+
+    HOI4 rejects disconnected naval strategic regions with
+    ``MAP_ERROR: Naval strategic region ... is fractioned!``.
+    """
+
+    sea_ids = {
+        _integer_id(item["province_id"])
+        for item in province_data
+        if str(item.get("province_type", "land")).strip().lower() in _OCEAN_TYPES
+    }
+    if not sea_ids:
+        return []
+    graph = _sea_adjacency_graph(sea_ids, adjacencies)
+
+    by_territory: dict[int, list[int]] = {}
+    for province in province_data:
+        tid = province.get("territory_id")
+        if tid not in (None, ""):
+            by_territory.setdefault(_integer_id(tid), []).append(
+                _integer_id(province["province_id"])
+            )
+
+    findings: list[dict[str, Any]] = []
+    for territory in sorted(territory_data, key=lambda item: _integer_id(item["territory_id"])):
+        tid = _integer_id(territory["territory_id"])
+        members = by_territory.get(tid) or [
+            _integer_id(value) for value in territory.get("province_ids", [])
+        ]
+        sea_members = sorted({pid for pid in members if pid in sea_ids})
+        if len(sea_members) <= 1:
+            continue
+        if len(sea_members) != len(set(members)) and (
+            str(territory.get("territory_type", "land")).strip().lower() not in _OCEAN_TYPES
+        ):
+            continue
+        components = _connected_components_in_set(sea_members, graph)
+        if len(components) > 1:
+            detached = sorted(pid for comp in components[1:] for pid in comp)
+            findings.append(
+                {
+                    "territory_id": tid,
+                    "components": components,
+                    "detached_provinces": detached,
+                }
+            )
+    return findings
+
+
+def repair_fractioned_naval_regions(
+    territory_data: Sequence[Mapping[str, Any]],
+    province_data: Sequence[Mapping[str, Any]],
+    adjacencies: set[tuple[int, int]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Repair fractioned naval strategic regions so every naval region is 4-connected.
+
+    Detached sea province components are reassigned to the adjacent naval strategic
+    region sharing the most sea borders (tie-breaking on smallest region ID), or split
+    into a new naval region if isolated from all other sea regions.
+
+    Returns:
+        ``(repaired_territories, repaired_provinces, provinces_moved)``.
+    """
+
+    territories = [dict(item) for item in territory_data]
+    provinces = [dict(item) for item in province_data]
+    for item in provinces:
+        item["province_id"] = _integer_id(item["province_id"])
+        if item.get("territory_id") not in (None, ""):
+            item["territory_id"] = _integer_id(item["territory_id"])
+    for item in territories:
+        item["territory_id"] = _integer_id(item["territory_id"])
+        item["province_ids"] = [_integer_id(value) for value in item.get("province_ids", [])]
+
+    sea_ids = {
+        int(item["province_id"])
+        for item in provinces
+        if str(item.get("province_type", "land")).strip().lower() in _OCEAN_TYPES
+    }
+    if not sea_ids:
+        return territories, provinces, 0
+
+    graph = _sea_adjacency_graph(sea_ids, adjacencies)
+    prov_by_id = {int(item["province_id"]): item for item in provinces}
+    terr_by_id = {int(item["territory_id"]): item for item in territories}
+
+    # Synchronise territory_id on provinces and province_ids on naval territories.
+    naval_tids: set[int] = set()
+    prov_to_tid: dict[int, int] = {}
+    for territory in territories:
+        tid = int(territory["territory_id"])
+        members = [
+            int(p["province_id"])
+            for p in provinces
+            if p.get("territory_id") not in (None, "") and int(p["territory_id"]) == tid
+        ]
+        if not members:
+            members = list(territory["province_ids"])
+        if members and all(pid in sea_ids for pid in members):
+            naval_tids.add(tid)
+            territory["province_ids"] = sorted(set(members))
+            for pid in territory["province_ids"]:
+                prov_to_tid[pid] = tid
+                if pid in prov_by_id:
+                    prov_by_id[pid]["territory_id"] = tid
+
+    next_tid = max(terr_by_id, default=0) + 1
+    moved = 0
+    for _ in range(max(1, len(sea_ids) + 1)):
+        changed = False
+        for tid in sorted(naval_tids):
+            territory = terr_by_id[tid]
+            members = territory["province_ids"]
+            if len(members) <= 1:
+                continue
+            components = _connected_components_in_set(members, graph)
+            if len(components) <= 1:
+                continue
+            # Keep main component in this region; reassign every detached component.
+            main_component = components[0]
+            territory["province_ids"] = list(main_component)
+            for detached in components[1:]:
+                neighbor_scores: dict[int, int] = {}
+                for pid in detached:
+                    for nb in graph.get(pid, ()):
+                        nb_tid = prov_to_tid.get(nb)
+                        if nb_tid is not None and nb_tid != tid and nb_tid in naval_tids:
+                            neighbor_scores[nb_tid] = neighbor_scores.get(nb_tid, 0) + 1
+                if neighbor_scores:
+                    target_tid = min(
+                        neighbor_scores,
+                        key=lambda cand: (-neighbor_scores[cand], cand),
+                    )
+                    target = terr_by_id[target_tid]
+                    target["province_ids"] = sorted(set(target["province_ids"]) | set(detached))
+                else:
+                    target_tid = next_tid
+                    next_tid += 1
+                    new_territory: dict[str, Any] = {
+                        "territory_id": target_tid,
+                        "territory_type": territory.get("territory_type", "ocean"),
+                        "province_ids": sorted(detached),
+                    }
+                    territories.append(new_territory)
+                    terr_by_id[target_tid] = new_territory
+                    naval_tids.add(target_tid)
+                for pid in detached:
+                    prov_to_tid[pid] = target_tid
+                    if pid in prov_by_id:
+                        prov_by_id[pid]["territory_id"] = target_tid
+                moved += len(detached)
+                changed = True
+        if not changed:
+            break
+
+    return territories, provinces, moved
 
 
 def _edges_from_ids(ids: np.ndarray, *, wrap_east_west: bool = True) -> set[tuple[int, int]]:
@@ -1292,7 +1802,9 @@ def export_buildings_txt(
             sea_province = adjacent_sea.get(province_id, 0)
             lines.append(f"{state_id};naval_base_spawn;{x:.2f};10.00;{y:.2f};0.00;{sea_province}")
             lines.append(f"{state_id};coastal_bunker;{x:.2f};10.00;{y:.2f};0.00;0")
-    _write(path, "\n".join(lines) + ("\n" if lines else ""))
+    # HOI4 treats a trailing newline in map/buildings.txt as an empty final row
+    # ("invalid arguments count"); match vanilla map/buildings.txt with no EOF newline.
+    _write(path, "\n".join(lines))
 
 
 def _normalise_supply_nodes(
@@ -1772,6 +2284,9 @@ def _export_all_map_files_impl(
     custom_railways: Sequence[RailwaySpec] | None = None,
     custom_supply_nodes: Sequence[int | tuple[int, int]] | None = None,
     wrap_east_west: bool = True,
+    repair_crossings: bool = False,
+    repair_naval_regions: bool = True,
+    validate_province_boxes: bool = False,
     precomputed_raster: _ProvinceRaster | None = None,
     precomputed_centroids: Mapping[int, tuple[float, float]] | None = None,
 ) -> dict[str, str]:
@@ -1794,9 +2309,19 @@ def _export_all_map_files_impl(
                 root, total_conversion, hoi4_install
             )
 
+        repaired_crossings_count = 0
+        if repair_crossings:
+            province_image, repaired_crossings_count = repair_x_crossings(
+                province_image, wrap_east_west=wrap_east_west
+            )
+            if repaired_crossings_count > 0:
+                precomputed_raster = None
+                precomputed_centroids = None
+
         need_raster = (
             adjacencies is None
             or coastal is None
+            or validate_province_boxes
             or (generate_positions and precomputed_centroids is None)
         )
         raster = (
@@ -1804,6 +2329,19 @@ def _export_all_map_files_impl(
             if precomputed_raster is not None
             else (_decode_province_raster(provinces, province_image) if need_raster else None)
         )
+        if validate_province_boxes:
+            assert raster is not None
+            oversized = _oversized_boxes_from_raster(raster)
+            if oversized:
+                summary = ", ".join(
+                    f"province {item['province_id']} ({item['width']}x{item['height']} "
+                    f"> {item['max_width']}x{item['max_height']})"
+                    for item in oversized[:10]
+                )
+                extra = f" (+{len(oversized) - 10} more)" if len(oversized) > 10 else ""
+                raise ValueError(
+                    f"Province bounding box exceeds HOI4 engine limits: {summary}{extra}"
+                )
         image_edges: set[tuple[int, int]] | None = None
         if raster is not None and (adjacencies is None or coastal is None):
             image_edges = _edges_from_ids(raster.ids, wrap_east_west=wrap_east_west)
@@ -1813,6 +2351,11 @@ def _export_all_map_files_impl(
         if coastal is None:
             assert image_edges is not None
             coastal = _coastal_from_edges(provinces, image_edges)
+        repaired_naval_count = 0
+        if repair_naval_regions:
+            territories, provinces, repaired_naval_count = repair_fractioned_naval_regions(
+                territories, provinces, adjacencies
+            )
         centroids = precomputed_centroids
         if generate_positions and centroids is None:
             assert raster is not None
@@ -1921,6 +2464,16 @@ def _export_all_map_files_impl(
             else {}
         ),
         **(
+            {"repaired_x_crossings": str(repaired_crossings_count)}
+            if repair_crossings
+            else {}
+        ),
+        **(
+            {"repaired_naval_provinces": str(repaired_naval_count)}
+            if repaired_naval_count > 0
+            else {}
+        ),
+        **(
             {"total_conversion": f"enabled ({scaffold_files} scaffold files)"}
             if total_conversion is not None
             else {}
@@ -1957,6 +2510,9 @@ def export_all_map_files(
     custom_railways: Sequence[RailwaySpec] | None = None,
     custom_supply_nodes: Sequence[int | tuple[int, int]] | None = None,
     wrap_east_west: bool = True,
+    repair_crossings: bool = False,
+    repair_naval_regions: bool = True,
+    validate_province_boxes: bool = False,
 ) -> dict[str, str]:
     """Export a generated or authored map, checking cancellation between phases.
 
@@ -1998,6 +2554,9 @@ def export_all_map_files(
         custom_railways=custom_railways,
         custom_supply_nodes=custom_supply_nodes,
         wrap_east_west=wrap_east_west,
+        repair_crossings=repair_crossings,
+        repair_naval_regions=repair_naval_regions,
+        validate_province_boxes=validate_province_boxes,
     )
 
 
@@ -2217,6 +2776,9 @@ def export_from_province_mask(
     custom_supply_nodes: Sequence[int | tuple[int, int]] | None = None,
     wrap_east_west: bool = True,
     strict_colors: bool = False,
+    repair_crossings: bool = False,
+    repair_naval_regions: bool = True,
+    validate_province_boxes: bool = False,
     progress_fn: ProgressCallback | None = None,
     event_progress: EventProgressCallback | None = None,
     cancel_fn: CancelCallback | None = None,
@@ -2247,6 +2809,10 @@ def export_from_province_mask(
         message="Decoding pre-baked province mask",
     )
 
+    if repair_crossings:
+        provinces_image, _ = repair_x_crossings(
+            provinces_image, wrap_east_west=wrap_east_west
+        )
     states_input = state_metadata if state_metadata is not None else territory_metadata
     provinces, territories = _normalise_mask_metadata(province_metadata, states_input)
     raster = _decode_province_raster(provinces, provinces_image)
@@ -2318,6 +2884,9 @@ def export_from_province_mask(
         custom_railways=custom_railways,
         custom_supply_nodes=custom_supply_nodes,
         wrap_east_west=wrap_east_west,
+        repair_crossings=False,
+        repair_naval_regions=repair_naval_regions,
+        validate_province_boxes=validate_province_boxes,
         precomputed_raster=raster,
         precomputed_centroids=centroids,
     )

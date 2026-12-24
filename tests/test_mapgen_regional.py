@@ -1052,10 +1052,157 @@ def test_new_mapgen_public_exports() -> None:
         "export_from_province_mask",
         "export_map_bitmaps",
         "export_positions_txt",
+        "find_fractioned_naval_regions",
+        "find_oversized_province_boxes",
+        "find_x_crossings",
+        "repair_fractioned_naval_regions",
+        "repair_x_crossings",
     }
     assert expected <= set(mapgen.__all__)
     for name in expected:
         assert hasattr(mapgen, name)
+
+
+def test_export_buildings_txt_has_no_trailing_newline(tmp_path: Path) -> None:
+    from hoi4.mapgen import export_buildings_txt
+
+    provinces = [
+        {"province_id": 1, "province_type": "land", "territory_id": 1, "x": 10.0, "y": 20.0},
+        {"province_id": 2, "province_type": "ocean", "territory_id": 2, "x": 30.0, "y": 20.0},
+    ]
+    territories = [
+        {"territory_id": 1, "territory_type": "land", "province_ids": [1]},
+        {"territory_id": 2, "territory_type": "ocean", "province_ids": [2]},
+    ]
+    out = tmp_path / "buildings.txt"
+    export_buildings_txt(provinces, territories, out, coastal={1}, adjacent_sea={1: 2})
+    raw = out.read_text(encoding="utf-8")
+    assert raw != ""
+    assert not raw.endswith("\n"), "HOI4 parses trailing newline in buildings.txt as invalid row"
+    assert len(raw.splitlines()) == 4
+
+
+def test_x_crossing_detection_and_deterministic_repair(tmp_path: Path) -> None:
+    from hoi4.mapgen import (
+        export_from_province_mask,
+        find_x_crossings,
+        repair_x_crossings,
+    )
+
+    c1, c2, c3, c4 = (200, 10, 10), (10, 200, 10), (10, 10, 200), (200, 200, 10)
+    arr = np.zeros((8, 8, 3), dtype=np.uint8)
+    arr[:4, :4] = c1
+    arr[:4, 4:] = c2
+    arr[4:, :4] = c3
+    arr[4:, 4:] = c4
+    img = Image.fromarray(arr, mode="RGB")
+
+    assert find_x_crossings(img, wrap_east_west=False) == [(3, 3)]
+    assert find_x_crossings(img, wrap_east_west=True) == [(3, 3), (7, 3)]
+
+    repaired1, changed1 = repair_x_crossings(img, wrap_east_west=False)
+    repaired2, changed2 = repair_x_crossings(img, wrap_east_west=False)
+    assert changed1 == 1 and changed2 == 1
+    assert np.array_equal(np.asarray(repaired1), np.asarray(repaired2))
+    assert find_x_crossings(repaired1, wrap_east_west=False) == []
+    surviving = {tuple(int(v) for v in row) for row in np.asarray(repaired1).reshape(-1, 3)}
+    assert surviving == {c1, c2, c3, c4}
+
+    chk = np.zeros((6, 6, 3), dtype=np.uint8)
+    chk[:3, :3] = c1
+    chk[:3, 3:] = c2
+    chk[3:, :3] = c2
+    chk[3:, 3:] = c1
+    chk_img = Image.fromarray(chk, mode="RGB")
+    assert find_x_crossings(chk_img) == [(2, 2)]
+    chk_rep, chk_changed = repair_x_crossings(chk_img)
+    assert chk_changed >= 1
+    assert find_x_crossings(chk_rep) == []
+
+    province_metadata = [
+        {"province_id": 1, "rgb": c1, "type": "land", "territory_id": 1},
+        {"province_id": 2, "rgb": c2, "type": "land", "territory_id": 1},
+        {"province_id": 3, "rgb": c3, "type": "land", "territory_id": 1},
+        {"province_id": 4, "rgb": c4, "type": "ocean", "territory_id": 2},
+    ]
+    export_from_province_mask(
+        img,
+        province_metadata,
+        tmp_path / "mod_repaired",
+        wrap_east_west=False,
+        repair_crossings=True,
+    )
+    exported_bmp = Image.open(tmp_path / "mod_repaired" / "map" / "provinces.bmp")
+    assert find_x_crossings(exported_bmp, wrap_east_west=False) == []
+
+
+def test_province_box_size_validation(tmp_path: Path) -> None:
+    from hoi4.mapgen import export_from_province_mask, find_oversized_province_boxes
+
+    # 128x64 canvas -> default HOI4 limits: max_w = 128//8 - 2 = 14, max_h = 64//8 - 2 = 6.
+    c_ok, c_tall, c_fill = (20, 120, 20), (20, 40, 200), (140, 140, 140)
+    arr = np.full((64, 128, 3), c_fill, dtype=np.uint8)
+    arr[0:6, 0:14] = c_ok
+    arr[10:17, 20:25] = c_tall
+    img = Image.fromarray(arr, mode="RGB")
+    provinces = [
+        {"province_id": 1, "rgb": c_ok, "type": "land", "territory_id": 1},
+        {"province_id": 2, "rgb": c_tall, "type": "ocean", "territory_id": 2},
+        {"province_id": 3, "rgb": c_fill, "type": "ocean", "territory_id": 2},
+    ]
+    oversized = find_oversized_province_boxes(provinces, img)
+    oversized_ids = [item["province_id"] for item in oversized]
+    assert 1 not in oversized_ids
+    assert 2 in oversized_ids
+    tall_info = next(item for item in oversized if item["province_id"] == 2)
+    assert (tall_info["width"], tall_info["height"]) == (5, 7)
+    assert (tall_info["max_width"], tall_info["max_height"]) == (14, 6)
+
+    with pytest.raises(ValueError, match="Province bounding box exceeds HOI4 engine limits"):
+        export_from_province_mask(
+            img,
+            provinces,
+            tmp_path / "mod_oversized",
+            wrap_east_west=False,
+            validate_province_boxes=True,
+        )
+
+
+def test_fractioned_naval_region_detection_and_auto_repair() -> None:
+    from hoi4.mapgen import (
+        find_fractioned_naval_regions,
+        repair_fractioned_naval_regions,
+    )
+
+    provinces = [
+        {"province_id": 10, "province_type": "ocean", "territory_id": 100},
+        {"province_id": 11, "province_type": "ocean", "territory_id": 100},
+        {"province_id": 12, "province_type": "ocean", "territory_id": 100},
+        {"province_id": 13, "province_type": "ocean", "territory_id": 101},
+        {"province_id": 14, "province_type": "ocean", "territory_id": 101},
+        {"province_id": 15, "province_type": "ocean", "territory_id": 100},
+    ]
+    territories = [
+        {"territory_id": 100, "territory_type": "ocean", "province_ids": [10, 11, 12, 15]},
+        {"territory_id": 101, "territory_type": "ocean", "province_ids": [13, 14]},
+    ]
+    adjacencies = {(10, 11), (12, 13), (13, 14)}
+
+    findings = find_fractioned_naval_regions(territories, provinces, adjacencies)
+    assert len(findings) == 1
+    assert findings[0]["territory_id"] == 100
+    assert findings[0]["detached_provinces"] == [12, 15]
+
+    rep_territories, rep_provinces, moved = repair_fractioned_naval_regions(
+        territories, provinces, adjacencies
+    )
+    assert moved == 2
+    assert find_fractioned_naval_regions(rep_territories, rep_provinces, adjacencies) == []
+    by_pid = {p["province_id"]: p["territory_id"] for p in rep_provinces}
+    assert by_pid[10] == 100 and by_pid[11] == 100
+    assert by_pid[12] == 101
+    assert by_pid[15] == 102
+    assert any(t["territory_id"] == 102 and t["province_ids"] == [15] for t in rep_territories)
 
 
 def test_map_localization_keys_count_as_used_in_release_liveness(tmp_path: Path) -> None:

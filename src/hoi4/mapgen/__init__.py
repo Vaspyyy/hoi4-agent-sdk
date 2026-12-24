@@ -27,6 +27,11 @@ from .hoi4_export import (
     export_supply_nodes,
     export_territory_definitions,
     export_territory_history,
+    find_fractioned_naval_regions,
+    find_oversized_province_boxes,
+    find_x_crossings,
+    repair_fractioned_naval_regions,
+    repair_x_crossings,
 )
 from .pipeline import GeneratedMap, MapGenerationConfig, generate_and_export_map
 from .progress import CancelCallback, GenerationCancelled, ProgressCallback
@@ -69,7 +74,12 @@ __all__ = [
     "export_supply_nodes",
     "export_territory_definitions",
     "export_territory_history",
+    "find_fractioned_naval_regions",
+    "find_oversized_province_boxes",
+    "find_x_crossings",
     "generate_and_export_map",
     "generate_provinces",
     "generate_territories",
+    "repair_fractioned_naval_regions",
+    "repair_x_crossings",
 ]
