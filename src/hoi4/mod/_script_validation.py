@@ -3,22 +3,27 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from pathlib import Path
 from typing import Literal
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 
+from .._disk_cache import DiskAnalysis, string_list
+from .._file_cache import cached_file_result
 from ..localisation import (
     DEFAULT_LOCALISATION_LANGUAGE,
 )
 from ..script_references import (
     COUNTRY,
     DYNAMIC_TAG_RE,
+    EVENT_EFFECTS,
     UNKNOWN,
     ScriptOwner,
     ScriptRef,
     event_key,
     fragment_owner,
     is_country_tag,
+    is_dynamic,
 )
 from ..script_vocabulary import (
     GameScriptVocabulary,
@@ -31,7 +36,7 @@ from ..states import (
     find_state_file,
     read_state,
 )
-from ..syntax import Assignment, Block, parse
+from ..syntax import Assignment, Block, Document, parse
 from ..textio import read_text
 from ..types import (
     Event,
@@ -40,6 +45,7 @@ from ..types import (
     ValidationIssue,
 )
 from ..validation import (
+    event_is_hidden,
     validate_event,
 )
 from ._catalogs import CatalogsLayer
@@ -68,6 +74,104 @@ _HISTORY_OWNERS = frozenset({"country_history", "state_history"})
 _HIRED_IDEA_CATEGORIES = frozenset(
     {"political_advisor", "army_chief", "navy_chief", "air_chief", "high_command", "theorist"}
 )
+_FOCUS_VISIBLE_EFFECT_FIELDS = frozenset(
+    {"completion_reward", "select_effect", "cancel_effect", "bypass_effect", "complete_tooltip"}
+)
+_DECISION_VISIBLE_EFFECT_FIELDS = frozenset(
+    {"complete_effect", "remove_effect", "timeout_effect", "cancel_effect"}
+)
+_FOCUS_DEF_KEYS = frozenset({"focus", "shared_focus", "joint_focus"})
+_EVENT_OPTION_SKIP_KEYS = frozenset({"name", "trigger", "ai_chance", "original_recipient_only"})
+_NON_EFFECT_SUBBLOCKS = frozenset(
+    {"limit", "trigger", "ai_chance", "ai_will_do", "modifier", "mean_time_to_happen"}
+)
+
+
+def _extract_hidden_events_from_text(text: str) -> tuple[frozenset[str], frozenset[str]]:
+    doc = parse(text)
+    hidden_all: set[str] = set()
+    hidden_titled: set[str] = set()
+    for item in doc.root.assignments():
+        if item.block is None or item.key.value.lower() not in EVENT_EFFECTS:
+            continue
+        ev_id = item.block.scalar("id")
+        if not ev_id:
+            continue
+        if (item.block.scalar("hidden", fold=True) or "").lower() == "yes":
+            ev_key = event_key(ev_id)
+            hidden_all.add(ev_key)
+            if item.block.first("title", fold=True) is not None:
+                hidden_titled.add(ev_key)
+    return frozenset(hidden_all), frozenset(hidden_titled)
+
+
+def _decode_hidden_events(data: object) -> tuple[frozenset[str], frozenset[str]]:
+    if not isinstance(data, list) or len(data) != 2:
+        raise TypeError("stored hidden events must be [all, titled]")
+    return frozenset(string_list(data[0])), frozenset(string_list(data[1]))
+
+
+_HIDDEN_EVENTS_ON_DISK: DiskAnalysis[tuple[frozenset[str], frozenset[str]]] = DiskAnalysis(
+    "hidden_events",
+    lambda pair: [sorted(pair[0]), sorted(pair[1])],
+    _decode_hidden_events,
+)
+
+
+def _scan_visible_effect_calls(
+    block: Block,
+    doc: Document,
+    known_scripted_effects: Collection[str],
+    *,
+    skip_keys: Collection[str] = (),
+) -> tuple[list[tuple[str, str, int, int]], list[tuple[str, int, int]]]:
+    """Collect unwrapped event fires and scripted-effect calls outside ``hidden_effect``."""
+
+    event_calls: list[tuple[str, str, int, int]] = []
+    se_calls: list[tuple[str, int, int]] = []
+    skip_set = frozenset(skip_keys)
+
+    def walk(current: Block, *, in_hidden: bool, top: bool = False) -> None:
+        for item in current.assignments():
+            if item.op != "=":
+                continue
+            key_raw = item.key.value
+            lowered = key_raw.lower()
+            if top and lowered in skip_set:
+                continue
+            inner = item.block
+            if lowered == "hidden_effect":
+                if inner is not None:
+                    walk(inner, in_hidden=True)
+                continue
+            if lowered in _NON_EFFECT_SUBBLOCKS:
+                continue
+            if lowered in EVENT_EFFECTS:
+                if not in_hidden:
+                    target_id: str | None = None
+                    offset = item.start
+                    if item.scalar is not None:
+                        target_id = item.scalar
+                    elif inner is not None:
+                        found_id = inner.first("id", fold=True)
+                        if found_id is not None and found_id.scalar is not None:
+                            target_id = found_id.scalar
+                            offset = found_id.value.start
+                    if target_id and not is_dynamic(target_id):
+                        line, col = doc.line_col(offset)
+                        event_calls.append((target_id, key_raw, line, col))
+                continue
+            if not in_hidden and lowered in known_scripted_effects and (
+                inner is not None or (item.scalar or "").lower() == "yes"
+            ):
+                line, col = doc.line_col(item.start)
+                se_calls.append((lowered, line, col))
+                continue
+            if inner is not None:
+                walk(inner, in_hidden=in_hidden)
+
+    walk(block, in_hidden=False, top=True)
+    return event_calls, se_calls
 
 
 def _core_effect_message(ref: ScriptRef) -> str:
@@ -646,7 +750,296 @@ class ScriptValidationLayer(StatesLayer, CatalogsLayer):
                             severity="info",
                         )
             errors.extend(self._idea_tooltip_findings(owner, file_path))
+        errors.extend(self._validate_hidden_event_tooltips(entries=entries))
         return errors
+
+    def _inherited_hidden_events(self) -> tuple[set[str], set[str]]:
+        """Return ``(hidden_event_keys, titled_hidden_event_keys)`` for inherited events."""
+
+        cached_all = self._scan_cache.get("inherited_hidden_events")
+        cached_titled = self._scan_cache.get("inherited_hidden_events_titled")
+        if cached_all is not None and cached_titled is not None:
+            return cached_all, cached_titled
+        hidden_all: set[str] = set()
+        hidden_titled: set[str] = set()
+        base = self._base_content
+        if base is not None:
+            for relative, source in base.glob("events", "*.txt").items():
+                if self._mod_hides_inherited(relative):
+                    continue
+                try:
+                    file_all, file_titled = cached_file_result(
+                        "hidden_events",
+                        source,
+                        _extract_hidden_events_from_text,
+                        disk=_HIDDEN_EVENTS_ON_DISK,
+                    )
+                except (OSError, ValueError):
+                    continue
+                hidden_all.update(file_all)
+                hidden_titled.update(file_titled)
+        self._scan_cache["inherited_hidden_events"] = hidden_all
+        self._scan_cache["inherited_hidden_events_titled"] = hidden_titled
+        return hidden_all, hidden_titled
+
+    def _validate_hidden_event_tooltips(
+        self,
+        *,
+        entries: list[tuple[str, str, str | None, str | None]] | None = None,
+    ) -> list[ValidationIssue]:
+        """Warn when player-visible effects fire ``hidden = yes`` events outside ``hidden_effect``."""
+
+        mod_hidden: dict[str, bool] = {}
+        mod_visible: set[str] = set()
+        for event in self._events.values():
+            key = event_key(event.id)
+            if event_is_hidden(event):
+                mod_hidden[key] = bool(event.title or event.conditional_titles)
+            else:
+                mod_visible.add(key)
+
+        own_texts = self._own_script_texts(("common", "events"))
+        parsed_files: list[tuple[str, str, Document]] = []
+        scripted_effects: dict[str, tuple[str, str, Document, Block]] = {}
+
+        for path, relative, text in own_texts:
+            try:
+                doc = parse(text)
+            except ValueError:
+                continue
+            path_str = str(path)
+            if relative.startswith("events/"):
+                for item in doc.root.assignments():
+                    if item.block is None or item.key.value.lower() not in EVENT_EFFECTS:
+                        continue
+                    ev_id = item.block.scalar("id")
+                    if not ev_id:
+                        continue
+                    ev_key = event_key(ev_id)
+                    if ev_key in mod_hidden or ev_key in mod_visible:
+                        continue
+                    if (item.block.scalar("hidden", fold=True) or "").lower() == "yes":
+                        mod_hidden[ev_key] = item.block.first("title", fold=True) is not None
+                    else:
+                        mod_visible.add(ev_key)
+            elif relative.startswith("common/scripted_effects/"):
+                for item in doc.root.assignments():
+                    if item.block is not None:
+                        scripted_effects[item.key.value.lower()] = (
+                            item.key.value,
+                            path_str,
+                            doc,
+                            item.block,
+                        )
+            parsed_files.append((path_str, relative, doc))
+
+        if not mod_hidden and self._base_content is None:
+            return []
+
+        inherited_hidden: tuple[set[str], set[str]] | None = None
+
+        def lookup_hidden(target_id: str) -> tuple[bool, bool]:
+            nonlocal inherited_hidden
+            k = event_key(target_id)
+            if k in mod_hidden:
+                return True, mod_hidden[k]
+            if k in mod_visible:
+                return False, False
+            if self._base_content is not None:
+                if inherited_hidden is None:
+                    inherited_hidden = self._inherited_hidden_events()
+                hidden_all, hidden_titled = inherited_hidden
+                if k in hidden_all:
+                    return True, k in hidden_titled
+            return False, False
+
+        known_se_names = frozenset(scripted_effects)
+        se_hidden_calls: dict[str, list[tuple[str, str, int, int, bool]]] = {}
+        se_callees: dict[str, set[str]] = {}
+        for se_lower, (_, _, se_doc, se_block) in scripted_effects.items():
+            ev_calls, callees = _scan_visible_effect_calls(se_block, se_doc, known_se_names)
+            for target_id, effect_key, line, col in ev_calls:
+                is_hid, has_title = lookup_hidden(target_id)
+                if is_hid:
+                    se_hidden_calls.setdefault(se_lower, []).append(
+                        (target_id, effect_key, line, col, has_title)
+                    )
+            if callees:
+                se_callees[se_lower] = {callee for callee, _, _ in callees}
+
+        issues: list[ValidationIssue] = []
+
+        def emit_direct(
+            owner_kind: str,
+            owner_id: str,
+            file_path: str | None,
+            target_id: str,
+            effect_key: str,
+            line: int,
+            col: int,
+            has_title: bool,
+        ) -> None:
+            detail = (
+                "HOI4 still prints an event tooltip for hidden = yes events unless wrapped "
+                "in hidden_effect = { ... }."
+                if has_title
+                else "HOI4 displays \"Gets event ''.\" in player tooltips for untitled "
+                "hidden = yes events unless wrapped in hidden_effect = { ... }."
+            )
+            issues.append(
+                self._script_ref_error(
+                    f"{owner_kind} '{owner_id}' fires hidden event '{target_id}' via "
+                    f"'{effect_key}' outside hidden_effect = {{ ... }}. {detail}",
+                    "hidden_event_outside_hidden_effect",
+                    owner_kind,
+                    owner_id,
+                    file_path,
+                    event_id=target_id,
+                    severity="warning",
+                    line=line,
+                    column=col,
+                )
+            )
+
+        visible_se_roots: dict[str, tuple[str, str]] = {}
+
+        def inspect_block(
+            block: Block,
+            doc: Document,
+            owner_kind: str,
+            owner_id: str,
+            file_path: str | None,
+            *,
+            skip_keys: Collection[str] = (),
+        ) -> None:
+            ev_calls, callees = _scan_visible_effect_calls(
+                block, doc, known_se_names, skip_keys=skip_keys
+            )
+            for target_id, effect_key, line, col in ev_calls:
+                is_hid, has_title = lookup_hidden(target_id)
+                if is_hid:
+                    emit_direct(
+                        owner_kind, owner_id, file_path, target_id, effect_key, line, col, has_title
+                    )
+            for callee_lower, _, _ in callees:
+                visible_se_roots.setdefault(callee_lower, (owner_kind, owner_id))
+
+        if entries is not None:
+            for script, kind, obj_id, file_path in entries:
+                if not script:
+                    continue
+                try:
+                    doc = parse(script)
+                except ValueError:
+                    continue
+                inspect_block(doc.root, doc, kind, obj_id or "", file_path)
+        else:
+            for path_str, relative, doc in parsed_files:
+                if relative.startswith("common/national_focus/"):
+                    focus_blocks: list[Block] = []
+                    for item in doc.root.assignments():
+                        if item.block is None:
+                            continue
+                        low = item.key.value.lower()
+                        if low in _FOCUS_DEF_KEYS:
+                            focus_blocks.append(item.block)
+                        elif low == "focus_tree":
+                            for child in item.block.assignments():
+                                if (
+                                    child.block is not None
+                                    and child.key.value.lower() in _FOCUS_DEF_KEYS
+                                ):
+                                    focus_blocks.append(child.block)
+                    for focus_block in focus_blocks:
+                        focus_id = focus_block.scalar("id") or ""
+                        for field in focus_block.assignments():
+                            if (
+                                field.block is not None
+                                and field.key.value.lower() in _FOCUS_VISIBLE_EFFECT_FIELDS
+                            ):
+                                inspect_block(field.block, doc, "focus", focus_id, path_str)
+                elif relative.startswith("common/decisions/") and not relative.startswith(
+                    "common/decisions/categories/"
+                ):
+                    for cat_item in doc.root.assignments():
+                        if cat_item.block is None:
+                            continue
+                        for dec_item in cat_item.block.assignments():
+                            if dec_item.block is None:
+                                continue
+                            dec_id = dec_item.key.value
+                            for field in dec_item.block.assignments():
+                                if (
+                                    field.block is not None
+                                    and field.key.value.lower() in _DECISION_VISIBLE_EFFECT_FIELDS
+                                ):
+                                    inspect_block(field.block, doc, "decision", dec_id, path_str)
+                elif relative.startswith("events/"):
+                    for ev_item in doc.root.assignments():
+                        if (
+                            ev_item.block is None
+                            or ev_item.key.value.lower() not in EVENT_EFFECTS
+                        ):
+                            continue
+                        ev_id = ev_item.block.scalar("id") or ""
+                        ev_key = event_key(ev_id)
+                        if (
+                            ev_key in mod_hidden
+                            or (ev_item.block.scalar("hidden", fold=True) or "").lower() == "yes"
+                        ):
+                            continue
+                        for opt_block in ev_item.block.blocks("option", fold=True):
+                            inspect_block(
+                                opt_block,
+                                doc,
+                                "event",
+                                ev_id,
+                                path_str,
+                                skip_keys=_EVENT_OPTION_SKIP_KEYS,
+                            )
+
+        # Propagate visible scripted_effect invocations transitively.
+        visibly_invoked: dict[str, tuple[str, str]] = dict(visible_se_roots)
+        queue: deque[str] = deque(visible_se_roots)
+        while queue:
+            current = queue.popleft()
+            caller = visibly_invoked[current]
+            for callee in se_callees.get(current, ()):
+                if callee not in visibly_invoked:
+                    visibly_invoked[callee] = caller
+                    queue.append(callee)
+
+        for se_lower in sorted(visibly_invoked):
+            calls = se_hidden_calls.get(se_lower)
+            if not calls:
+                continue
+            se_name, se_path, _, _ = scripted_effects[se_lower]
+            caller_kind, caller_id = visibly_invoked[se_lower]
+            for target_id, effect_key, line, col, has_title in calls:
+                detail = (
+                    "HOI4 still prints an event tooltip for hidden = yes events unless wrapped "
+                    "in hidden_effect = { ... }."
+                    if has_title
+                    else "HOI4 displays \"Gets event ''.\" in player tooltips for untitled "
+                    "hidden = yes events unless wrapped in hidden_effect = { ... }."
+                )
+                issues.append(
+                    self._script_ref_error(
+                        f"scripted_effect '{se_name}' (invoked visibly by {caller_kind} "
+                        f"'{caller_id}') fires hidden event '{target_id}' via '{effect_key}' "
+                        f"outside hidden_effect = {{ ... }}. {detail}",
+                        "hidden_event_outside_hidden_effect",
+                        "scripted_effect",
+                        se_name,
+                        se_path,
+                        event_id=target_id,
+                        severity="warning",
+                        line=line,
+                        column=col,
+                    )
+                )
+
+        return issues
 
     def _idea_tooltip_findings(
         self, owner: ScriptOwner, file_path: str | None
@@ -767,7 +1160,6 @@ class ScriptValidationLayer(StatesLayer, CatalogsLayer):
         from ..characters import CountryLeaderRole
         from ..politics import RULING_PARTIES
         from ..syntax import parse
-        from ..validation import event_is_hidden
 
         errors: list[ValidationIssue] = []
 

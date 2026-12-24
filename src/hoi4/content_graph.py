@@ -67,6 +67,8 @@ class LivenessSource(Protocol):
 
     def _character_scope_names(self) -> frozenset[str]: ...
 
+    def _pending_script_texts(self) -> dict[Path, str | None]: ...
+
 
 _BARE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]+")
 
@@ -539,8 +541,17 @@ def _script_fragments(mod: LivenessSource) -> list[str]:
         path for path, relative, _ in own_scripts if relative.startswith("history/countries/")
     }
     interface = mod.mod_root / "interface"
+    pending_texts = mod._pending_script_texts()
+    seen_gui_paths: set[Path] = set()
+    for path, text in sorted(pending_texts.items()):
+        if path.suffix.lower() == ".gui" and path.is_relative_to(interface):
+            seen_gui_paths.add(path)
+            if text is not None:
+                fragments.append(text)
     if interface.is_dir():
         for path in sorted(interface.rglob("*.gui")):
+            if path.resolve(strict=False) in seen_gui_paths or path in seen_gui_paths:
+                continue
             try:
                 fragments.append(read_text(path))
             except (OSError, ValueError):
@@ -688,31 +699,54 @@ def _authored_localization_keys(mod: LivenessSource) -> set[str]:
     return {key.split(":", 1)[0] for key in authored if key in mod._loc_entries}
 
 
+_PROVINCE_LOC_RE = re.compile(r"^PROV[0-9]+$")
+
+
+def _pending_map_texts(mod: LivenessSource) -> dict[Path, str | None]:
+    pending_map = getattr(mod, "_map_file_updates", None)
+    if not isinstance(pending_map, dict):
+        return {}
+    result: dict[Path, str | None] = {}
+    for key, value in pending_map.items():
+        if value is not None and not isinstance(value, str):
+            continue
+        if isinstance(key, Path):
+            path = key if key.is_absolute() else mod.mod_root / key
+        elif isinstance(key, str):
+            path = mod.mod_root / key
+        else:
+            continue
+        result[path] = value
+    return result
+
+
+def _read_effective_map_text(path: Path, pending_texts: dict[Path, str | None]) -> str | None:
+    if path in pending_texts:
+        return pending_texts[path]
+    if not path.is_file():
+        return None
+    try:
+        return read_text(path)
+    except (OSError, ValueError):
+        return None
+
+
 def _strategic_region_localization_keys(mod: LivenessSource) -> set[str]:
     """Localization keys named by ``strategic_region = { name = ... }`` in the mod."""
 
     keys: set[str] = set()
     regions_dir = mod.mod_root / "map" / "strategicregions"
-    pending_map = getattr(mod, "_map_file_updates", None)
-    pending_texts: dict[Path, str | None] = (
-        pending_map if isinstance(pending_map, dict) else {}
-    )
+    pending_texts = _pending_map_texts(mod)
     paths: set[Path] = set(regions_dir.glob("*.txt")) if regions_dir.is_dir() else set()
     paths.update(
         path
         for path in pending_texts
-        if isinstance(path, Path) and path.parent == regions_dir and path.suffix == ".txt"
+        if path.parent == regions_dir and path.suffix == ".txt"
     )
     for path in sorted(paths):
-        if path in pending_texts:
-            text = pending_texts[path]
-            if text is None:
-                continue
-        else:
-            try:
-                text = read_text(path)
-            except (OSError, ValueError):
-                continue
+        text = _read_effective_map_text(path, pending_texts)
+        if text is None:
+            continue
         try:
             root = parse(text).root
         except ValueError:
@@ -721,6 +755,73 @@ def _strategic_region_localization_keys(mod: LivenessSource) -> set[str]:
             name = block.scalar("name", fold=True)
             if name:
                 keys.add(name)
+    return keys
+
+
+def _map_localization_keys(mod: LivenessSource) -> set[str]:
+    """Return localization keys referenced by map definition files.
+
+    Covers strategic regions, supply areas, ``map/continent.txt`` entries
+    (``<continent>`` and ``<continent>_adj``), and ``map/adjacency_rules.txt``
+    rule names and nested ``tooltip`` scalars.
+    """
+
+    keys = _strategic_region_localization_keys(mod)
+    pending_texts = _pending_map_texts(mod)
+
+    supply_dir = mod.mod_root / "map" / "supplyareas"
+    supply_paths: set[Path] = set(supply_dir.glob("*.txt")) if supply_dir.is_dir() else set()
+    supply_paths.update(
+        path
+        for path in pending_texts
+        if path.parent == supply_dir and path.suffix == ".txt"
+    )
+    for path in sorted(supply_paths):
+        text = _read_effective_map_text(path, pending_texts)
+        if text is None:
+            continue
+        try:
+            root = parse(text).root
+        except ValueError:
+            continue
+        for block in root.blocks("supply_area", fold=True):
+            name = block.scalar("name", fold=True)
+            if name:
+                keys.add(name)
+
+    continent_text = _read_effective_map_text(mod.mod_root / "map" / "continent.txt", pending_texts)
+    if continent_text is not None:
+        try:
+            continent_root = parse(continent_text).root
+        except ValueError:
+            pass
+        else:
+            for block in continent_root.blocks("continents", fold=True):
+                for item in block.values():
+                    if item.value:
+                        keys.update((item.value, f"{item.value}_adj"))
+
+    rules_text = _read_effective_map_text(
+        mod.mod_root / "map" / "adjacency_rules.txt", pending_texts
+    )
+    if rules_text is not None:
+        try:
+            rules_root = parse(rules_text).root
+        except ValueError:
+            pass
+        else:
+            for rule in rules_root.blocks("adjacency_rule", fold=True):
+                name = rule.scalar("name", fold=True)
+                if name:
+                    keys.add(name)
+                for assignment, _ in rule.walk():
+                    if (
+                        assignment.key.value.lower() == "tooltip"
+                        and isinstance(assignment.value, Scalar)
+                        and assignment.value.value
+                    ):
+                        keys.add(assignment.value.value)
+
     return keys
 
 
@@ -739,7 +840,13 @@ def _known_localization_uses(mod: LivenessSource) -> set[str]:
     for decision in mod._decisions.values():
         result.update((decision.id, f"{decision.id}_desc"))
         if decision.custom_cost_text:
-            result.add(decision.custom_cost_text)
+            result.update(
+                (
+                    decision.custom_cost_text,
+                    f"{decision.custom_cost_text}_blocked",
+                    f"{decision.custom_cost_text}_tooltip",
+                )
+            )
     for category in mod._decision_categories.values():
         result.add(category.id)
     for character in mod._characters.values():
@@ -759,7 +866,7 @@ def _known_localization_uses(mod: LivenessSource) -> set[str]:
         result.update((ideology.id, f"{ideology.id}_desc"))
         for subtype in ideology.types:
             result.update((subtype.name, f"{subtype.name}_desc"))
-    result.update(_strategic_region_localization_keys(mod))
+    result.update(_map_localization_keys(mod))
     known_tags = set(mod._vanilla_tags) | set(mod._countries)
     for key in mod._loc_entries:
         normalized = key.split(":", 1)[0]
@@ -767,8 +874,8 @@ def _known_localization_uses(mod: LivenessSource) -> set[str]:
         if prefix in known_tags:
             result.add(normalized)
         if normalized.startswith(
-            ("FACTION_NAME_", "STATE_", "STRATEGICREGION_", "VICTORY_POINTS_")
-        ):
+            ("FACTION_NAME_", "STATE_", "STRATEGICREGION_", "SUPPLYAREA_", "VICTORY_POINTS_")
+        ) or _PROVINCE_LOC_RE.fullmatch(normalized):
             result.add(normalized)
     return {key for key in result if key}
 

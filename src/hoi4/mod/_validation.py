@@ -22,6 +22,7 @@ from ..countries import (
     country_color_tags,
 )
 from ..events import event_namespace
+from ..paths import EVENT_NAMESPACE_RE
 from ..idea_icons import (
     resolve_idea_sprite,
 )
@@ -82,6 +83,49 @@ _LOC_KEY_INDEXES = ("validation_loc_keys", "validation_mod_loc_keys")
 
 
 _LOCALIZATION_HEADER_RE = re.compile(r"^l_[A-Za-z_]+\s*:")
+
+_SCRIPTED_GUI_EFFECT_SUFFIXES: tuple[str, ...] = (
+    "_control_right_click",
+    "_shift_right_click",
+    "_alt_right_click",
+    "_control_shift_click",
+    "_shift_control_click",
+    "_control_click",
+    "_shift_click",
+    "_alt_click",
+    "_right_click",
+    "_middle_click",
+    "_click",
+)
+
+_SCRIPTED_GUI_TRIGGER_SUFFIXES: tuple[str, ...] = (
+    "_control_right_click_enabled",
+    "_shift_right_click_enabled",
+    "_alt_right_click_enabled",
+    "_control_shift_click_enabled",
+    "_shift_control_click_enabled",
+    "_control_click_enabled",
+    "_shift_click_enabled",
+    "_alt_click_enabled",
+    "_right_click_enabled",
+    "_middle_click_enabled",
+    "_click_enabled",
+    "_visible",
+    "_enabled",
+)
+
+_DYNAMIC_LIST_CONTAINER_KEYS: tuple[str, ...] = (
+    "entry_container",
+    "country_scope_entry_container",
+    "state_scope_entry_container",
+)
+
+
+def _strip_scripted_gui_suffix(key: str, suffixes: tuple[str, ...]) -> str:
+    for suffix in suffixes:
+        if key.endswith(suffix) and len(key) > len(suffix):
+            return key[: -len(suffix)]
+    return key
 
 
 def _source_file_findings(
@@ -175,7 +219,17 @@ def _source_file_findings(
                     (
                         span
                         for span in top_level_assignments(category_body)
-                        if span.key in {"icon", "allowed", "visible"}
+                        if span.key
+                        in {
+                            "icon",
+                            "picture",
+                            "priority",
+                            "scripted_gui",
+                            "visibility_type",
+                            "allowed",
+                            "visible",
+                            "on_map_area",
+                        }
                     ),
                     None,
                 )
@@ -250,7 +304,7 @@ def _validate_source_tree(mod_root: Path) -> list[ValidationIssue]:
         directory = mod_root / directory_name
         if not directory.is_dir():
             continue
-        for suffix in ("*.txt", "*.gfx"):
+        for suffix in ("*.txt", "*.gfx", "*.gui"):
             script_paths.update(path for path in directory.rglob(suffix) if path.is_file())
     descriptor = mod_root / "descriptor.mod"
     if descriptor.is_file():
@@ -395,6 +449,11 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
         mod_tags, error = parse_tags(mod_colors)
         if error is not None:
             return [error]
+        if (
+            self._mod_replaces_path(Path("common/countries/colors.txt"))
+            or self._mod_replaces_path(Path("common/country_tags"))
+        ):
+            return []
         vanilla_tags, error = parse_tags(vanilla_colors)
         if error is not None:
             return [error]
@@ -598,6 +657,23 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
             or f"GFX_decision_category_{icon}" in sprites
         )
 
+    @staticmethod
+    def _decision_category_picture_known(picture: str, sprites: set[str]) -> bool:
+        """Whether a decision category ``picture`` names a sprite.
+
+        Category banners normally use full ``GFX_decision_cat_picture_...``
+        (or ``GFX_decision_cat_...`` / ``GFX_decision_category_...``) names;
+        vanilla categories also omit the ``GFX_`` or category prefix.
+        """
+
+        return (
+            picture in sprites
+            or f"GFX_{picture}" in sprites
+            or f"GFX_decision_cat_picture_{picture}" in sprites
+            or f"GFX_decision_cat_{picture}" in sprites
+            or f"GFX_decision_category_{picture}" in sprites
+        )
+
     def _validate_once(
         self,
         validate_icons: bool = False,
@@ -655,6 +731,7 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
             "ideology": "duplicate_ideology_id",
             "dynamic_modifier": "duplicate_dynamic_modifier_id",
             "bookmark": "duplicate_bookmark_name",
+            "gui_window": "duplicate_gui_window_name",
         }
         for diagnostic in self._load_diagnostics:
             if diagnostic.error_type != "DuplicateIdentifierError":
@@ -844,16 +921,20 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
         for occurrences in self._on_action_occurrences.values():
             for action in occurrences:
                 if action.effect:
+                    candidate_ns = f"on_action.{action.id}"
+                    probe_ns = (
+                        candidate_ns if EVENT_NAMESPACE_RE.fullmatch(candidate_ns) else "on_action"
+                    )
                     probe = Event(
-                        id=f"on_action.{action.id}",
+                        id=f"{probe_ns}.1",
                         title=action.id,
                         description=action.id,
                         options=[
-                            EventOption(name=f"on_action.{action.id}.a", effect=action.effect),
+                            EventOption(name=f"{probe_ns}.1.a", effect=action.effect),
                         ],
                     )
                     errors.extend(
-                        validate_event(probe, namespace="on_action")
+                        validate_event(probe, namespace=probe_ns)
                     )
 
         for decision in self._decisions.values():
@@ -881,14 +962,17 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
                 )
         if validate_icons and known_focus_icons:
             for category in self._decision_categories.values():
-                icon = str(category.icon).strip('"') if category.icon is not None else ""
                 # Only a category the mod defines: the mod's part of a game
-                # category shows the game's icon.
-                if (
-                    icon
-                    and (category.touched or category.definition_raw_block)
-                    and not self._decision_icon_known(icon, known_focus_icons)
-                ):
+                # category shows the game's icon and picture.
+                if not (category.touched or category.definition_raw_block):
+                    continue
+                category_file = (
+                    str(category.definition_path)
+                    if category.definition_path
+                    else None
+                )
+                icon = str(category.icon).strip('"') if category.icon is not None else ""
+                if icon and not self._decision_icon_known(icon, known_focus_icons):
                     errors.append(
                         ValidationIssue(
                             message=(
@@ -899,6 +983,61 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
                             ),
                             severity="warning",
                             code="unknown_decision_icon",
+                            file_path=category_file,
+                        )
+                    )
+                picture = (
+                    str(category.picture).strip('"')
+                    if category.picture is not None
+                    else ""
+                )
+                if picture and not self._decision_category_picture_known(
+                    picture, known_focus_icons
+                ):
+                    errors.append(
+                        ValidationIssue(
+                            message=(
+                                f"Decision category '{category.id}' picture '{picture}' has no "
+                                f"sprite: '{picture}', 'GFX_decision_cat_picture_{picture}', "
+                                f"'GFX_decision_cat_{picture}' and "
+                                f"'GFX_decision_category_{picture}' are not in the "
+                                "interface files."
+                            ),
+                            severity="warning",
+                            code="unknown_decision_category_picture",
+                            file_path=category_file,
+                        )
+                    )
+        categories_with_gui = [
+            (
+                category,
+                str(category.scripted_gui).strip('"')
+                if category.scripted_gui is not None
+                else "",
+            )
+            for category in self._decision_categories.values()
+            if (category.touched or category.definition_raw_block)
+        ]
+        categories_with_gui = [
+            (category, gui_name)
+            for category, gui_name in categories_with_gui
+            if gui_name
+        ]
+        if categories_with_gui:
+            known_scripted_guis = set(
+                self.list_definitions("scripted_gui", include_vanilla=True)
+            )
+            for category, gui_name in categories_with_gui:
+                if gui_name not in known_scripted_guis:
+                    errors.append(
+                        ValidationIssue(
+                            message=(
+                                f"Decision category '{category.id}' references unknown "
+                                f"scripted_gui '{gui_name}', which no common/scripted_guis "
+                                "file defines."
+                            ),
+                            severity="warning",
+                            code="unknown_decision_category_scripted_gui",
                             file_path=(
                                 str(category.definition_path)
                                 if category.definition_path
@@ -1075,6 +1214,7 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
         errors.extend(self._validate_state_effect_assumptions())
         errors.extend(self._validate_idea_mutation_collisions())
         errors.extend(self._validate_definitions())
+        errors.extend(self._validate_gui_and_scripted_guis(validate_icons=validate_icons))
         if self.hoi4_install is not None:
             begin_phase(
                 "script_vocabulary",
@@ -1116,6 +1256,158 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
             message=f"Validation complete with {len(findings)} issue(s)",
         )
         return findings
+
+    def _validate_gui_and_scripted_guis(
+        self, *, validate_icons: bool
+    ) -> list[ValidationIssue]:
+        """Cross-check mod ``scripted_gui`` definitions against ``.gui`` windows and sprites."""
+
+        issues: list[ValidationIssue] = []
+
+        sgui_dir = self.mod_root / "common" / "scripted_guis"
+        has_mod_scripted_guis = sgui_dir.is_dir() or any(
+            path.is_relative_to(sgui_dir) for path in self._script_file_updates
+        )
+        if has_mod_scripted_guis:
+            definitions = self._effective_definitions("scripted_gui", include_vanilla=False)
+            if definitions:
+                window_elements, file_elements = self._known_gui_windows()
+                for definition in definitions:
+                    source_str = str(definition.source_path)
+                    root = parse(definition.body).root
+                    window_name = (root.scalar("window_name", fold=True) or "").strip()
+                    if not window_name:
+                        issues.append(
+                            ValidationIssue(
+                                message=(
+                                    f"scripted_gui '{definition.id}' does not declare a "
+                                    "window_name."
+                                ),
+                                severity="error",
+                                code="unknown_scripted_gui_window",
+                                file_path=source_str,
+                            )
+                        )
+                        continue
+                    if window_name not in window_elements:
+                        issues.append(
+                            ValidationIssue(
+                                message=(
+                                    f"scripted_gui '{definition.id}' references GUI window "
+                                    f"'{window_name}', which is not defined in interface/*.gui."
+                                ),
+                                severity="error",
+                                code="unknown_scripted_gui_window",
+                                file_path=source_str,
+                            )
+                        )
+                        continue
+                    available_elements = set(window_elements[window_name])
+                    has_dynamic_container = False
+                    for dl_block in root.blocks("dynamic_lists", fold=True):
+                        for dl_entry in dl_block.assignments():
+                            if dl_entry.block is None:
+                                continue
+                            if dl_entry.name not in available_elements:
+                                issues.append(
+                                    ValidationIssue(
+                                        message=(
+                                            f"scripted_gui '{definition.id}' dynamic_lists "
+                                            f"entry '{dl_entry.name}' was not found in GUI "
+                                            f"window '{window_name}'."
+                                        ),
+                                        severity="warning",
+                                        code="unknown_scripted_gui_element",
+                                        file_path=source_str,
+                                    )
+                                )
+                            for container_key in _DYNAMIC_LIST_CONTAINER_KEYS:
+                                entry_container = (
+                                    dl_entry.block.scalar(container_key, fold=True) or ""
+                                ).strip()
+                                if not entry_container:
+                                    continue
+                                if "[" in entry_container or "@" in entry_container:
+                                    has_dynamic_container = True
+                                elif entry_container not in window_elements:
+                                    issues.append(
+                                        ValidationIssue(
+                                            message=(
+                                                f"scripted_gui '{definition.id}' dynamic_lists "
+                                                f"'{dl_entry.name}' {container_key} "
+                                                f"'{entry_container}' is not defined in "
+                                                "interface/*.gui."
+                                            ),
+                                            severity="error",
+                                            code="unknown_scripted_gui_window",
+                                            file_path=source_str,
+                                        )
+                                    )
+                                else:
+                                    available_elements |= window_elements[entry_container]
+                    if has_dynamic_container:
+                        available_elements |= file_elements.get(window_name, set())
+
+                    for section_name, suffixes in (
+                        ("effects", _SCRIPTED_GUI_EFFECT_SUFFIXES),
+                        ("triggers", _SCRIPTED_GUI_TRIGGER_SUFFIXES),
+                    ):
+                        for section_block in root.blocks(section_name, fold=True):
+                            for item in section_block.assignments():
+                                key = item.name
+                                element_name = _strip_scripted_gui_suffix(key, suffixes)
+                                if (
+                                    key not in available_elements
+                                    and element_name not in available_elements
+                                ):
+                                    issues.append(
+                                        ValidationIssue(
+                                            message=(
+                                                f"scripted_gui '{definition.id}' {section_name} "
+                                                f"key '{key}' (element '{element_name}') was not "
+                                                f"found in GUI window '{window_name}'."
+                                            ),
+                                            severity="warning",
+                                            code="unknown_scripted_gui_element",
+                                            file_path=source_str,
+                                        )
+                                    )
+
+                    for props_block in root.blocks("properties", fold=True):
+                        for item in props_block.assignments():
+                            if item.name not in available_elements:
+                                issues.append(
+                                    ValidationIssue(
+                                        message=(
+                                            f"scripted_gui '{definition.id}' properties key "
+                                            f"'{item.name}' was not found in GUI window "
+                                            f"'{window_name}'."
+                                        ),
+                                        severity="warning",
+                                        code="unknown_scripted_gui_element",
+                                        file_path=source_str,
+                                    )
+                                )
+
+        if validate_icons and self._gui_windows:
+            known_sprites = self._known_sprite_names()
+            for window in self._gui_windows.values():
+                file_path = str(window.path) if window.path else None
+                for owner_name, field_key, sprite in window.sprite_references():
+                    if sprite not in known_sprites:
+                        issues.append(
+                            ValidationIssue(
+                                message=(
+                                    f"GUI window '{window.name}' element '{owner_name}' "
+                                    f"{field_key} '{sprite}' was not found in interface/*.gfx."
+                                ),
+                                severity="warning",
+                                code="unknown_gui_sprite",
+                                file_path=file_path,
+                            )
+                        )
+
+        return issues
 
     def analyze_content_liveness(
         self,

@@ -627,9 +627,16 @@ def test_issue_100_273_366_generated_map_buildings_pass_validation(tmp_path: Pat
     naval_spawns = [entry for entry in buildings if entry.building == "naval_base_spawn"]
     assert naval_spawns
     for entry in buildings:
-        if entry.building in {"arms_factory", "industrial_complex", "coastal_bunker"}:
+        if entry.building in {
+            "arms_factory",
+            "industrial_complex",
+            "air_base",
+            "rocket_site_spawn",
+            "coastal_bunker",
+        }:
             assert entry.adjacent_sea_province == 0
         else:
+            assert entry.building == "naval_base_spawn"
             assert entry.adjacent_sea_province > 0
             assert province_types.get(entry.adjacent_sea_province) == "sea"
 

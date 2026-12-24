@@ -602,14 +602,25 @@ def set_rule(rule: str, value: bool | str = True) -> str:
 
 
 def schedule_country_event(
-    event_id: str, days: int = 0, target: str | None = None
+    event_id: str,
+    days: int = 0,
+    target: str | None = None,
+    *,
+    hidden: bool = False,
 ) -> str:
-    """Return ``country_event = { id = ... }``, optionally delayed or scoped."""
+    """Return ``country_event = { id = ... }``, optionally delayed, scoped, or hidden.
+
+    Pass ``hidden=True`` when firing a ``hidden = yes`` event from a focus,
+    decision, event option, or visible scripted effect so HOI4 wraps the call in
+    ``hidden_effect = { ... }`` and does not display ``Gets event ''.`` in tooltips.
+    """
     fields: dict[str, object] = {"id": require_script_id(event_id, label="event ID")}
     if days:
         fields["days"] = days
     effect = block("country_event", fields)
-    return scope_block(require_country_tag(target), effect) if target else effect
+    if target:
+        effect = scope_block(require_country_tag(target), effect)
+    return scope_block("hidden_effect", effect) if hidden else effect
 
 
 def division_template(

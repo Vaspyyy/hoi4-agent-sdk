@@ -374,3 +374,30 @@ def test_a_report_built_by_hand_may_hold_an_entry_without_a_file(tmp_path: Path)
     )
     (issue,) = report.validation_errors
     assert issue.code == "game_log_error" and issue.file_path is None
+
+
+def test_game_log_parses_two_bracket_hoi4_120_records(tmp_path: Path) -> None:
+    mod_root = tmp_path / "mod"
+    on_action = mod_root / "common/on_actions/mod_on_actions.txt"
+    on_action.parent.mkdir(parents=True)
+    on_action.write_text("on_actions = { }\n", encoding="utf-8")
+    log_path = tmp_path / "error.log"
+    log_path.write_text(
+        "[15:52:00][2020.01.01.12]: common/on_actions/mod_on_actions.txt:4: "
+        "mod_init_all: Invalid Scope, supported: Country, provided: None\n"
+        "[15:52:01][no_game_date]: MAP_ERROR: no rocket site defined for state 1\n"
+        '[15:52:02][no_game_date]: Error in file: "common/ideas/vanilla_only.txt" near line: 10\n',
+        encoding="utf-8",
+    )
+
+    report = parse_hoi4_error_log(log_path, mod_root)
+    assert len(report.entries) == 1
+    assert report.entries[0].source == ""
+    assert report.entries[0].relative_path == "common/on_actions/mod_on_actions.txt"
+    assert report.entries[0].line == 4
+    assert report.ignored_entry_count == 2
+    assert report.unscoped_entry_count == 1
+
+    inc = parse_hoi4_error_log(log_path, mod_root, incremental=True)
+    assert len(inc.entries) == 1
+    assert inc.next_offset < log_path.stat().st_size

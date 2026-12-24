@@ -291,6 +291,8 @@ _NUMBER_RE = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?$")
 ENTRY_SCOPES: Mapping[tuple[str, str], str | None] = {
     ("focus", "completion_reward"): "COUNTRY",
     ("focus", "select_effect"): "COUNTRY",
+    ("focus", "cancel_effect"): "COUNTRY",
+    ("focus", "bypass_effect"): "COUNTRY",
     # Only shown as a tooltip, never run.
     ("focus", "complete_tooltip"): None,
     ("focus", "available"): "COUNTRY",

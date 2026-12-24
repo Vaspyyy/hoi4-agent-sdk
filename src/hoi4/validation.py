@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 
 from .decisions import decision_has_cost, decision_has_mission_timeout
 from .effects_catalog import TECHNOLOGY_CATEGORIES
-from .events import VALID_EVENT_TYPES, event_namespace
+from .events import VALID_EVENT_TYPES
 from .focus_layout import (
     FocusBranches,
     continuous_focus_position_issue,
@@ -19,6 +19,7 @@ from .focus_layout import (
 )
 from .parser import iter_assignment_blocks
 from .patching import top_level_assignments
+from .paths import EVENT_NAMESPACE_RE
 from .politics import IDEOLOGY_PARTY_MAP, RULING_PARTIES
 from .syntax import parse as parse_script
 from .script import validate_script_syntax
@@ -76,6 +77,12 @@ VALIDATION_CODES: dict[str, str] = {
     ),
     "unknown_decision_icon": (
         "Decision or decision category icon did not resolve to a sprite (the game's own decisions have about 20 such names)."
+    ),
+    "unknown_decision_category_picture": (
+        "Decision category picture did not resolve to a sprite in interface files."
+    ),
+    "unknown_decision_category_scripted_gui": (
+        "Decision category references a scripted_gui that no common/scripted_guis file defines."
     ),
     "invalid_idea_icon_key": (
         "Idea definitions must use a bare picture stem, not an icon assignment."
@@ -152,6 +159,17 @@ VALIDATION_CODES: dict[str, str] = {
     "duplicate_ideology_id": "An ideology ID is defined more than once.",
     "duplicate_dynamic_modifier_id": "A dynamic modifier ID is defined more than once.",
     "duplicate_bookmark_name": "A bookmark name is defined more than once.",
+    "duplicate_gui_window_name": "A GUI window name is defined more than once.",
+    "unknown_scripted_gui_window": (
+        "A scripted_gui entry references a GUI window name not defined in interface/*.gui."
+    ),
+    "unknown_scripted_gui_element": (
+        "A scripted_gui effect, trigger, property or dynamic list references an element "
+        "name not found in its GUI window."
+    ),
+    "unknown_gui_sprite": (
+        "A GUI element references a spriteType or quadTextureSprite not declared in interface/*.gfx."
+    ),
     "tag_definition": "A country tag points to a missing country definition file.",
     "capital_ref": "A country history capital points to a missing state.",
     "character_ref": "A recruited character is not defined in mod or vanilla data.",
@@ -262,6 +280,10 @@ VALIDATION_CODES: dict[str, str] = {
     "flag_read_never_set": (
         "A scripted flag is read but never written by the mod or the game. Release stage only."
     ),
+    "hidden_event_outside_hidden_effect": (
+        "A player-visible effect fires a hidden = yes event outside hidden_effect = { ... }, "
+        "causing HOI4 to display \"Gets event ''.\" in tooltips."
+    ),
     "unused_localization": (
         "A localization key is not referenced by modeled content. Release stage only."
     ),
@@ -317,6 +339,10 @@ VALIDATION_CODES: dict[str, str] = {
     "state_load_error": "A state file could not be read during validation.",
     # Events.
     "missing_event_id": "An event has no id.",
+    "invalid_event_id_format": (
+        "An event id must use <namespace>.<integer> format (a valid namespace followed "
+        "by a dot and an integer)."
+    ),
     "missing_event_title": "A visible event has no title.",
     "missing_event_description": "A visible event has no description.",
     "missing_event_options": "A visible event has no option, so its window cannot be closed.",
@@ -400,6 +426,8 @@ _ERROR_CODES = {
     "duplicate_ideology_id",
     "duplicate_dynamic_modifier_id",
     "duplicate_bookmark_name",
+    "duplicate_gui_window_name",
+    "unknown_scripted_gui_window",
     "tag_definition",
     "capital_ref",
     "focus_cycle",
@@ -487,6 +515,7 @@ _ERROR_CODES = {
     "missing_state_id",
     "state_load_error",
     "missing_event_id",
+    "invalid_event_id_format",
     "missing_event_options",
     "invalid_event_type",
     "undeclared_event_namespace",
@@ -755,6 +784,7 @@ def _script_warnings(
     file_path: str | None = None,
     focus_id: str | None = None,
     event_id: str | None = None,
+    idea_id: str | None = None,
 ) -> list[ValidationIssue]:
     """Shape hints for one effect script, read from its syntax tree.
 
@@ -776,6 +806,7 @@ def _script_warnings(
             file_path=file_path,
             focus_id=focus_id,
             event_id=event_id,
+            idea_id=idea_id,
         )
 
     for issue in validate_script_syntax(script):
@@ -1315,9 +1346,13 @@ def validate_focus_tree(
                 focus.completion_reward,
                 focus.available,
                 focus.bypass,
+                focus.bypass_effect,
+                focus.cancel,
+                focus.cancel_effect,
                 focus.select_effect,
                 focus.complete_tooltip,
                 focus.allow_branch,
+                *focus.offsets,
             ]
         )
         if known_state_ids is not None:
@@ -1431,7 +1466,7 @@ def validate_state(
             )
         )
 
-    if not state.owner and known_tags is not None:
+    if not state.owner and not state.impassable and known_tags is not None:
         errors.append(
             ValidationIssue(
                 message=f"State {state.id} has no owner",
@@ -1629,27 +1664,68 @@ def validate_event(
     declared: Collection[str] | None = namespaces
     if declared is None and namespace is not _UNSET:
         declared = [namespace] if isinstance(namespace, str) and namespace else []
-    # The namespace is everything before the last dot: ``a.b.1`` needs
-    # ``add_namespace = a.b``.
-    prefix = event_namespace(event.id)
+    # HOI4 requires ``<namespace>.<integer>`` where everything before the last
+    # dot is the namespace (``a.b.1`` needs ``add_namespace = a.b``) and
+    # everything after the last dot is an ASCII integer.
+    prefix, dot, suffix = event.id.rpartition(".")
+    if not dot:
+        errors.append(
+            ValidationIssue(
+                message=(
+                    f"Event '{event.id}' has no namespace dot; HOI4 requires "
+                    "<namespace>.<integer> event IDs with a matching add_namespace declaration"
+                ),
+                severity="error",
+                code="invalid_event_id_format",
+                event_id=event.id,
+                file_path=file_path,
+            )
+        )
+    elif not prefix or not EVENT_NAMESPACE_RE.fullmatch(prefix):
+        errors.append(
+            ValidationIssue(
+                message=(
+                    f"Event '{event.id}' has invalid namespace '{prefix}'; HOI4 requires "
+                    "<namespace>.<integer> event IDs"
+                ),
+                severity="error",
+                code="invalid_event_id_format",
+                event_id=event.id,
+                file_path=file_path,
+            )
+        )
+    elif not (suffix.isascii() and suffix.isdigit()):
+        errors.append(
+            ValidationIssue(
+                message=(
+                    f"Event '{event.id}' has non-numeric suffix '{suffix}'; HOI4 requires "
+                    "<namespace>.<integer> event IDs"
+                ),
+                severity="error",
+                code="invalid_event_id_format",
+                event_id=event.id,
+                file_path=file_path,
+            )
+        )
     if (
         declared is not None
         and prefix
+        and EVENT_NAMESPACE_RE.fullmatch(prefix)
         and prefix.lower() not in {name.lower() for name in declared}
     ):
-            errors.append(
-                ValidationIssue(
-                    message=(
-                        f"Event '{event.id}' uses namespace '{prefix}', but no "
-                        f"add_namespace = {prefix} is declared; dotted event IDs "
-                        "need their namespace declared"
-                    ),
-                    severity="error",
-                    code="undeclared_event_namespace",
-                    event_id=event.id,
-                    file_path=file_path,
-                )
+        errors.append(
+            ValidationIssue(
+                message=(
+                    f"Event '{event.id}' uses namespace '{prefix}', but no "
+                    f"add_namespace = {prefix} is declared; dotted event IDs "
+                    "need their namespace declared"
+                ),
+                severity="error",
+                code="undeclared_event_namespace",
+                event_id=event.id,
+                file_path=file_path,
             )
+        )
 
     if event.is_triggered_only and event.mean_time_to_happen:
         errors.append(
@@ -1715,8 +1791,12 @@ def validate_event(
 
 
 def event_is_hidden(event: Event) -> bool:
-    """Return whether the event says ``hidden = yes`` (keys in any case)."""
+    """Return whether the event is hidden (``hidden = yes``, in any case)."""
 
+    if event.hidden is not None:
+        return event.hidden
+    if "hidden" in event.touched_fields:
+        return False
     # Most events never mention the key; skip parsing them.
     if not event.raw_block or "hidden" not in event.raw_block.lower():
         return False
@@ -1811,7 +1891,15 @@ def validate_idea(idea: Idea) -> list[ValidationIssue]:
         if idea.raw_block
         else []
     )
-    has_effect = bool(idea.modifier or idea.research_bonus) or any(
+    has_effect = bool(
+        idea.modifier
+        or idea.hidden_modifier
+        or idea.research_bonus
+        or idea.targeted_modifier
+        or idea.equipment_bonus.strip()
+        or idea.on_add.strip()
+        or idea.on_remove.strip()
+    ) or any(
         item.key.value in _IDEA_EFFECT_KEYS for item in statements
     )
     if not has_effect:
@@ -1880,6 +1968,26 @@ def validate_idea(idea: Idea) -> list[ValidationIssue]:
                 code="invalid_idea_desc_key",
                 idea_id=idea.id,
                 file_path=str(idea.path) if idea.path else None,
+            )
+        )
+
+    idea_scripts = [
+        idea.allowed,
+        idea.available,
+        idea.cancel,
+        idea.on_add,
+        idea.on_remove,
+        idea.ai_will_do,
+        idea.equipment_bonus,
+        *idea.targeted_modifier,
+    ]
+    combined_script = "\n".join(part for part in idea_scripts if part and part.strip())
+    if combined_script:
+        errors.extend(
+            _script_warnings(
+                combined_script,
+                file_path=str(idea.path) if idea.path else None,
+                idea_id=idea.id,
             )
         )
 
