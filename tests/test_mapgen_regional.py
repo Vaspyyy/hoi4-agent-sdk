@@ -1079,7 +1079,10 @@ def test_export_buildings_txt_has_no_trailing_newline(tmp_path: Path) -> None:
     raw = out.read_text(encoding="utf-8")
     assert raw != ""
     assert not raw.endswith("\n"), "HOI4 parses trailing newline in buildings.txt as invalid row"
-    assert len(raw.splitlines()) == 4
+    lines = raw.splitlines()
+    assert len(lines) == 6
+    assert any(";air_base;" in line for line in lines)
+    assert any(";rocket_site_spawn;" in line for line in lines)
 
 
 def test_x_crossing_detection_and_deterministic_repair(tmp_path: Path) -> None:

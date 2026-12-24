@@ -13,7 +13,7 @@ from .types import ValidationIssue
 _RECORD_RE = re.compile(
     r"^\[(?P<time>[0-9]{2}:[0-9]{2}:[0-9]{2})\]"
     r"\[(?P<game_date>[^\]]+)\]"
-    r"\[(?P<source>[^\]]+)\]:\s*(?P<message>.*)$"
+    r"(?:\[(?P<source>[^\]]+)\])?:\s*(?P<message>.*)$"
 )
 _FILE_RE = re.compile(
     r"\b(?:in\s+)?file\s*:\s*"
@@ -260,7 +260,7 @@ def _parse_records(text: str, log_mtime: datetime) -> list[GameLogEntry]:
         flush()
         metadata = (
             _entry_timestamp(match.group("time"), log_mtime),
-            match.group("source"),
+            match.group("source") or "",
             match.group("message"),
         )
     flush()

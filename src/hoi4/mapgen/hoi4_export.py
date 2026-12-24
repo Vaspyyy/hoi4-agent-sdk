@@ -1829,6 +1829,8 @@ def export_buildings_txt(
         if province_id in capitals:
             lines.append(f"{state_id};arms_factory;{x:.2f};10.00;{y:.2f};0.00;0")
             lines.append(f"{state_id};industrial_complex;{x:.2f};10.00;{y:.2f};0.00;0")
+            lines.append(f"{state_id};air_base;{x:.2f};10.00;{y:.2f};0.00;0")
+            lines.append(f"{state_id};rocket_site_spawn;{x:.2f};10.00;{y:.2f};0.00;0")
         if province_id in coastal:
             sea_province = adjacent_sea.get(province_id, 0)
             lines.append(f"{state_id};naval_base_spawn;{x:.2f};10.00;{y:.2f};0.00;{sea_province}")
