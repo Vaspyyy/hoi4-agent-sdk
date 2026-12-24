@@ -1176,7 +1176,7 @@ assume that import.
 | `effects.add_equipment(equipment_type, amount, producer=None, variant_name=None)` | `add_equipment_to_stockpile = { type = ... amount = ... }` |
 | `effects.set_technology(technology, level=1, popup=None)` | `set_technology = { tech = 1 }` |
 | `effects.set_technologies({technology: level, ...})` | Multi-entry `set_technology` block |
-| `effects.schedule_country_event(event_id, days=0, target=None)` | `country_event = { id = sic.1 days = 58 }`, optionally scoped |
+| `effects.schedule_country_event(event_id, days=0, target=None, *, hidden=False)` | `country_event = { id = sic.1 days = 58 }`, optionally scoped or wrapped in `hidden_effect = { ... }` |
 | `effects.division_template(name, regiments, support="", division_names_group="")` | `division_template = { ... }` |
 | `effects.create_unit(division, owner=None, start_experience_factor=None)` | `create_unit = { division = "..." }` |
 | `effects.swap_idea(old, new, target=None)` | `swap_ideas = { remove_idea = old add_idea = new }`, optionally scoped |

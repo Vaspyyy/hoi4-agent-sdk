@@ -334,6 +334,7 @@ without it. See [internals/disk_cache.md](internals/disk_cache.md).
 | `event_text_key_clash` | warning | An event's title or description uses the same localisation key as one of its options. |
 | `flag_read_never_set` | warning | A scripted flag is read but never written by the mod or the game. Release stage only. |
 | `flag_set_never_read` | warning | A scripted flag is written but never read. Release stage only. |
+| `hidden_event_outside_hidden_effect` | warning | A player-visible effect fires a hidden = yes event outside hidden_effect = { ... }, causing HOI4 to display "Gets event ''." in tooltips. |
 | `history_set_owner_in_effect` | warning | State history owner directive appears in runtime effect script. |
 | `insufficient_military_commanders` | warning | A complete country needs at least two recruited army commanders. |
 | `insufficient_political_advisors` | warning | A complete country needs at least two recruited political advisors. |

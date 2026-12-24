@@ -465,3 +465,257 @@ def test_on_action_effect_validation_does_not_trigger_invalid_event_id_format(
     mod.create_on_action("on_startup", effect="set_global_flag = tss_started")
     findings = mod.validate(stage="build")
     assert not [f for f in findings if f.code == "invalid_event_id_format"]
+
+
+def test_schedule_country_event_hidden_option() -> None:
+    from hoi4 import effects
+
+    assert effects.schedule_country_event("tss_sys.1") == "country_event = { id = tss_sys.1 }"
+    assert effects.schedule_country_event("tss_sys.1", days=28, hidden=True) == (
+        "hidden_effect = { country_event = { id = tss_sys.1 days = 28 } }"
+    )
+    assert effects.schedule_country_event("tss_sys.1", days=7, target="isr", hidden=True) == (
+        "hidden_effect = { ISR = { country_event = { id = tss_sys.1 days = 7 } } }"
+    )
+
+
+def test_hidden_event_outside_hidden_effect_warns_for_visible_focus_decision_event_and_scripted_effects(
+    tmp_path: Path,
+) -> None:
+    from hoi4 import VALIDATION_WARNING_CODES, Focus, effects
+
+    assert "hidden_event_outside_hidden_effect" in VALIDATION_WARNING_CODES
+
+    mod = Mod(tmp_path)
+    # Hidden untitled system events (all 5 HOI4 event types covered via country/news/state/unit/op).
+    mod.create_event("tss_sys.1", hidden=True, is_triggered_only=True, immediate="set_country_flag = f1")
+    mod.create_event(
+        "tss_sys.2",
+        event_type="news_event",
+        hidden=True,
+        is_triggered_only=True,
+        immediate="set_global_flag = f2",
+    )
+    mod.create_event(
+        "tss_sys.3",
+        event_type="state_event",
+        hidden=True,
+        is_triggered_only=True,
+        immediate="set_state_flag = f3",
+    )
+    mod.create_event(
+        "tss_sys.4",
+        event_type="unit_leader_event",
+        hidden=True,
+        is_triggered_only=True,
+    )
+    mod.create_event(
+        "tss_sys.5",
+        event_type="operative_leader_event",
+        hidden=True,
+        is_triggered_only=True,
+    )
+    # Normal visible event (must NEVER warn).
+    mod.create_event(
+        "tss_vis.1",
+        title="tss_vis.1.t",
+        description="tss_vis.1.d",
+        is_triggered_only=True,
+        options=[
+            EventOption(
+                name="tss_vis.1.a",
+                effect="unit_leader_event = { id = tss_sys.4 }",
+            ),
+            EventOption(
+                name="tss_vis.1.b",
+                effect=effects.schedule_country_event("tss_sys.1", days=5, hidden=True),
+            ),
+        ],
+        immediate="country_event = { id = tss_sys.1 }",  # immediate does not render option tooltip
+    )
+
+    # Scripted effects: transitive chain se_outer -> se_inner -> tss_sys.1 (unwrapped!).
+    mod.create_definition(
+        "scripted_effect",
+        "tss_se_inner",
+        "country_event = { id = tss_sys.1 days = 28 }",
+    )
+    mod.create_definition(
+        "scripted_effect",
+        "tss_se_outer",
+        "tss_se_inner = yes",
+    )
+    # Scripted effect invoked ONLY inside hidden_effect (must NOT warn).
+    mod.create_definition(
+        "scripted_effect",
+        "tss_se_hidden_caller_only",
+        "country_event = { id = tss_sys.1 days = 10 }",
+    )
+    # Scripted effect invoked ONLY from on_actions (must NOT warn).
+    mod.create_definition(
+        "scripted_effect",
+        "tss_se_on_action_only",
+        "news_event = { id = tss_sys.2 }",
+    )
+    # Scripted effect that wraps its own hidden event call (must NOT warn).
+    mod.create_definition(
+        "scripted_effect",
+        "tss_se_safe_wrapped",
+        "hidden_effect = { country_event = { id = tss_sys.1 days = 14 } }",
+    )
+
+    # Focus tree: direct unwrapped call + transitive scripted_effect call + safe hidden calls.
+    mod.create_focus_tree("tss_tree", tag="ISR")
+    mod.add_focus(
+        "tss_tree",
+        Focus(
+            id="TSS_F_BAD_DIRECT",
+            x=0,
+            y=0,
+            completion_reward=(
+                "if = {\n"
+                "\tlimit = { always = yes }\n"
+                "\tnews_event = { id = tss_sys.2 days = 3 }\n"
+                "}\n"
+                "country_event = { id = tss_vis.1 }\n"
+            ),
+        ),
+    )
+    mod.add_focus(
+        "tss_tree",
+        Focus(
+            id="TSS_F_BAD_VIA_SE",
+            x=2,
+            y=0,
+            completion_reward="tss_se_outer = yes",
+        ),
+    )
+    mod.add_focus(
+        "tss_tree",
+        Focus(
+            id="TSS_F_GOOD_WRAPPED",
+            x=4,
+            y=0,
+            completion_reward=(
+                effects.schedule_country_event("tss_sys.1", days=7, hidden=True)
+                + "\nhidden_effect = { tss_se_hidden_caller_only = yes }\n"
+                + "tss_se_safe_wrapped = yes\n"
+            ),
+        ),
+    )
+
+    # Decision: unwrapped state_event & operative_leader_event vs wrapped.
+    mod.create_decision_category("tss_cat")
+    mod.create_decision(
+        "tss_cat",
+        "tss_dec_bad",
+        complete_effect="state_event = { id = tss_sys.3 }",
+        remove_effect="operative_leader_event = tss_sys.5",
+        timeout_effect="hidden_effect = { country_event = { id = tss_sys.1 } }",
+    )
+
+    # On-action & hidden-event immediate: must NEVER warn.
+    mod.create_on_action(
+        "on_startup",
+        effect="country_event = { id = tss_sys.1 }\ntss_se_on_action_only = yes",
+    )
+    mod.create_event(
+        "tss_sys.99",
+        hidden=True,
+        is_triggered_only=True,
+        immediate="country_event = { id = tss_sys.1 days = 1 }",
+    )
+
+    def _hidden_warnings(target_mod: Mod) -> set[tuple[str | None, str | None, str | None]]:
+        return {
+            (i.focus_id, i.decision_id, i.event_id)
+            for i in target_mod.validate(stage="build")
+            if i.code == "hidden_event_outside_hidden_effect"
+        }
+
+    expected = {
+        ("TSS_F_BAD_DIRECT", None, "tss_sys.2"),
+        (None, "tss_dec_bad", "tss_sys.3"),
+        (None, "tss_dec_bad", "tss_sys.5"),
+        (None, None, "tss_sys.4"),  # visible event tss_vis.1 option
+        (None, None, "tss_sys.1"),  # scripted_effect tss_se_inner via TSS_F_BAD_VIA_SE
+    }
+    # Works BEFORE save (pending unsaved edits).
+    pre_save = mod.validate(stage="build")
+    hidden_issues = [i for i in pre_save if i.code == "hidden_event_outside_hidden_effect"]
+    assert all(i.severity == "warning" for i in hidden_issues)
+    assert any("Gets event ''." in i.message for i in hidden_issues)
+    assert any("tss_se_inner" in i.message and "TSS_F_BAD_VIA_SE" in i.message for i in hidden_issues)
+    assert _hidden_warnings(mod) == expected
+
+    # Suppressible by code and by object ID.
+    assert not [
+        i
+        for i in mod.validate(stage="build", suppress=["hidden_event_outside_hidden_effect"])
+        if i.code == "hidden_event_outside_hidden_effect"
+    ]
+    suppressed_one = [
+        i
+        for i in mod.validate(
+            stage="build", suppress=["hidden_event_outside_hidden_effect:TSS_F_BAD_DIRECT"]
+        )
+        if i.code == "hidden_event_outside_hidden_effect"
+    ]
+    assert len(suppressed_one) == len(expected) - 1
+
+    # Works identically AFTER save + reload.
+    mod.save(require_changes=True)
+    reloaded = Mod(tmp_path)
+    assert _hidden_warnings(reloaded) == expected
+
+    # validate_effect() also catches direct AND scripted_effect unwrapped calls,
+    # and stays silent when wrapped via hidden=True or hidden_effect.
+    bad_eff = reloaded.validate_effect(effects.schedule_country_event("tss_sys.1", days=7))
+    assert any(i.code == "hidden_event_outside_hidden_effect" for i in bad_eff)
+    bad_se_eff = reloaded.validate_effect("tss_se_outer = yes")
+    assert any(i.code == "hidden_event_outside_hidden_effect" for i in bad_se_eff)
+    good_eff = reloaded.validate_effect(
+        effects.schedule_country_event("tss_sys.1", days=7, hidden=True)
+    )
+    assert not any(i.code == "hidden_event_outside_hidden_effect" for i in good_eff)
+    good_se_eff = reloaded.validate_effect("hidden_effect = { tss_se_outer = yes }")
+    assert not any(i.code == "hidden_event_outside_hidden_effect" for i in good_se_eff)
+
+
+def test_hidden_event_outside_hidden_effect_detects_inherited_hidden_event(
+    tmp_path: Path,
+) -> None:
+    from hoi4 import Focus
+
+    install = tmp_path / "game"
+    (install / "events").mkdir(parents=True)
+    (install / "events" / "vanilla_hidden.txt").write_text(
+        "add_namespace = van_hid\n"
+        "country_event = {\n"
+        "\tid = van_hid.1\n"
+        "\thidden = yes\n"
+        "\tis_triggered_only = yes\n"
+        "\timmediate = { set_global_flag = van_ran }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    mod_root = tmp_path / "mod"
+    mod = Mod(mod_root, hoi4_install=install)
+    mod.create_focus_tree("van_test_tree", tag="ISR")
+    mod.add_focus(
+        "van_test_tree",
+        Focus(
+            id="VAN_F_BAD",
+            x=0,
+            y=0,
+            completion_reward="country_event = { id = van_hid.1 days = 2 }",
+        ),
+    )
+    issues = [
+        i
+        for i in mod.validate(stage="build")
+        if i.code == "hidden_event_outside_hidden_effect"
+    ]
+    assert len(issues) == 1
+    assert issues[0].focus_id == "VAN_F_BAD"
+    assert issues[0].event_id == "van_hid.1"
