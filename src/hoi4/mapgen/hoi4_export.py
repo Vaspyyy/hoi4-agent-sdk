@@ -436,6 +436,7 @@ def _is_local_simple_point(
 def repair_x_crossings(
     provinces_image: Image.Image,
     *,
+    province_data: Sequence[Mapping[str, Any]] | None = None,
     wrap_east_west: bool = False,
     max_passes: int = 32,
 ) -> tuple[Image.Image, int]:
@@ -443,7 +444,9 @@ def repair_x_crossings(
 
     Replaces one corner pixel per invalid 2x2 window with an orthogonal neighbor
     from the same window, preferring simple points (preserving local 4-connectivity),
-    avoiding new crossings, and never erasing a 1-pixel province.
+    avoiding new crossings, never erasing a 1-pixel province, and (when
+    ``province_data`` is provided) preserving ``province_type`` (land vs sea) and
+    ``territory_id`` boundaries.
 
     Returns:
         ``(repaired_rgb_image, pixels_changed)``.
@@ -458,6 +461,22 @@ def repair_x_crossings(
     height, width = int(packed.shape[0]), int(packed.shape[1])
     if height < 2 or width < 2:
         return provinces_image.convert("RGB").copy(), 0
+
+    color_type: dict[int, str] = {}
+    color_territory: dict[int, int] = {}
+    if province_data is not None:
+        for item in province_data:
+            try:
+                packed_rgb = _packed_color(item)
+            except KeyError:
+                continue
+            ptype = str(item.get("province_type", item.get("type", "land"))).strip().lower()
+            color_type[packed_rgb] = "water" if ptype in _WATER_TYPES else "land"
+            raw_tid = item.get("territory_id")
+            if raw_tid in (None, ""):
+                raw_tid = item.get("state_id")
+            if raw_tid not in (None, ""):
+                color_territory[packed_rgb] = _integer_id(raw_tid)
 
     unique_colors, unique_counts = np.unique(packed, return_counts=True)
     counts: dict[int, int] = {
@@ -491,7 +510,7 @@ def repair_x_crossings(
                 (wy + 1, wx1, br, tr),
                 (wy + 1, wx1, br, bl),
             )
-            best_score: tuple[int, int, int, int, int, int, int] | None = None
+            best_score: tuple[int, int, int, int, int, int, int, int, int] | None = None
             best_move: tuple[int, int, int, int] | None = None
             for py, px, old_color, new_color in options:
                 if old_color == new_color or counts.get(old_color, 0) <= 1:
@@ -505,9 +524,21 @@ def repair_x_crossings(
                 simple = _is_local_simple_point(
                     packed, py, px, old_color, wrap_east_west=wrap_east_west
                 )
+                same_type = (
+                    color_type.get(old_color) == color_type.get(new_color)
+                    if old_color in color_type and new_color in color_type
+                    else True
+                )
+                same_territory = (
+                    color_territory.get(old_color) == color_territory.get(new_color)
+                    if old_color in color_territory and new_color in color_territory
+                    else True
+                )
                 score = (
                     0 if after == 0 else 1,
                     0 if simple else 1,
+                    0 if same_type else 1,
+                    0 if same_territory else 1,
                     after - before,
                     -counts.get(old_color, 0),
                     -counts.get(new_color, 0),
@@ -2312,7 +2343,9 @@ def _export_all_map_files_impl(
         repaired_crossings_count = 0
         if repair_crossings:
             province_image, repaired_crossings_count = repair_x_crossings(
-                province_image, wrap_east_west=wrap_east_west
+                province_image,
+                province_data=provinces,
+                wrap_east_west=wrap_east_west,
             )
             if repaired_crossings_count > 0:
                 precomputed_raster = None
@@ -2809,12 +2842,14 @@ def export_from_province_mask(
         message="Decoding pre-baked province mask",
     )
 
-    if repair_crossings:
-        provinces_image, _ = repair_x_crossings(
-            provinces_image, wrap_east_west=wrap_east_west
-        )
     states_input = state_metadata if state_metadata is not None else territory_metadata
     provinces, territories = _normalise_mask_metadata(province_metadata, states_input)
+    if repair_crossings:
+        provinces_image, _ = repair_x_crossings(
+            provinces_image,
+            province_data=provinces,
+            wrap_east_west=wrap_east_west,
+        )
     raster = _decode_province_raster(provinces, provinces_image)
     if strict_colors and raster.unmatched_count > 0:
         raise ValueError(

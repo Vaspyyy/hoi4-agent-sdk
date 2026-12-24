@@ -1135,6 +1135,33 @@ def test_x_crossing_detection_and_deterministic_repair(tmp_path: Path) -> None:
     exported_bmp = Image.open(tmp_path / "mod_repaired" / "map" / "provinces.bmp")
     assert find_x_crossings(exported_bmp, wrap_east_west=False) == []
 
+    # Coastal 2x2 corner [[land1(small), land2(large)], [sea1(small), sea2(large)]]:
+    # passing province_data must preserve the land/sea coastline without flipping land <-> sea!
+    coast = np.zeros((10, 12, 3), dtype=np.uint8)
+    coast[:5, :3] = c1  # small land1 (15 px)
+    coast[:5, 3:] = c2  # large land2 (45 px)
+    coast[5:, :3] = c3  # small sea1 (15 px)
+    coast[5:, 3:] = c4  # large sea2 (45 px)
+    coast_meta = [
+        {"province_id": 1, "rgb": c1, "type": "land", "territory_id": 1},
+        {"province_id": 2, "rgb": c2, "type": "land", "territory_id": 1},
+        {"province_id": 3, "rgb": c3, "type": "ocean", "territory_id": 2},
+        {"province_id": 4, "rgb": c4, "type": "ocean", "territory_id": 2},
+    ]
+    coast_rep, coast_changed = repair_x_crossings(
+        Image.fromarray(coast, mode="RGB"),
+        province_data=coast_meta,
+        wrap_east_west=False,
+    )
+    assert coast_changed == 1
+    assert find_x_crossings(coast_rep, wrap_east_west=False) == []
+    rep_arr = np.asarray(coast_rep)
+    land_colors = {c1, c2}
+    sea_colors = {c3, c4}
+    # Top half stays 100% land; bottom half stays 100% sea!
+    assert all(tuple(int(v) for v in px) in land_colors for px in rep_arr[:5].reshape(-1, 3))
+    assert all(tuple(int(v) for v in px) in sea_colors for px in rep_arr[5:].reshape(-1, 3))
+
 
 def test_province_box_size_validation(tmp_path: Path) -> None:
     from hoi4.mapgen import export_from_province_mask, find_oversized_province_boxes
