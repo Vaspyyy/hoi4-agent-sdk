@@ -245,6 +245,52 @@ class TestGuiModelsAndSerialization:
 
 
 class TestModGuiFacade:
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"])
+    def test_patch_children_preserves_partial_fields_and_nested_source(
+        self, tmp_path: Path, newline: str,
+    ) -> None:
+        path = tmp_path / "interface/panel.gui"
+        path.parent.mkdir()
+        original = '''guiTypes = {
+    containerWindowType = {
+        name = "panel"
+        iconType = { name = "one" position = { x = 12 } } # keep slot
+        containerWindowType = {
+            name = "nested"
+            iconType = {
+                name = "two"
+                position = { y = @ROW } # partial
+                spriteType = "OLD" # keep me
+                custom = { foo = bar }
+            }
+        }
+        margin = { top = 7 }
+    }
+}
+'''.replace("\n", newline)
+        path.write_bytes(original.encode())
+        mod = Mod(tmp_path)
+        window = mod.get_gui_window("panel")
+        mod.update_gui_window("panel", elements=[*window.elements, gui_text("third", text="LABEL")])
+        mod.save(require_changes=True)
+        appended = path.read_bytes().decode()
+        assert original.split("        margin")[0] in appended
+        assert 'name = "third"' in appended
+        assert "margin = { top = 7 }" in appended
+        mod = Mod(tmp_path)
+        controls = mod.get_gui_window("panel").elements
+        controls[1].elements[0].sprite_type = "NEW"
+        mod.update_gui_window("panel", elements=controls)
+        mod.save(require_changes=True)
+        assert path.read_bytes().decode() == appended.replace('"OLD"', '"NEW"')
+        mod = Mod(tmp_path)
+        controls = mod.get_gui_window("panel").elements
+        mod.update_gui_window("panel", elements=[controls[2], controls[0]])
+        mod.save(require_changes=True)
+        assert [e.name for e in Mod(tmp_path).get_gui_window("panel").elements] == ["third", "one"]
+        assert "position = { x = 12 }" in path.read_text()
+        assert "nested" not in path.read_text()
+
     def test_crud_preview_transaction_and_save(self, tmp_path: Path) -> None:
         mod = Mod(tmp_path / "mod")
 

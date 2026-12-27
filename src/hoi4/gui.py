@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import textwrap
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .patching import (
@@ -1098,20 +1098,84 @@ def _patch_window_extra_scalars(
     return updated
 
 
+def _element_fields(element: GuiElement) -> dict[str, list[str]]:
+    """Canonical statements for comparing modeled fields, excluding descendants."""
+    text = serialize_gui_element(replace(element, elements=[]))
+    block = top_level_assignments(text)[0]
+    body = text[block.body_start:block.body_end]
+    fields: dict[str, list[str]] = {}
+    for span in top_level_assignments(body):
+        fields.setdefault(span.key.lower(), []).append(body[span.start:span.end])
+    return fields
+
+
+def _patch_element_body(element: GuiElement, newline: str) -> str:
+    """Change only edited fields, retaining comments and partial/unmodeled values."""
+    body = element.raw_block
+    old = _parse_gui_element(element.kind, parse(body).root)
+    if old.elements != element.elements:
+        body = _patch_window_elements(body, element.elements, newline, nested=True)
+    before, after = _element_fields(old), _element_fields(element)
+    changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
+    positions: dict[str, list[AssignmentSpan]] = {}
+    for span in top_level_assignments(body):
+        key = span.key.lower()
+        if key in changed:
+            positions.setdefault(key, []).append(span)
+    edits: list[tuple[AssignmentSpan, str | None]] = []
+    for key, spans in positions.items():
+        replacements = after.get(key, [])
+        for i, span in enumerate(spans):
+            value = replacements[i].replace("\n", newline) if i < len(replacements) else None
+            edits.append((span, value))
+    for span, value in sorted(edits, key=lambda pair: pair[0].start, reverse=True):
+        body = replace_assignment(body, span, value)
+    for key, statements in after.items():
+        if key in changed:
+            for statement in statements[len(positions.get(key, ())):]:
+                body = append_assignment(body, statement.replace("\n", newline))
+    return body
+
+
 def _patch_window_elements(
     body: str,
     elements: Sequence[GuiElement],
     newline: str,
+    *,
+    nested: bool = False,
 ) -> str:
-    updated = body
-    for span in reversed(top_level_assignments(body)):
-        if span.is_block and span.key.lower() not in _WINDOW_META_BLOCKS:
-            updated = replace_assignment(updated, span, None)
+    slots = [
+        span for span in top_level_assignments(body)
+        if span.is_block and (
+            _is_child_element_key(span.key.lower()) if nested
+            else span.key.lower() not in _WINDOW_META_BLOCKS
+        )
+    ]
+    # Match by original bytes, not the optional (and possibly renamed) element name.
+    sources = {
+        (span.key, body[span.body_start:span.body_end]): span for span in slots
+    }
+    rendered: list[str] = []
     for element in elements:
-        rendered = serialize_gui_element(element)
-        if newline != "\n":
-            rendered = rendered.replace("\n", newline)
-        updated = append_assignment(updated, rendered)
+        source = sources.get((element.kind, element.raw_block))
+        if source is None or not element.raw_block:
+            rendered.append(serialize_gui_element(element).replace("\n", newline))
+        else:
+            rendered.append(
+                body[source.start:source.body_start]
+                + _patch_element_body(element, newline)
+                + body[source.body_end:source.end]
+            )
+
+    updated = body
+    for index in reversed(range(len(slots))):
+        span = slots[index]
+        if index >= len(rendered):
+            updated = replace_assignment(updated, span, None)
+        elif rendered[index] != body[span.start:span.end]:
+            updated = replace_assignment(updated, span, rendered[index])
+    for statement in rendered[len(slots):]:
+        updated = append_assignment(updated, statement)
     return updated
 
 
