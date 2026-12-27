@@ -34,12 +34,21 @@ jobs:
             pyproject.toml
             requirements/*.txt
       - run: python -m pip install pip -c requirements/ci.txt
-      - run: python -m pip install -e '.[dev,assets,map]' -c requirements/ci.txt
+      # No published wheel includes the upstream ImageMath fix yet.
+      # Use the pinned patch in this job until the first fixed release.
+      - run: python -m pip install -e '.[dev,assets,map]' -c requirements/ci.txt -r requirements/pillow-fixed.txt
       - run: python -m ruff check src/ examples/ scripts/ tests/
       - run: python -m mypy --no-site-packages src/
       # The docs' examples need the optional packages, which the core jobs lack.
       - run: python -m pytest tests/test_doc_blocks.py tests/test_errors.py -q
       - run: python -m pip_audit --local --skip-editable
+      # PyPI lacks advisory metadata for development snapshots. Also audit
+      # the published baseline for everything except the fix installed above.
+      - name: Check published Pillow baseline for additional advisories
+        run: |
+          python -c "import PIL; assert PIL.__version__ == '13.1.0.dev0'"
+          echo 'Pillow==13.0.0' > "$RUNNER_TEMP/pillow-baseline.txt"
+          python -m pip_audit --no-deps --disable-pip -r "$RUNNER_TEMP/pillow-baseline.txt" --ignore-vuln CVE-2026-137940
       - run: git diff --check
       - name: Validate package/runtime/changelog identity
         run: |
