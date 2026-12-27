@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -919,6 +921,37 @@ def test_interrupt_reaps_game_before_profile_cleanup(
     with pytest.raises(ProcessLookupError):
         os.killpg(child.pid, 0)
     assert not Path(next(a.split("=", 1)[1] for a in child.args if a.startswith("-userdir="))).exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups and FIFOs")
+def test_timeout_kills_child_after_launcher_exits_and_pipes_close(tmp_path: Path) -> None:
+    mod = tmp_path / "mod"
+    _write_text(mod / "descriptor.mod", 'name="Wrapper test"\n')
+    install = _make_fake_install(tmp_path / "hoi4", exe_script=f"""#!{sys.executable}
+import os, signal, time
+if os.fork() == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    os.close(1)
+    os.close(2)
+    with open("child.fifo", "w") as stream:
+        print(os.getpid(), file=stream, flush=True)
+        time.sleep(20)
+    os._exit(0)
+time.sleep(20)
+""")
+    # EOF on a separate pipe proves the child exited even if its new parent
+    # hasn't reaped it yet. The runner only sees the launcher's stdout/stderr.
+    pipe = install / "child.fifo"
+    os.mkfifo(pipe)
+    with os.fdopen(os.open(pipe, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0) as reader:
+        report = run_hoi4_smoke(mod, install, timeout_seconds=1, terminate_grace_seconds=0.25)
+        pid = int(reader.readline())
+        if not select.select([reader], [], [], 1)[0]:
+            os.kill(pid, signal.SIGKILL)
+            pytest.fail("The child survived the smoke runner timeout")
+        assert reader.read(1) == b""
+    assert report.timed_out and report.killed and not report.terminated_gracefully
+    assert report.status == "hung" and not report.success
 
 
 def test_real_subprocess_timeout_graceful_sigterm_and_sigkill(tmp_path: Path) -> None:

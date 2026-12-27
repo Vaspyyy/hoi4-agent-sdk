@@ -7,7 +7,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 Interrupting a smoke run now stops its process group before removing the
-isolated profile. The runner, log CLI and validation gate now report map
+isolated profile. On POSIX, the timeout also covers children that outlive
+their launcher and close their output pipes. A forced stop reports a hang.
+The runner, log CLI and validation gate now report map
 errors and dated missing events or invalid ideas from inherited scripts.
 The report keeps these separate from mod-owned errors.
 

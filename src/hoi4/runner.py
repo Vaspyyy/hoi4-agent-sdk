@@ -779,6 +779,18 @@ def _signal_process(proc: subprocess.Popen[str], sig: int, *, use_process_group:
         return
 
 
+def _kill_remaining_group(pgid: int, deadline: float) -> bool:
+    """Give descendants the rest of the SIGTERM grace period, then kill survivors."""
+    try:
+        while (remaining := deadline - time.monotonic()) > 0:
+            os.killpg(pgid, 0)
+            time.sleep(min(remaining, 0.05))
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def _default_process_runner(
     command: Sequence[str],
     cwd: Path,
@@ -806,13 +818,18 @@ def _default_process_runner(
         except subprocess.TimeoutExpired:
             timed_out = True
             _signal_process(proc, signal.SIGTERM, use_process_group=use_pg)
+            deadline = time.monotonic() + terminate_grace_seconds
             try:
                 stdout, stderr = proc.communicate(timeout=terminate_grace_seconds)
-                terminated_gracefully = True
             except subprocess.TimeoutExpired:
                 killed = True
                 _signal_process(proc, getattr(signal, "SIGKILL", signal.SIGTERM), use_process_group=use_pg)
                 stdout, stderr = proc.communicate()
+            else:
+                # The launcher can exit while a child with redirected pipes
+                # is still using the isolated profile.
+                killed = use_pg and _kill_remaining_group(proc.pid, deadline)
+                terminated_gracefully = not killed
     except BaseException:
         # A separate session does not get the caller's Ctrl-C. Reap it
         # before the caller removes its user directory, even during timeout.
