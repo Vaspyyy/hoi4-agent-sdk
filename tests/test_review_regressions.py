@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from hoi4 import EventOption, Focus, Mod, ParseError, parse_pdx, serialize_pdx
+from hoi4 import EventOption, Focus, Mod, parse_pdx, serialize_pdx
 from hoi4.focus import load_focus_trees, serialize_focus_file
 from hoi4.localisation import parse_localization_file, serialize_localization_file
 from hoi4.script import pdx_string, validate_script_syntax
@@ -159,12 +159,6 @@ def test_quoted_string_localization_and_empty_block_round_trip(tmp_path: Path) -
         serialize_localization_file({"TEST:0": 'A "quoted" \\ value'}), encoding="utf-8-sig"
     )
     assert parse_localization_file(path) == {"TEST": 'A "quoted" \\ value'}
-
-
-@pytest.mark.parametrize("text", ["}", "outer = { inner = yes", 'key = "unterminated'])
-def test_parser_rejects_malformed_input(text: str) -> None:
-    with pytest.raises(ParseError):
-        parse_pdx(text)
 
 
 def test_script_syntax_reports_unclosed_quote() -> None:

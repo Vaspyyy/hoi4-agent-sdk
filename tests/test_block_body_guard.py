@@ -8,12 +8,9 @@ out the rest of a line, or a key that is written bare. Only the writer knows
 where its block or value was meant to end, so each one has to refuse the text
 or quote it.
 
-The cases are not a hand-written list. Every text field of every model class
-is tried, read from the dataclasses themselves, with every attack text in
-``PAYLOADS``, in three situations: the object is created with the field, the
-field is set on a new object, and the field is set on an object that was
-saved and loaded again. A new field or a new model is covered without
-touching this file; a new ``create_*`` method needs one recipe below.
+Each recipe discovers its fields from the model or writer. Exercise every
+supported field and edit path, then try the full set of strings on examples
+of the different script formats. Newly added fields follow the same rules.
 
 Where text is meant to land is not written down either. Each field is first
 given the harmless statement ``zz_marker = 1``. A field that holds script (an
@@ -224,6 +221,8 @@ class Recipe:
     update: Callable[[Mod, str, Any], object] | None = None
     create_with: Callable[[Mod, str, Any], object] | None = None
     make_mod: Callable[[Path], Mod] = _plain_mod
+    # Some constructors accept only a subset of the editable model fields.
+    create_api: Callable[..., object] | None = None
 
 
 def _new_focus_tree(mod: Mod) -> None:
@@ -339,6 +338,7 @@ RECIPES: list[Recipe] = [
         # an idea's description from localisation only.
         [(name, make) for name, make in _fields(Idea) if name != "desc"],
         create=lambda mod: mod.create_idea("zz_idea"),
+        create_api=Mod.create_idea,
         update=lambda mod, field, value: mod.update_idea("zz_idea", **{field: value}),
         create_with=lambda mod, field, value: mod.create_idea("zz_idea", **{field: value}),
     ),
@@ -346,6 +346,7 @@ RECIPES: list[Recipe] = [
         "decision",
         _fields(Decision),
         create=lambda mod: mod.create_decision("zz_cat", "zz_decision"),
+        create_api=Mod.create_decision,
         update=lambda mod, field, value: mod.update_decision("zz_decision", **{field: value}),
         create_with=lambda mod, field, value: mod.create_decision(
             "zz_cat", "zz_decision", **{field: value}
@@ -363,6 +364,7 @@ RECIPES: list[Recipe] = [
     Recipe(
         "ideology",
         _fields(Ideology),
+        create_api=Mod.create_ideology,
         create=lambda mod: mod.create_ideology("zz_ideology"),
         update=lambda mod, field, value: mod.update_ideology("zz_ideology", **{field: value}),
         create_with=lambda mod, field, value: mod.create_ideology(
@@ -423,6 +425,7 @@ RECIPES: list[Recipe] = [
             *((name, _text) for name in ("leader_name", "leader_ideology", "leader_portrait_slug")),
         ],
         create=lambda mod: mod.create_country("ZZZ", "Zzz"),
+        create_api=Mod.create_country,
         update=lambda mod, field, value: mod.update_country("ZZZ", **{field: value}),
         create_with=lambda mod, field, value: mod.create_country(
             "ZZZ", **{"name": "Zzz", field: value}
@@ -652,20 +655,56 @@ RECIPES: list[Recipe] = [
         ),
     ),
 ]
-MODES = ("created with", "set on new", "set after reload")
+
+# Probe quoting during construction, an early block terminator on a new
+# object, and multiple statements when patching an existing block.
+DEFAULT_PAYLOAD = {
+    "created with": "quote",
+    "set on new": "close",
+    "set after reload": "balanced",
+}
+
+# One script body and one scalar exercise all thirteen forms on every path.
+# Other formats need specific probes, e.g. paired numbers and mapping keys.
+EXTRA_PAYLOADS = {
+    ("focus", "completion_reward"): tuple(PAYLOADS),
+    ("character", "name"): tuple(PAYLOADS),
+    ("event", "immediate"): ("comment", "braced"),
+    ("event conditional text", "conditional_titles"): ("comment",),
+    ("event option", "effect"): ("braced", "comment"),
+    ("focus tree", "continuous_focus_position"): ("statement",),
+    ("focus tree", "initial_show_position"): ("statement",),
+    ("focus", "prerequisites"): ("tight", "bom", "maths"),
+    ("idea", "modifier"): ("key", "value", "bom", "maths"),
+    ("decision", "targets"): ("bom", "maths"),
+    ("on_action", "events"): ("statement",),
+    ("on_action", "random_events"): ("statement", "pair"),
+    ("on_action random event", "random_events"): ("statement", "pair"),
+    ("state", "victory_points"): ("pair", "deep"),
+    ("state", "history"): ("braced", "comment"),
+    ("state", "buildings"): ("braced", "comment"),
+    ("definition", "scripted_effect"): ("close", "braced", "comment"),
+    ("definition", "scripted_localisation"): ("comment",),
+    ("definition id", "scripted_effect"): ("key", "tight"),
+    ("ship", "name"): ("bom", "maths"),
+}
 
 
 def _cases() -> Iterator[tuple[str, Recipe, str, str, Shape, str]]:
     for recipe in RECIPES:
+        params = inspect.signature(recipe.create_api).parameters if recipe.create_api else None
         for index, (field, shape) in enumerate(recipe.cases):
-            for mode in MODES:
-                if mode == "created with" and recipe.create_with is None:
-                    continue
-                if mode != "created with" and recipe.update is None:
-                    continue
-                if mode == "set after reload" and recipe.create is None:
-                    continue
-                for payload in PAYLOADS:
+            for mode, default in DEFAULT_PAYLOAD.items():
+                if mode == "created with":
+                    if recipe.create_with is None or (params is not None and field not in params):
+                        continue
+                else:
+                    if recipe.update is None or (mode == "set after reload" and recipe.create is None):
+                        continue
+                    if field == "country_tag" and recipe.name in {"focus tree", "character"}:
+                        continue  # Immutable once the object exists.
+                extra = EXTRA_PAYLOADS.get((recipe.name, field), ())
+                for payload in dict.fromkeys((default, *extra)):
                     label = f"{recipe.name}: {field} #{index} {payload} ({mode})"
                     yield label, recipe, mode, field, shape, payload
 
@@ -674,18 +713,6 @@ CASES = {
     label: (recipe, mode, field, shape, payload)
     for label, recipe, mode, field, shape, payload in _cases()
 }
-
-
-def _not_applicable(error: BaseException) -> bool:
-    """A recipe asked for a field this call does not take: nothing was tested."""
-
-    text = str(error)
-    return isinstance(error, TypeError) and (
-        "unexpected keyword argument" in text
-        or "got multiple values" in text
-        # A field the API refuses to change at all (a character's country).
-        or "cannot update" in text
-    )
 
 
 def _apply(root: Path, recipe: Recipe, mode: str, field: str, value: Any) -> tuple[str, str]:
@@ -706,14 +733,9 @@ def _apply(root: Path, recipe: Recipe, mode: str, field: str, value: Any) -> tup
             recipe.update(mod, field, value)
         mod.preview()
         mod.save()
-    except (ValueError, RuntimeError) as error:
-        # ParseError is a ValueError; the last check before saving raises
-        # RuntimeError. Either way nothing was written.
+    except ValueError as error:
+        # Includes ParseError. Unexpected failures must fail the test.
         return "refused", f"{type(error).__name__}: {str(error)[:90]}"
-    except Exception as error:
-        if _not_applicable(error):
-            return "skipped", str(error)[:90]
-        return "crashed", f"{type(error).__name__}: {str(error)[:160]}"
     return "written", ""
 
 
@@ -789,11 +811,9 @@ def _place(recipe: Recipe, mode: str, field: str, shape: Shape) -> set[tuple[str
 def run_case(
     root: Path, recipe: Recipe, mode: str, field: str, shape: Shape, payload: str
 ) -> tuple[str, str]:
-    """Return ``(outcome, detail)``: refused, written, skipped, crashed or escaped."""
+    """Return whether the text was refused, written safely or escaped."""
 
     outcome, detail = _apply(root, recipe, mode, field, shape(PAYLOADS[payload]))
-    if outcome in {"skipped", "crashed"}:
-        return outcome, detail
     landings, broken = _landings(root, "zz_breakout")
     if broken:
         return "escaped", broken
@@ -817,18 +837,26 @@ def run_case(
 @pytest.mark.parametrize("label", sorted(CASES))
 def test_text_never_escapes_where_it_is_written(tmp_path: Path, label: str) -> None:
     recipe, mode, field, shape, payload = CASES[label]
-    outcome, detail = run_case(tmp_path / "mod", recipe, mode, field, shape, payload)
-    if outcome == "skipped":
-        pytest.skip(detail)
+    root = tmp_path / "mod"
+    outcome, detail = run_case(root, recipe, mode, field, shape, payload)
     assert outcome in {"refused", "written"}, f"{outcome}: {detail}"
+    # A writer that rejects or drops everything would also prevent escapes.
+    if (recipe.name, field) == ("character", "name"):
+        assert outcome == "written", detail
+        assert Mod(root).get_character("ZZZ_person").name == PAYLOADS[payload]
+    if (recipe.name, field) == ("focus", "completion_reward"):
+        if payload == "close":
+            assert outcome == "refused"
+        elif payload == "statement":
+            assert outcome == "written", detail
+            assert Mod(root).get_focus("zz_tree", "ZZ_focus").completion_reward == PAYLOADS[payload]
 
 
 def test_the_probe_covers_every_writer() -> None:
-    """Guard the guard: the case list must stay broad."""
-
-    names = {recipe.name for recipe in RECIPES}
-    assert len(CASES) > 6000
-    assert {"focus", "event", "idea", "decision", "state", "country", "character"} <= names
+    probes = {(r.name, field) for r, _, field, _, _ in CASES.values()}
+    assert {name for name, _ in probes} == {recipe.name for recipe in RECIPES}
+    assert EXTRA_PAYLOADS.keys() <= probes
+    assert {case[-1] for case in CASES.values()} == PAYLOADS.keys()
 
 
 if __name__ == "__main__":
@@ -838,6 +866,6 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as folder:
             outcome, detail = run_case(Path(folder) / "mod", recipe, mode, field, shape, payload)
         counts[outcome] = counts.get(outcome, 0) + 1
-        if outcome in {"escaped", "crashed"} or "-v" in sys.argv:
+        if outcome == "escaped" or "-v" in sys.argv:
             print(f"{outcome:8} {label}  {detail}")
     print(counts)
