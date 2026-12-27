@@ -767,7 +767,7 @@ def build_hoi4_command(
     return tuple(argv)
 
 
-def _signal_process(proc: subprocess.Popen[str], sig: int, *, use_process_group: bool) -> None:
+def _signal_process(proc: subprocess.Popen[str], sig: int, *, use_process_group: bool) -> bool:
     try:
         if use_process_group and os.name == "posix":
             os.killpg(proc.pid, sig)
@@ -776,19 +776,21 @@ def _signal_process(proc: subprocess.Popen[str], sig: int, *, use_process_group:
         else:
             proc.kill()
     except ProcessLookupError:
-        return
-
-
-def _kill_remaining_group(pgid: int, deadline: float) -> bool:
-    """Give descendants the rest of the SIGTERM grace period, then kill survivors."""
-    try:
-        while (remaining := deadline - time.monotonic()) > 0:
-            os.killpg(pgid, 0)
-            time.sleep(min(remaining, 0.05))
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
         return False
     return True
+
+
+def _wait_for_group_exit(pgid: int, deadline: float) -> bool:
+    """Wait for children that outlive the launcher and close both output pipes."""
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(remaining, 0.05))
 
 
 def _default_process_runner(
@@ -813,23 +815,31 @@ def _default_process_runner(
     terminated_gracefully = False
     killed = False
     try:
+        deadline = time.monotonic() + timeout_seconds
         try:
-            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+            output = proc.communicate(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
-            timed_out = True
+            output = None
+        # A successful launcher may hand off the game and exit. Give the
+        # group the remaining time, but clean up a failed launch immediately.
+        if output is not None and proc.returncode:
+            deadline = time.monotonic()
+        if output is None or (use_pg and not _wait_for_group_exit(proc.pid, deadline)):
+            timed_out = output is None or proc.returncode == 0
             _signal_process(proc, signal.SIGTERM, use_process_group=use_pg)
             deadline = time.monotonic() + terminate_grace_seconds
             try:
-                stdout, stderr = proc.communicate(timeout=terminate_grace_seconds)
+                if output is None:
+                    output = proc.communicate(timeout=terminate_grace_seconds)
             except subprocess.TimeoutExpired:
                 killed = True
                 _signal_process(proc, getattr(signal, "SIGKILL", signal.SIGTERM), use_process_group=use_pg)
-                stdout, stderr = proc.communicate()
+                output = proc.communicate()
             else:
-                # The launcher can exit while a child with redirected pipes
-                # is still using the isolated profile.
-                killed = use_pg and _kill_remaining_group(proc.pid, deadline)
+                if use_pg and not _wait_for_group_exit(proc.pid, deadline):
+                    killed = _signal_process(proc, signal.SIGKILL, use_process_group=True)
                 terminated_gracefully = not killed
+        stdout, stderr = output
     except BaseException:
         # A separate session does not get the caller's Ctrl-C. Reap it
         # before the caller removes its user directory, even during timeout.

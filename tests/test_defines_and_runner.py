@@ -924,20 +924,24 @@ def test_interrupt_reaps_game_before_profile_cleanup(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups and FIFOs")
-def test_timeout_kills_child_after_launcher_exits_and_pipes_close(tmp_path: Path) -> None:
+@pytest.mark.parametrize("exit_early", [False, True], ids=["on-sigterm", "before-timeout"])
+def test_timeout_kills_child_after_launcher_exits_and_pipes_close(
+    tmp_path: Path, exit_early: bool,
+) -> None:
     mod = tmp_path / "mod"
     _write_text(mod / "descriptor.mod", 'name="Wrapper test"\n')
     install = _make_fake_install(tmp_path / "hoi4", exe_script=f"""#!{sys.executable}
 import os, signal, time
 if os.fork() == 0:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    os.close(1)
-    os.close(2)
     with open("child.fifo", "w") as stream:
         print(os.getpid(), file=stream, flush=True)
+        os.close(1)
+        os.close(2)
         time.sleep(20)
     os._exit(0)
-time.sleep(20)
+if not {exit_early}:
+    time.sleep(20)
 """)
     # EOF on a separate pipe proves the child exited even if its new parent
     # hasn't reaped it yet. The runner only sees the launcher's stdout/stderr.
@@ -952,6 +956,27 @@ time.sleep(20)
         assert reader.read(1) == b""
     assert report.timed_out and report.killed and not report.terminated_gracefully
     assert report.status == "hung" and not report.success
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_collect_saves_after_redirected_child_exits(tmp_path: Path) -> None:
+    mod = tmp_path / "mod"
+    _write_text(mod / "descriptor.mod", 'name="Wrapper test"\n')
+    install = _make_fake_install(tmp_path / "hoi4", exe_script=f"""#!{sys.executable}
+import os, pathlib, sys, time
+if os.fork() == 0:
+    profile = pathlib.Path(next(a.split("=", 1)[1] for a in sys.argv if a.startswith("-userdir=")))
+    saves = profile / "save games"
+    saves.mkdir(exist_ok=True)
+    os.close(1)
+    os.close(2)
+    time.sleep(0.15)
+    (saves / "late.hoi4").write_bytes(b"saved")
+    os._exit(0)
+""")
+    report = run_hoi4_smoke(mod, install, timeout_seconds=2)
+    assert report.success and not report.timed_out
+    assert len(report.save_artifacts) == 1
 
 
 def test_real_subprocess_timeout_graceful_sigterm_and_sigkill(tmp_path: Path) -> None:
