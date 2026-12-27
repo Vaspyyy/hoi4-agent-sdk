@@ -891,6 +891,7 @@ def test_run_hoi4_smoke_with_mock_runner_covers_pass_errors_crash_and_hang(
 
 def test_smoke_detects_unowned_engine_failures_and_excludes_previous_log(tmp_path: Path) -> None:
     install = _make_fake_install(tmp_path / "hoi4")
+    game_map = _write_text(install / "map/definition.csv", "")
     mod = tmp_path / "mod"
     _write_text(mod / "descriptor.mod", 'name="test"\n')
     profile = tmp_path / "profile"
@@ -902,10 +903,10 @@ def test_smoke_detects_unowned_engine_failures_and_excludes_previous_log(tmp_pat
     def append(*args: object) -> ProcessExecutionResult:
         with log.open("a", encoding="utf-8") as out:
             out.write(
-                "[12:00:00][no_game_date]: unrelated startup entry\n"
+                f'[12:00:00][no_game_date]: unrelated startup entry in file: "{game_map}"\n'
                 "[12:00:01][2020.02.12.19]: common/unit_leader/traits.txt:87: has_idea: X is not A valid Idea\n"
                 "[12:00:02][2021.05.30.01]: *Tried to trigger non-existant event: occupied_countries.1\n"
-                "[12:00:03][no_game_date][map.cpp:7]: MAP_ERROR: bad adjacency\n"
+                f'[12:00:03][no_game_date][map.cpp:7]: MAP_ERROR: bad adjacency in file: "{game_map}"\n'
             )
         return ProcessExecutionResult(returncode=0, duration_seconds=2.0)
 
@@ -918,6 +919,7 @@ def test_smoke_detects_unowned_engine_failures_and_excludes_previous_log(tmp_pat
     ]
     assert report.game_log.ignored_entry_count == 1
     assert report.game_log.to_dict()["unattributed_failure_count"] == 3
+    assert report.game_log.unattributed_failures[-1].relative_path == game_map.as_posix()
     assert "occupied_countries.1" in format_smoke_run_report(report)
 
 
