@@ -28,6 +28,11 @@ Focus(id: str,                          # Required. Unique within tree.
       will_lead_to_war_with: str = "",
       icon_blocks: list[str] = [],      # Bodies of conditional icon = { ... } blocks
       kind: str = "focus",              # focus, shared_focus, or joint_focus
+      cancel: str = "",                 # Trigger that cancels the focus while in progress
+      cancel_effect: str = "",          # Effect run when the focus is cancelled
+      bypass_effect: str = "",          # Effect run when the focus is bypassed
+      dynamic: bool | None = None,      # Enable dynamic localization on the focus
+      offsets: list[str] = [],          # Bodies of conditional offset = { ... } blocks
 )
 ```
 
@@ -53,7 +58,9 @@ FocusTree(id: str, country_tag: str = "",
           default: bool | None = None,
           continuous_focus_position: str = "",
           shared_focuses: list[str] = [],
-          kind: str = "focus_tree")
+          kind: str = "focus_tree",
+          reset_on_civilwar: bool | None = None,
+          initial_show_position: str = "")
 ```
 
 `kind` is `focus_tree` for a real tree, whose `id` is the tree's own top-level
@@ -420,7 +427,12 @@ DecisionCategory(id: str, icon: str = "",
                  decisions: list[Decision] = [],
                  path: Path | None = None,             # where new decisions go
                  definition_path: Path | None = None,  # category metadata
-                 paths: list[Path] = [])               # every decisions file
+                 paths: list[Path] = [],               # every decisions file
+                 picture: str = "",                    # banner sprite name
+                 priority: int | None = None,
+                 scripted_gui: str = "",               # common/scripted_guis id
+                 visibility_type: str = "",
+                 on_map_area: str = "")                # block body
 ```
 
 A category block may appear more than once in one file (the game reopens it)
@@ -440,8 +452,9 @@ the block and file that holds it.
   receives the whole category: every decision moves there and the old blocks
   go.
 - A category edit moves the presentation fields to `definition_path` and
-  removes the legacy inline `icon`, `allowed` and `visible` from every file in
-  `paths`. A decision edit leaves them where they are.
+  removes any legacy inline presentation keys (`icon`, `picture`, `priority`,
+  `scripted_gui`, `visibility_type`, `allowed`, `visible`, `on_map_area`) from
+  every file in `paths`. A decision edit leaves them where they are.
 - Only the mod's own decision files load. A category that the game defines
   and the mod extends holds the mod's decisions only.
 
@@ -463,7 +476,10 @@ Event(id: str, title: str = "", description: str = "",
       mean_time_to_happen: str = "",
       options: list[EventOption] = [], path: Path | None = None,
       conditional_titles: list[EventText] = [],
-      conditional_descriptions: list[EventText] = [])
+      conditional_descriptions: list[EventText] = [],
+      timeout_days: int | None = None,
+      hidden: bool | None = None,
+      major: bool | None = None)
 ```
 
 `title` and `description` hold the unconditional key: a plain `title = KEY`, or
@@ -532,7 +548,14 @@ Idea(id: str, icon: str = "generic_political_support",
      traits: list[str] = [],
      ai_will_do: str = "",
      desc: str = "",                    # legacy unsupported source compatibility
-     removal_cost: str|int|float|None = None)
+     removal_cost: str|int|float|None = None,
+     available: str = "",               # trigger block
+     cancel: str = "",                  # trigger block
+     on_add: str = "",                  # effect block
+     on_remove: str = "",               # effect block
+     hidden_modifier: dict[str, str|int|float|bool] = {},  # nested in modifier = { }
+     targeted_modifier: list[str] = [], # bodies of repeated targeted_modifier blocks
+     equipment_bonus: str = "")         # equipment_bonus block
 ```
 
 An idea is any `id = { ... }` block inside a category of `ideas = { ... }`
@@ -625,6 +648,53 @@ repeat a country for DLC variants. The bookmark mutation methods use a
 zero-based `occurrence` argument to target one repeated tag. New bookmarks use
 `randomize_weather = 22345`; replacing `effect` must preserve a top-level
 `randomize_weather` assignment.
+
+### GuiWindow and GuiElement
+
+```text
+GuiElement(kind: str, name: str = "",
+           position: tuple[int | str, int | str] | None = None,
+           size: tuple[int | str, int | str] | None = None,
+           slotsize: tuple[int | str, int | str] | None = None,
+           sprite_type: str = "", quad_texture_sprite: str = "",
+           text: str = "", font: str = "",
+           button_text: str = "", button_font: str = "",
+           format: str = "", orientation: str = "", origo: str = "",
+           max_width: int | str | None = None, max_height: int | str | None = None,
+           pdx_tooltip: str = "", pdx_tooltip_delayed: str = "",
+           clicksound: str = "", oversound: str = "", shortcut: str = "",
+           frame: int | None = None, scale: float | None = None,
+           spacing: int | float | None = None,
+           alwaystransparent: bool | None = None,
+           centerposition: bool | None = None,
+           fixedsize: bool | None = None, multiline: bool | None = None,
+           vertical_alignment: str = "",
+           border_size: tuple[int | str, int | str] | None = None,
+           max_slots_horizontal: int | None = None,
+           max_slots_vertical: int | None = None,
+           add_horizontal: bool | None = None,
+           clipping: bool | None = None, moveable: bool | None = None,
+           elements: list[GuiElement] = [],
+           extra: dict[str, str | int | float | bool] = {},
+           extra_blocks: list[tuple[str, str]] = [])
+
+GuiWindow(name: str, kind: str = "containerWindowType",
+          position: tuple[int | str, int | str] | None = None,
+          size: tuple[int | str, int | str] | None = None,
+          orientation: str = "", origo: str = "",
+          moveable: bool | None = None, clipping: bool | None = None,
+          fade_time: int | float | None = None, fade_type: str = "",
+          click_to_front: bool | None = None,
+          show_sound: str = "", hide_sound: str = "",
+          elements: list[GuiElement] = [],
+          extra: dict[str, str | int | float | bool] = {},
+          path: Path | None = None)
+```
+
+Typed helper constructors `gui_background()`, `gui_icon()`, `gui_button()`,
+`gui_text()`, `gui_gridbox()`, `gui_overlapping_box()`, and `gui_container()`
+build `GuiElement` instances for Clausewitz GUI controls. Coordinates accept
+integers or strings such as `"100%"` or `"@HEADER_Y"`.
 
 Loaded source-backed models retain raw text and, where needed, field-touch
 metadata internally. Callers should mutate them through `Mod.update_*` methods

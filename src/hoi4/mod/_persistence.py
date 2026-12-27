@@ -13,7 +13,6 @@ from typing import Self
 from pathlib import Path
 
 from ..bookmarks import (
-    patch_bookmark_dates_defines,
     serialize_bookmarks_file,
 )
 from ..characters import (
@@ -38,6 +37,7 @@ from ..dynamic_modifiers import (
 )
 from ..events import serialize_events_file
 from ..focus import serialize_focus_file
+from ..gui import serialize_gui_file
 from ..ideas import serialize_ideas_file
 from ..ideologies import load_ideologies_file, serialize_ideologies_file
 from ..layers import FolderView
@@ -558,13 +558,28 @@ class PersistenceLayer(PreviewLayer, LoadingLayer, SourcesLayer):
                     original=original,
                 )
 
-        if "bookmark_dates" in self._dirty and self._bookmark_date_defines is not None:
-            path, start_date, end_date = self._bookmark_date_defines
-            rendered[path] = patch_bookmark_dates_defines(
-                self._original_files.get(path, ""),
-                start_date=start_date,
-                end_date=end_date,
-            )
+        if "defines" in self._dirty:
+            for path in sorted(self._dirty_define_files):
+                rendered[path] = self._render_define_file(path)
+
+        if "gui" in self._dirty:
+            for path in self._dirty_gui_files:
+                self._assert_no_unmodeled_duplicates_in_file(
+                    path,
+                    sections=frozenset({"gui_window"}),
+                )
+                windows = [
+                    window
+                    for window in self._gui_windows.values()
+                    if window.path == path
+                ]
+                original = self._original_files.get(path, "")
+                if not windows and not path.exists() and not original:
+                    rendered[path] = None
+                    continue
+                gui_text = serialize_gui_file(windows, original=original)
+                inherited = self._inherits_file(path.relative_to(self.mod_root))
+                rendered[path] = gui_text if gui_text.strip() or inherited else None
 
         if "focus" in self._dirty:
             for path, trees in self._group_focus_trees_by_file(dirty_only=True).items():

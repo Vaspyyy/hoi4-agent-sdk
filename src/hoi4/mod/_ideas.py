@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from typing import Any, Unpack
 
 from pathlib import Path
@@ -40,6 +41,21 @@ def _refuse_desc(method: str, idea_id: str, kwargs: dict[str, Any]) -> None:
             f"{method}(): 'desc' is not a field of an idea. The description is the "
             f"localisation key '{idea_id}_desc': call set_loc('{idea_id}_desc', text)."
         )
+
+
+def _targeted_modifier_list(method: str, value: object) -> list[str]:
+    """Validate and copy a sequence of ``targeted_modifier`` block bodies."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+        raise TypeError(
+            f"{method}(): targeted_modifier must be a sequence of strings, got {type(value).__name__}"
+        )
+    items = list(value)
+    for item in items:
+        if not isinstance(item, str):
+            raise TypeError(
+                f"{method}(): targeted_modifier entries must be strings, got {type(item).__name__}"
+            )
+    return items
 
 
 class IdeasLayer(CountriesLayer):
@@ -117,6 +133,13 @@ class IdeasLayer(CountriesLayer):
         path: str | Path | None = None,
         overwrite: bool = False,
         removal_cost: str | int | float | None = None,
+        available: str = "",
+        cancel: str = "",
+        on_add: str = "",
+        on_remove: str = "",
+        hidden_modifier: dict[str, str | int | float | bool] | None = None,
+        targeted_modifier: Sequence[str] = (),
+        equipment_bonus: str = "",
     ) -> Idea:
         """Create an idea (a national spirit, law or advisor slot entry); staged until ``save()``.
 
@@ -133,17 +156,49 @@ class IdeasLayer(CountriesLayer):
             overwrite: Replace an existing idea of this id.
             removal_cost: The political power it costs to remove; ``None``
                 leaves it out.
+            available: Body of the ``available`` trigger block.
+            cancel: Body of the ``cancel`` trigger block (removes the idea when true).
+            on_add: Body of the ``on_add`` effect block.
+            on_remove: Body of the ``on_remove`` effect block.
+            hidden_modifier: Modifier values written inside a nested
+                ``hidden_modifier = { ... }`` block of ``modifier``.
+            targeted_modifier: Bodies of repeated ``targeted_modifier = { ... }``
+                blocks, in order.
+            equipment_bonus: Body of the ``equipment_bonus`` block.
 
         Returns:
             The new idea.
 
         Raises:
             AlreadyExistsError: The id exists and ``overwrite`` is false.
+            TypeError: ``modifier`` or ``hidden_modifier`` is not a dict,
+                ``targeted_modifier`` is not a sequence of strings, or a
+                non-nullable field is ``None``.
             ValueError: The id is not a valid script id, or ``path`` is
                 outside the mod.
         """
         idea_id = require_script_id(idea_id, label="idea ID")
-        _check_model_lists("create_idea", Idea, {"icon": icon, "category": category})
+        _check_model_lists(
+            "create_idea",
+            Idea,
+            {
+                "icon": icon,
+                "category": category,
+                "available": available,
+                "cancel": cancel,
+                "on_add": on_add,
+                "on_remove": on_remove,
+                "targeted_modifier": targeted_modifier,
+                "equipment_bonus": equipment_bonus,
+            },
+        )
+        if modifier is not None and not isinstance(modifier, dict):
+            raise TypeError(f"create_idea(): modifier must be a dict, got {type(modifier).__name__}")
+        if hidden_modifier is not None and not isinstance(hidden_modifier, dict):
+            raise TypeError(
+                f"create_idea(): hidden_modifier must be a dict, got {type(hidden_modifier).__name__}"
+            )
+        targeted_list = _targeted_modifier_list("create_idea", targeted_modifier)
         existing = self._ideas.get(idea_id)
         if existing is not None and not overwrite:
             raise AlreadyExistsError(
@@ -155,6 +210,13 @@ class IdeasLayer(CountriesLayer):
             removal_cost=removal_cost,
             modifier=dict(modifier or {}),
             category=category,
+            available=available,
+            cancel=cancel,
+            on_add=on_add,
+            on_remove=on_remove,
+            hidden_modifier=dict(hidden_modifier or {}),
+            targeted_modifier=targeted_list,
+            equipment_bonus=equipment_bonus,
             touched=True,
         )
         if existing is not None and existing.path is not None:
@@ -194,6 +256,8 @@ class IdeasLayer(CountriesLayer):
             _refuse_desc("ensure_idea", idea_id, kwargs)
             if kwargs.get("modifier", ...) is None:
                 del kwargs["modifier"]  # None means "leave the modifier as it is"
+            if kwargs.get("hidden_modifier", ...) is None:
+                del kwargs["hidden_modifier"]
             _check_fields("ensure_idea", existing, kwargs, allow_path=True)
             return self.update_idea(idea_id, merge_modifier=merge_modifier, **kwargs)
         _check_field_names(
@@ -202,7 +266,11 @@ class IdeasLayer(CountriesLayer):
         _check_model_lists(
             "ensure_idea",
             Idea,
-            {key: value for key, value in kwargs.items() if key != "modifier"},
+            {
+                key: value
+                for key, value in kwargs.items()
+                if key not in {"modifier", "hidden_modifier"}
+            },
         )
         return self.create_idea(idea_id, **kwargs)
 
@@ -228,7 +296,20 @@ class IdeasLayer(CountriesLayer):
         _refuse_desc("update_idea", idea_id, kwargs)
         if kwargs.get("modifier", ...) is None:
             del kwargs["modifier"]  # None means "leave the modifier as it is"
+        if kwargs.get("hidden_modifier", ...) is None:
+            del kwargs["hidden_modifier"]
         _check_fields("update_idea", idea, kwargs, allow_path=True)
+        if "hidden_modifier" in kwargs:
+            hidden_val = kwargs["hidden_modifier"]
+            if not isinstance(hidden_val, dict):
+                raise TypeError(
+                    f"hidden_modifier must be a dict, got {type(hidden_val).__name__}"
+                )
+            kwargs["hidden_modifier"] = dict(hidden_val)
+        if "targeted_modifier" in kwargs:
+            kwargs["targeted_modifier"] = _targeted_modifier_list(
+                "update_idea", kwargs["targeted_modifier"]
+            )
         if "icon" in kwargs:
             kwargs["icon"] = normalize_idea_icon(kwargs["icon"])
         touched_fields = set(kwargs) - {"path"}

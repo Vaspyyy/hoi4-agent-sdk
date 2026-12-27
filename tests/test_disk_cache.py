@@ -333,12 +333,19 @@ def test_writers_keep_each_others_results(store: Path, tmp_path: Path) -> None:
     compute = Counted()
     read_through(first, compute)
     disk_cache.flush()
+    # Do not rely on two writers happening to overlap during cleanup.
+    pending = write(store, ".names-active.tmp", "in progress")
+    abandoned = write(store, ".names-abandoned.tmp", "stale")
+    os.utime(abandoned, (1, 1))
+
     # Another process that never saw the first result adds its own.
     new_process()
     store_object = disk_cache._store(NAMES_ON_DISK.name)
     store_object.loaded = {}
     read_through(second, compute)
     disk_cache.flush()
+    assert pending.read_text(encoding="utf-8") == "in progress"
+    assert not abandoned.exists()
 
     new_process()
     read_through(first, compute)

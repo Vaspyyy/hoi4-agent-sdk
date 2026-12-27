@@ -73,6 +73,14 @@ from .commons_images import (
 from .config import Config, find_config
 from .content_graph import ContentLivenessReport
 from .country_package import CountryPackageReport
+from .defines import (
+    DefineValue,
+    LuaDefine,
+    format_lua_literal,
+    load_defines_file,
+    parse_defines_text,
+    patch_defines_text,
+)
 from .definitions import DEFINITION_KINDS, DefinitionKind, ScriptDefinition
 from .dynamic_modifiers import DynamicModifier
 from .errors import (
@@ -83,6 +91,7 @@ from .errors import (
     ReadOnlyError,
     SaveRefusedError,
 )
+from .focus import lower_dnf_prerequisites
 from .game_log import (
     GameLogEntry,
     GameLogReport,
@@ -99,6 +108,17 @@ from .gemini_images import (
     GeminiImageGenerator,
     GeminiImageResponseError,
     GeminiImageResult,
+)
+from .gui import (
+    GuiElement,
+    GuiWindow,
+    gui_background,
+    gui_button,
+    gui_container,
+    gui_gridbox,
+    gui_icon,
+    gui_overlapping_box,
+    gui_text,
 )
 from .ideologies import Ideology, SubIdeology
 from .map_editing import MapBuilding, MapEditReport, Railway, StrategicRegion
@@ -131,6 +151,18 @@ from .project import (
     discover_mods,
     scan_mod_descriptors,
     write_mod_descriptors,
+)
+from .runner import (
+    LauncherSettings,
+    ProcessExecutionResult,
+    SmokeRunConfig,
+    SmokeRunReport,
+    build_hoi4_command,
+    detect_paradox_user_dir,
+    format_smoke_run_report,
+    inspect_launcher_settings,
+    prepare_isolated_user_dir,
+    run_hoi4_smoke,
 )
 from . import effects
 from .script import (
@@ -216,6 +248,7 @@ __all__ = [
     "DDSExportUnsupportedError",
     "Decision",
     "DecisionCategory",
+    "DefineValue",
     "DefinitionKind",
     "DiscoveredMod",
     "DivisionTemplate",
@@ -241,14 +274,18 @@ __all__ = [
     "GeminiImageGenerator",
     "GeminiImageResponseError",
     "GeminiImageResult",
+    "GuiElement",
+    "GuiWindow",
     "Hoi4Error",
     "IconAsset",
     "Idea",
     "Ideology",
     "ImageBackendUnavailableError",
+    "LauncherSettings",
     "Leader",
     "LoadDiagnostic",
     "LoadError",
+    "LuaDefine",
     "MapBuilding",
     "MapEditReport",
     "MapRenderCancelled",
@@ -266,6 +303,7 @@ __all__ = [
     "ParseError",
     "PdxNode",
     "PoliticalMapResult",
+    "ProcessExecutionResult",
     "ProgressEvent",
     "Railway",
     "ReadOnlyError",
@@ -276,6 +314,8 @@ __all__ = [
     "ScriptTokenInfo",
     "Ship",
     "ShipEquipment",
+    "SmokeRunConfig",
+    "SmokeRunReport",
     "State",
     "StrategicRegion",
     "SubIdeology",
@@ -285,8 +325,10 @@ __all__ = [
     "ValidationIssue",
     "ValidationStage",
     "__version__",
+    "build_hoi4_command",
     "create_mod_structure",
     "detect_launcher_mod_directory",
+    "detect_paradox_user_dir",
     "discover_mods",
     "effects",
     "export_flag_from_mod",
@@ -295,17 +337,33 @@ __all__ = [
     "find_flag_path",
     "find_portrait_path",
     "format_game_log_report",
+    "format_lua_literal",
+    "format_smoke_run_report",
+    "gui_background",
+    "gui_button",
+    "gui_container",
+    "gui_gridbox",
+    "gui_icon",
+    "gui_overlapping_box",
+    "gui_text",
     "import_bookmark_picture_to_mod",
     "import_icon_to_mod",
+    "inspect_launcher_settings",
+    "load_defines_file",
     "load_game_script_vocabulary",
+    "lower_dnf_prerequisites",
     "normalize_block_body",
+    "parse_defines_text",
     "parse_hoi4_error_log",
     "parse_pdx",
+    "patch_defines_text",
     "pdx_string",
     "pdx_value",
+    "prepare_isolated_user_dir",
     "render_focus_shine_sprite",
     "render_political_map",
     "render_sprite_type",
+    "run_hoi4_smoke",
     "scan_mod_descriptors",
     "serialize_pdx",
     "upsert_sprite_type",

@@ -126,6 +126,31 @@ def test_truncated_country_colors_file_is_reported(tmp_path: Path) -> None:
     assert "country_colors_shadow_vanilla" in codes
 
 
+@pytest.mark.parametrize("replaced", ["common/countries", "common/country_tags"])
+def test_total_conversion_replace_path_skips_country_colors_shadow_warning(
+    tmp_path: Path,
+    replaced: str,
+) -> None:
+    game_root = tmp_path / "game"
+    mod_root = tmp_path / "mod"
+    _write_vanilla_countries(game_root)
+    (mod_root / "descriptor.mod").parent.mkdir(parents=True, exist_ok=True)
+    (mod_root / "descriptor.mod").write_text(
+        f'name="Total Conversion"\nreplace_path="{replaced}"\n',
+        encoding="utf-8",
+    )
+    colors = mod_root / "common/countries/colors.txt"
+    colors.parent.mkdir(parents=True)
+    colors.write_text(
+        "ISR = { color = rgb { 40 90 180 } color_ui = rgb { 40 90 180 } }\n",
+        encoding="utf-8",
+    )
+
+    codes = {issue.code for issue in Mod(mod_root, hoi4_install=game_root).validate()}
+
+    assert "country_colors_shadow_vanilla" not in codes
+
+
 @pytest.mark.parametrize("stage", ["build", "package", "release"])
 def test_malformed_country_colors_file_is_a_structured_issue(
     tmp_path: Path,

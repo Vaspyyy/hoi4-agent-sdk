@@ -10,7 +10,7 @@ The game's own files are valid by definition, so a mod made of copies of
 them (a "vanilla mirror") must not raise false alarms:
 
 * the reference checks report no error or warning except the real mistakes
-  in the game's files listed in ``KNOWN_GAME_MISTAKES``;
+  in ``KNOWN_GAME_MISTAKES`` and the independently located Swedish election calls;
 * an empty mod over the game gets no liveness finding: inherited content is
   never reported;
 * on the mirror, every liveness finding is confirmed by a plain search of
@@ -107,6 +107,30 @@ def _reported_name(message: str) -> str:
     return names[1] if len(names) > 1 else names[0]
 
 
+def _swedish_election_calls(path: Path) -> set[int]:
+    """Find the four unwrapped calls in the installed 1.20 Swedish election script."""
+    if not path.is_file():
+        return set()
+    doc = parse(read_text(path))
+    events = {event.scalar("id"): event for event in doc.root.blocks("country_event")}
+    caller = events.get("AAT_Sweden_BoP.12")
+    target = events.get("AAT_Sweden_BoP.13")
+    if caller is None or target is None or target.scalar("hidden") != "yes":
+        return set()
+    lines = set()
+    for option in caller.blocks("option"):
+        if option.scalar("name") not in {f"AAT_Sweden_BoP.12.{key}" for key in "abcd"}:
+            continue
+        call = option.block("country_event")
+        if (
+            call is not None
+            and (event_id := call.first("id")) is not None
+            and event_id.scalar == "AAT_Sweden_BoP.13"
+        ):
+            lines.add(doc.line_col(event_id.value.start)[0])
+    return lines
+
+
 def test_reference_checks_raise_no_false_alarm_on_the_game(mirror: Mod) -> None:
     findings = mirror._validate_script_references(
         known_ideas=set(),
@@ -118,11 +142,25 @@ def test_reference_checks_raise_no_false_alarm_on_the_game(mirror: Mod) -> None:
     findings += mirror._validate_state_effect_assumptions()
     findings += mirror._validate_idea_mutation_collisions()
     alarms = [finding for finding in findings if finding.severity in {"error", "warning"}]
-    unexpected = [
-        f"{finding.code} {finding.file_path}:{finding.line} {finding.message}"
-        for finding in alarms
-        if (finding.code, _reported_name(finding.message)) not in KNOWN_GAME_MISTAKES
-    ]
+    # The four options of .12 each schedule the hidden election calculator
+    # directly. Check the source locations independently. Do not exempt the
+    # target ID globally or accept warnings from any other caller.
+    sweden = mirror.mod_root / "events/AAT_Sweden.txt"
+    expected_calls = _swedish_election_calls(sweden)
+    reported_calls = []
+    unexpected = []
+    for finding in alarms:
+        if (
+            finding.code == "hidden_event_outside_hidden_effect"
+            and finding.severity == "warning"
+            and finding.file_path == str(sweden)
+            and finding.event_id == "AAT_Sweden_BoP.13"
+            and finding.line in expected_calls
+        ):
+            reported_calls.append(finding.line)
+        elif (finding.code, _reported_name(finding.message)) not in KNOWN_GAME_MISTAKES:
+            unexpected.append(f"{finding.code} {finding.file_path}:{finding.line} {finding.message}")
+    assert sorted(reported_calls) == sorted(expected_calls)
     assert unexpected == []
     assert all(finding.file_path and finding.line for finding in findings)
 

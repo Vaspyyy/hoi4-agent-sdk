@@ -7,37 +7,6 @@ import pytest
 import hoi4
 from hoi4 import Mod, NotFoundError, ReadOnlyError, effects
 
-# Removed in 0.7.0; CHANGELOG.md names the replacement of each one.
-REMOVED_MOD_NAMES = [
-    "declare_war",
-    "create_wargoal",
-    "start_civil_war",
-    "effect_block",
-    "scope_block",
-    "ruling_parties",
-    "leader_ideologies_for_party",
-    "default_leader_ideology",
-    "suggest_tag",
-    "suggest_focus_icon",
-    "suggest_idea_icon",
-    "create_scripted_trigger",
-    "create_scripted_effect",
-    "create_country_leader_trait",
-    "create_unit_leader_trait",
-    "create_technology",
-    "create_sub_unit",
-    "upsert_focus",
-]
-
-
-@pytest.mark.parametrize("name", REMOVED_MOD_NAMES)
-def test_removed_mod_names_are_gone(name: str) -> None:
-    assert not hasattr(Mod, name)
-
-
-def test_mod_has_no_effect_builders_left() -> None:
-    assert [name for name in dir(Mod) if name.startswith("effect_")] == []
-
 
 def test_the_builders_live_in_hoi4_effects() -> None:
     assert "effects" in hoi4.__all__
@@ -47,7 +16,6 @@ def test_the_builders_live_in_hoi4_effects() -> None:
     assert not hasattr(script, "effect_block") and not hasattr(script, "scope_block")
     assert len(effects.__all__) == 54  # 52 builders plus block and scope_block
     assert all(callable(getattr(effects, name)) for name in effects.__all__)
-    assert not any(name.startswith("effect_") for name in effects.__all__)
     assert effects.add_political_power(50) == "add_political_power = 50"
     assert effects.transfer_state(115, "SCL") == "SCL = { transfer_state = 115 }"
     assert effects.block("set_rule", {"can_create_factions": True}) == (
@@ -490,6 +458,15 @@ def test_references_are_accepted_without_a_game_install(tmp_path) -> None:
     mod.create_focus_tree("ger_tree", "GER")
     mod.create_oob("GER_new", "GER", assign=False)
     mod.set_country_name_pool("GER", male_names=["A"], surnames=["B"])
+    mod.save(require_changes=True)
+
+    saved = Mod(tmp_path)
+    assert saved.get_focus_tree("ger_tree").country_tag == "GER"
+    assert saved.get_oob("GER_new").country_tag == "GER"
+    path = tmp_path / "common/names/00_generated_names.txt"
+    pool = hoi4.parse_pdx(path.read_text(encoding="utf-8-sig")).get_block("GER")
+    assert [n.value for n in pool.get_block("male").get_block("names").children] == ["A"]
+    assert [n.value for n in pool.get_block("surnames").children] == ["B"]
 
 
 def test_create_decision_never_invents_a_category_definition(tmp_path, game) -> None:

@@ -473,6 +473,154 @@ class AssetsLayer(CoreLayer):
             overwrite=overwrite,
         ).sprite_name
 
+    def register_sprite(
+        self,
+        sprite_name: str,
+        texturefile: str | Path,
+        *,
+        gfx_file: str | Path | None = None,
+        no_of_frames: int | None = None,
+        overwrite: bool = False,
+    ) -> str:
+        """Stage a ``SpriteType`` declaration in ``interface/*.gfx`` and return its name.
+
+        Merges a ``SpriteType`` entry pointing at ``texturefile`` into
+        ``gfx_file`` (defaulting to ``interface/<mod>_ui.gfx``) while keeping
+        every other byte of the file unchanged. Participates in ``preview()``,
+        ``transaction()`` rollback, ``save()``, and icon validation.
+
+        Args:
+            sprite_name: Sprite identifier (for example ``"GFX_my_panel_bg"``).
+            texturefile: Mod- or game-relative texture path such as
+                ``"gfx/interface/my_panel_bg.dds"``.
+            gfx_file: Target ``.gfx`` path under ``interface/``. Defaults to
+                ``interface/<mod>_ui.gfx``.
+            no_of_frames: Optional positive frame count written as
+                ``noOfFrames = <n>``.
+            overwrite: Replace an existing different declaration of the same
+                name in ``gfx_file``.
+
+        Returns:
+            The registered sprite name.
+
+        Raises:
+            FileExistsError: A different sprite with this name already exists in
+                ``gfx_file`` and ``overwrite`` is false.
+            ValueError: The sprite name, texture path, ``gfx_file``, or
+                ``no_of_frames`` is invalid, or the sprite is already declared
+                in another ``.gfx`` file.
+        """
+
+        from ..assets import plan_sprite_registration
+
+        resolved_sprite, _, files = plan_sprite_registration(
+            self.mod_root,
+            sprite_name,
+            texturefile,
+            read=self._read_staged_or_disk,
+            gfx_file=gfx_file,
+            no_of_frames=no_of_frames,
+            overwrite=overwrite,
+            declared_gfx=self._declared_gfx_paths(),
+        )
+        if files:
+            self._stage_asset_files(files, overwrite=True)
+        return resolved_sprite
+
+    def import_ui_sprite(
+        self,
+        sprite_name: str,
+        src_image: str | Path,
+        *,
+        texture_path: str | Path | None = None,
+        gfx_file: str | Path | None = None,
+        size: tuple[int, int] | None = None,
+        resize_mode: Literal["stretch", "cover", "contain"] = "contain",
+        dds_compression: Literal["DXT1", "DXT3", "DXT5"] = "DXT5",
+        no_of_frames: int | None = None,
+        overwrite: bool = False,
+    ) -> str:
+        """Stage a custom UI sprite texture and its ``.gfx`` declaration; return its name.
+
+        Suitable for custom UI panels, progress bars, headers, frames, and
+        multi-frame strips. When ``size`` is ``None``, the source image's native
+        dimensions are preserved. Staged until ``save()`` and rolled back by
+        ``transaction()``.
+
+        Args:
+            sprite_name: Sprite identifier (for example ``"GFX_my_panel_bg"``).
+            src_image: Source raster image path on disk.
+            texture_path: Destination texture path under ``gfx/`` (``.dds``,
+                ``.tga``, or ``.png``). Defaults to
+                ``gfx/interface/<stem>.dds``.
+            gfx_file: Target ``.gfx`` path under ``interface/``. Defaults to
+                ``interface/<mod>_ui.gfx``.
+            size: Optional ``(width, height)`` target size; ``None`` keeps the
+                source image's dimensions.
+            resize_mode: ``"contain"``, ``"cover"``, or ``"stretch"`` when
+                ``size`` is supplied.
+            dds_compression: DDS pixel format when writing ``.dds`` output.
+            no_of_frames: Optional positive frame count written as
+                ``noOfFrames = <n>``.
+            overwrite: Replace an existing texture or different sprite
+                declaration.
+
+        Returns:
+            The registered sprite name.
+
+        Raises:
+            FileNotFoundError: ``src_image`` does not exist.
+            FileExistsError: A target texture or sprite declaration exists and
+                ``overwrite`` is false.
+            UnsupportedImageFormatError: The input or texture extension is not
+                supported.
+            ImageBackendUnavailableError: Pillow is not installed.
+            ValueError: The sprite name, texture path, ``gfx_file``, ``size``,
+                or ``no_of_frames`` is invalid, or the sprite is already
+                declared in another ``.gfx`` file.
+        """
+
+        from ..assets import plan_ui_sprite_asset
+
+        resolved_sprite, _, _, files = plan_ui_sprite_asset(
+            self.mod_root,
+            sprite_name,
+            src_image,
+            read=self._read_staged_or_disk,
+            texture_path=texture_path,
+            gfx_file=gfx_file,
+            size=size,
+            resize_mode=resize_mode,
+            dds_compression=dds_compression,
+            no_of_frames=no_of_frames,
+            overwrite=overwrite,
+            declared_gfx=self._declared_gfx_paths(),
+        )
+        if files:
+            self._stage_asset_files(files, overwrite=True)
+        return resolved_sprite
+
+    def _read_staged_or_disk(self, path: Path) -> bytes | None:
+        pending = self._pending_asset_writes.get(path)
+        if pending is not None:
+            return pending
+        return path.read_bytes() if path.is_file() else None
+
+    def _declared_gfx_paths(self) -> list[Path]:
+        interface_dir = self.mod_root / "interface"
+        declared = {
+            path
+            for path in self._pending_asset_writes
+            if path.suffix.lower() == ".gfx"
+        }
+        if interface_dir.is_dir():
+            declared.update(
+                path.resolve(strict=False)
+                for path in interface_dir.rglob("*.gfx")
+                if path.is_file()
+            )
+        return sorted(declared)
+
     def _stage_icon_asset(
         self,
         kind: str,
@@ -490,37 +638,19 @@ class AssetsLayer(CoreLayer):
 
         from ..assets import plan_icon_asset
 
-        def read(path: Path) -> bytes | None:
-            pending = self._pending_asset_writes.get(path)
-            if pending is not None:
-                return pending
-            return path.read_bytes() if path.is_file() else None
-
-        interface_dir = self.mod_root / "interface"
-        declared = {
-            path
-            for path in self._pending_asset_writes
-            if path.suffix.lower() == ".gfx"
-        }
-        if interface_dir.is_dir():
-            declared.update(
-                path.resolve(strict=False)
-                for path in interface_dir.rglob("*.gfx")
-                if path.is_file()
-            )
         asset, files = plan_icon_asset(
             self.mod_root,
             kind,
             name,
             src_image,
-            read=read,
+            read=self._read_staged_or_disk,
             size=size,
             resize_mode=resize_mode,
             shine=shine,
             gfx_file=gfx_file,
             dds_compression=dds_compression,
             overwrite=overwrite,
-            declared_gfx=sorted(declared),
+            declared_gfx=self._declared_gfx_paths(),
         )
         if files:
             self._stage_asset_files(files, overwrite=True)

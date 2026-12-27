@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import textwrap
 from collections.abc import Callable, Iterable, Iterator
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from ._mapping_patch import patch_scalar_entries, scalar_entries
 from .idea_icons import DEFAULT_IDEA_ICON, normalize_idea_icon
 from .patching import (
     AssignmentSpan,
+    _dedent_block_body,
     append_assignment,
     assignment_spans,
     dedent_block_body,
@@ -34,6 +36,7 @@ from .patching import (
     replace_assignment_body,
     set_block,
     set_scalar,
+    top_level_assignments,
 )
 from .script import pdx_string, pdx_value
 from .syntax import (
@@ -191,6 +194,54 @@ def _parse_kv(block: Block) -> dict[str, Any]:
     return props
 
 
+_IDEA_BLOCK_FIELDS: tuple[str, ...] = (
+    "allowed",
+    "available",
+    "cancel",
+    "on_add",
+    "on_remove",
+    "equipment_bonus",
+    "ai_will_do",
+)
+
+_ALL_IDEA_PATCH_FIELDS: frozenset[str] = frozenset(
+    {
+        "icon",
+        "removal_cost",
+        "allowed",
+        "available",
+        "cancel",
+        "modifier",
+        "hidden_modifier",
+        "research_bonus",
+        "equipment_bonus",
+        "targeted_modifier",
+        "on_add",
+        "on_remove",
+        "traits",
+        "ai_will_do",
+    }
+)
+
+
+def _render_modifier_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return pdx_string(value)
+
+
+def _render_block_lines(key: str, body: str, tab: str) -> list[str]:
+    lines = [f"{tab}\t{key} = {{"]
+    cleaned = _dedent_block_body(body)
+    if cleaned:
+        for line in cleaned.splitlines():
+            lines.append(f"{tab}\t\t{line.rstrip()}" if line.strip() else "")
+    lines.append(f"{tab}\t}}")
+    return lines
+
+
 def _idea_from_block(idea_id: str, block: Block) -> Idea:
     idea = Idea(id=idea_id.strip())
     picture = block.scalar("picture") or ""
@@ -212,18 +263,24 @@ def _idea_from_block(idea_id: str, block: Block) -> Idea:
     modifier = _direct_block(block, "modifier")
     if modifier is not None:
         idea.modifier = _parse_kv(modifier)
-    allowed = _direct_block(block, "allowed")
-    if allowed is not None:
-        idea.allowed = dedent_block_body(allowed.body)
+        hidden = _direct_block(modifier, "hidden_modifier")
+        if hidden is not None:
+            idea.hidden_modifier = _parse_kv(hidden)
+    for attr in _IDEA_BLOCK_FIELDS:
+        sub = _direct_block(block, attr)
+        if sub is not None:
+            setattr(idea, attr, dedent_block_body(sub.body))
     research = _direct_block(block, "research_bonus")
     if research is not None:
         idea.research_bonus = _parse_kv(research)
+    idea.targeted_modifier = [
+        dedent_block_body(item.value.body)
+        for item in block.assignments("targeted_modifier")
+        if item.op == "=" and type(item.value) is Block
+    ]
     traits = _direct_block(block, "traits")
     if traits is not None:
         idea.traits = [scalar.value for scalar in traits.values()]
-    ai_will_do = _direct_block(block, "ai_will_do")
-    if ai_will_do is not None:
-        idea.ai_will_do = dedent_block_body(ai_will_do.body)
     idea.raw_block = _dedent_idea_body(block.body)
     return idea
 
@@ -292,22 +349,31 @@ def serialize_idea(idea: Idea, indent: int = 1) -> str:
     if idea.removal_cost is not None:
         lines.append(f"{tab}\tremoval_cost = {pdx_value(idea.removal_cost)}")
     # A body with a stray or missing brace would change the script around it.
-    for name in ("allowed", "ai_will_do"):
+    for name in _IDEA_BLOCK_FIELDS:
         require_well_formed(getattr(idea, name), f"'{name}' of idea '{idea.id}'")
-    if idea.allowed:
-        lines.append(f"{tab}\tallowed = {{")
-        for line in idea.allowed.strip().split("\n"):
-            lines.append(f"{tab}\t\t{line.strip()}")
-        lines.append(f"{tab}\t}}")
-    if idea.modifier:
+    for tm_body in idea.targeted_modifier:
+        require_well_formed(tm_body, f"'targeted_modifier' of idea '{idea.id}'")
+    for name in ("allowed", "available", "cancel"):
+        value = getattr(idea, name)
+        if value:
+            lines.extend(_render_block_lines(name, value, tab))
+    if idea.modifier or idea.hidden_modifier:
         lines.append(f"{tab}\tmodifier = {{")
         for key, value in idea.modifier.items():
-            rendered = (
-                ("yes" if value else "no") if isinstance(value, bool)
-                else str(value) if isinstance(value, (int, float))
-                else pdx_string(value)
+            lines.append(
+                f"{tab}\t\t"
+                + require_entry(key, _render_modifier_value(value), f"the modifier '{key}'")
             )
-            lines.append(f"{tab}\t\t" + require_entry(key, rendered, f"the modifier '{key}'"))
+        if idea.hidden_modifier:
+            lines.append(f"{tab}\t\thidden_modifier = {{")
+            for key, value in idea.hidden_modifier.items():
+                lines.append(
+                    f"{tab}\t\t\t"
+                    + require_entry(
+                        key, _render_modifier_value(value), f"the hidden modifier '{key}'"
+                    )
+                )
+            lines.append(f"{tab}\t\t}}")
         lines.append(f"{tab}\t}}")
     if idea.research_bonus:
         lines.append(f"{tab}\tresearch_bonus = {{")
@@ -316,11 +382,14 @@ def serialize_idea(idea: Idea, indent: int = 1) -> str:
                 f"{tab}\t\t" + require_entry(key, pdx_value(value), f"the research bonus '{key}'")
             )
         lines.append(f"{tab}\t}}")
-    if idea.ai_will_do:
-        lines.append(f"{tab}\tai_will_do = {{")
-        for line in idea.ai_will_do.strip().split("\n"):
-            lines.append(f"{tab}\t\t{line.strip()}")
-        lines.append(f"{tab}\t}}")
+    if idea.equipment_bonus:
+        lines.extend(_render_block_lines("equipment_bonus", idea.equipment_bonus, tab))
+    for tm_body in idea.targeted_modifier:
+        lines.extend(_render_block_lines("targeted_modifier", tm_body, tab))
+    for name in ("on_add", "on_remove", "ai_will_do"):
+        value = getattr(idea, name)
+        if value:
+            lines.extend(_render_block_lines(name, value, tab))
     if idea.traits:
         lines.append(f"{tab}\ttraits = {{ {' '.join(quote(trait) for trait in idea.traits)} }}")
     lines.append(f"{tab}}}")
@@ -428,15 +497,8 @@ def _patch_idea_body(idea: Idea, body: str) -> str:
         # Any touched idea is a write boundary, so repair prefixed values even
         # when the caller changed a different modeled field.
         body = set_scalar(body, "picture", _picture(idea.icon))
-    fields = idea.touched_fields or {
-        "icon",
-        "removal_cost",
-        "allowed",
-        "modifier",
-        "research_bonus",
-        "traits",
-        "ai_will_do",
-    }
+    explicit = bool(idea.touched_fields)
+    fields = idea.touched_fields or _ALL_IDEA_PATCH_FIELDS
     if "icon" in fields:
         picture_spans = assignment_spans(body, "picture")
         if picture_spans or (idea.icon and normalize_idea_icon(idea.icon) != DEFAULT_IDEA_ICON):
@@ -447,24 +509,242 @@ def _patch_idea_body(idea: Idea, body: str) -> str:
             "removal_cost",
             pdx_value(idea.removal_cost) if idea.removal_cost is not None else None,
         )
-    if "allowed" in fields:
-        body = set_block(body, "allowed", idea.allowed or None)
-    if "modifier" in fields:
-        body = _patch_mapping_block(
+    if "modifier" in fields or "hidden_modifier" in fields:
+        body = _patch_idea_modifiers(
             body,
-            "modifier",
-            idea.modifier,
-            merge=idea.modifier_merge,
-            render=lambda value: pdx_string(value) if isinstance(value, str) else pdx_value(value),
+            idea,
+            patch_modifier="modifier" in fields,
+            patch_hidden="hidden_modifier" in fields,
         )
     if "research_bonus" in fields:
         body = _patch_mapping_block(
             body, "research_bonus", idea.research_bonus, merge=False, render=pdx_value
         )
+    for key in _IDEA_BLOCK_FIELDS:
+        if key not in fields:
+            continue
+        value = getattr(idea, key)
+        current_spans = [
+            span
+            for span in assignment_spans(body, key)
+            if span.is_block and span.tag is None
+        ]
+        current_value = (
+            dedent_block_body(body[current_spans[0].body_start : current_spans[0].body_end])
+            if current_spans
+            and current_spans[0].body_start is not None
+            and current_spans[0].body_end is not None
+            else ""
+        )
+        if not value and not current_value:
+            continue
+        if not explicit and value == current_value:
+            continue
+        body = set_block(body, key, value or None)
+    if "targeted_modifier" in fields:
+        body = _sync_targeted_modifier_blocks(body, idea.targeted_modifier, idea.id)
     if "traits" in fields:
         body = set_block(body, "traits", " ".join(quote(trait) for trait in idea.traits) or None)
-    if "ai_will_do" in fields:
-        body = set_block(body, "ai_will_do", idea.ai_will_do or None)
+    return body
+
+
+def _patch_idea_modifiers(
+    body: str,
+    idea: Idea,
+    *,
+    patch_modifier: bool,
+    patch_hidden: bool,
+) -> str:
+    """Patch ``modifier`` scalars and its nested ``hidden_modifier`` block in place."""
+
+    if not patch_modifier and not patch_hidden:
+        return body
+    spans = [
+        span
+        for span in assignment_spans(body, "modifier")
+        if span.is_block and span.tag is None
+    ]
+    if not spans:
+        lines: list[str] = []
+        if patch_modifier and idea.modifier:
+            lines.extend(
+                require_entry(
+                    name,
+                    _render_modifier_value(value),
+                    f"the entry '{name}' of 'modifier'",
+                )
+                for name, value in idea.modifier.items()
+            )
+        if patch_hidden and idea.hidden_modifier:
+            hidden_lines = [
+                require_entry(
+                    name,
+                    _render_modifier_value(value),
+                    f"the entry '{name}' of 'hidden_modifier'",
+                )
+                for name, value in idea.hidden_modifier.items()
+            ]
+            lines.append(
+                "hidden_modifier = {\n"
+                + "\n".join(f"\t{entry}" for entry in hidden_lines)
+                + "\n}"
+            )
+        if not lines:
+            return body
+        return set_block(body, "modifier", "\n".join(lines))
+
+    span = spans[0]
+    assert span.body_start is not None and span.body_end is not None
+    current = body[span.body_start : span.body_end]
+    had_statements = bool(top_level_assignments(current))
+    patched = current
+    if patch_modifier:
+        patched = patch_scalar_entries(
+            patched,
+            idea.modifier,
+            remove_missing=not idea.modifier_merge,
+            render=_render_modifier_value,
+        )
+    if patch_hidden:
+        patched = _patch_mapping_block(
+            patched,
+            "hidden_modifier",
+            idea.hidden_modifier,
+            merge=False,
+            render=_render_modifier_value,
+        )
+    if patched == current:
+        return body
+    if had_statements and not top_level_assignments(patched):
+        return set_block(body, "modifier", None)
+    return replace_assignment_body(body, span, patched)
+
+
+def _set_block_at(text: str, span: AssignmentSpan, new_body: str) -> str:
+    """Patch one block assignment's interior in place, keeping its formatting."""
+
+    line_start = text.rfind("\n", 0, span.start) + 1
+    if text[line_start : span.start].strip():
+        line_start = span.start
+    piece = set_block(text[line_start : span.end], span.key, new_body)
+    return text[:line_start] + piece + text[span.end :]
+
+
+def _render_targeted_modifier(entry: str) -> str:
+    cleaned = _dedent_block_body(entry)
+    if not cleaned:
+        return "targeted_modifier = {\n}"
+    return "targeted_modifier = {\n" + _indent(cleaned, 1) + "\n}"
+
+
+def _insert_before_span(text: str, span: AssignmentSpan, statement: str) -> str:
+    line_start = text.rfind("\n", 0, span.start) + 1
+    prefix = text[line_start : span.start]
+    if prefix.strip():
+        separator = "\n" if "\n" in statement else " "
+        return text[: span.start] + statement + separator + text[span.start :]
+    lines = statement.splitlines()
+    rendered = "\n".join(prefix + line if line else line for line in lines)
+    return text[:line_start] + rendered + "\n" + text[line_start:]
+
+
+def _insert_after_span(text: str, span: AssignmentSpan, statement: str) -> str:
+    line_start = text.rfind("\n", 0, span.start) + 1
+    prefix = text[line_start : span.start]
+    line_end = text.find("\n", span.end)
+    end_bound = len(text) if line_end < 0 else line_end
+    same_line_sibling = any(
+        type(item) is Assignment
+        and item.name == "targeted_modifier"
+        and span.end <= item.start < end_bound
+        for item in parse(text).root.items
+    )
+    if same_line_sibling:
+        return text[: span.end] + " " + statement + text[span.end :]
+    own_line = not prefix.strip()
+    commented = line_end >= 0 and any(
+        span.end <= start < line_end for start, _ in parse(text).comments
+    )
+    depth_zero = line_end >= 0 and all(
+        item.end <= line_end
+        for item in parse(text).root.items
+        if span.end <= item.start < line_end
+    )
+    if (own_line or commented) and line_end >= 0 and depth_zero:
+        if own_line:
+            indent = prefix
+        elif line_start > 0:
+            line = text[line_start:line_end]
+            indent = line[: len(line) - len(line.lstrip(" \t"))]
+        else:
+            indent = ""
+            for next_line in text[line_end + 1 :].split("\n"):
+                if next_line.strip():
+                    indent = next_line[: len(next_line) - len(next_line.lstrip(" \t"))]
+                    break
+        rendered = "".join(
+            indent + line + "\n" if line else "\n" for line in statement.splitlines()
+        )
+        return text[: line_end + 1] + rendered + text[line_end + 1 :]
+    if prefix.strip() or line_end >= 0:
+        return text[: span.end] + " " + statement + text[span.end :]
+    rendered = "\n".join(prefix + line if line else line for line in statement.splitlines())
+    return text[: span.end] + "\n" + rendered + text[span.end :]
+
+
+def _sync_targeted_modifier_blocks(body: str, blocks: list[str], idea_id: str) -> str:
+    """Reconcile repeated ``targeted_modifier = { ... }`` blocks in place."""
+
+    for entry in blocks:
+        require_well_formed(entry, f"'targeted_modifier' of idea '{idea_id}'")
+    spans = [
+        span
+        for span in assignment_spans(body, "targeted_modifier")
+        if span.is_block and span.tag is None
+    ]
+    old_keys: list[str] = []
+    for span in spans:
+        assert span.body_start is not None and span.body_end is not None
+        old_keys.append(dedent_block_body(body[span.body_start : span.body_end]))
+    new_keys = [dedent_block_body(entry) for entry in blocks]
+    if old_keys == new_keys:
+        return body
+    if not spans:
+        for entry in blocks:
+            body = append_assignment(body, _render_targeted_modifier(entry))
+        return body
+
+    matcher = SequenceMatcher(None, old_keys, new_keys, autojunk=False)
+    for tag, i1, i2, j1, j2 in reversed(matcher.get_opcodes()):
+        if tag == "equal":
+            continue
+        if tag == "delete":
+            for index in reversed(range(i1, i2)):
+                body = replace_assignment(body, spans[index], None)
+        elif tag == "insert":
+            added = blocks[j1:j2]
+            if i1 == 0:
+                for entry in reversed(added):
+                    body = _insert_before_span(body, spans[0], _render_targeted_modifier(entry))
+            else:
+                for entry in reversed(added):
+                    body = _insert_after_span(
+                        body, spans[i1 - 1], _render_targeted_modifier(entry)
+                    )
+        elif tag == "replace":
+            old_count = i2 - i1
+            new_count = j2 - j1
+            pair_count = min(old_count, new_count)
+            if new_count > old_count:
+                for entry in reversed(blocks[j1 + pair_count : j2]):
+                    body = _insert_after_span(
+                        body, spans[i2 - 1], _render_targeted_modifier(entry)
+                    )
+            elif old_count > new_count:
+                for index in reversed(range(i1 + pair_count, i2)):
+                    body = replace_assignment(body, spans[index], None)
+            for offset in reversed(range(pair_count)):
+                body = _set_block_at(body, spans[i1 + offset], blocks[j1 + offset])
     return body
 
 

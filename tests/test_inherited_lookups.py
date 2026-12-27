@@ -507,9 +507,11 @@ def test_matrix_idea_edit_requires_staged_file(layered_content, edit: str) -> No
     assert (root / "common/ideas/game.txt").exists()
 
 
-@pytest.mark.parametrize("layered_content", ["idea"], indirect=True)
+@pytest.mark.parametrize(
+    "layered_content", ["idea", "decision_category", "dynamic_modifier"], indirect=True
+)
 @pytest.mark.parametrize("action", ["discard", "save", "reload"])
-def test_matrix_idea_cache_clears(layered_content, action: str) -> None:
+def test_matrix_icon_cache_clears(layered_content, action: str) -> None:
     _kind, mod, game, _base, _root, _ids, get, _listing, put = layered_content
     assert get("game").icon == "game"
     put(game, "game", "game", "changed")
@@ -567,20 +569,6 @@ def test_matrix_category_edit_requires_staged_file(layered_content) -> None:
     mod.update_decision_category(ids["game"], icon="changed")
     assert mod.save(require_changes=True).written_files
     assert (root / "common/decisions/categories/game.txt").exists()
-
-
-@pytest.mark.parametrize("layered_content", ["decision_category"], indirect=True)
-@pytest.mark.parametrize("action", ["discard", "save", "reload"])
-def test_matrix_category_cache_clears(layered_content, action: str) -> None:
-    _kind, mod, game, _base, _root, _ids, get, _listing, put = layered_content
-    assert get("game").icon == "game"
-    put(game, "game", "game", "changed")
-    if action == "save":
-        with pytest.warns(RuntimeWarning):
-            mod.save(require_changes=False)
-    else:
-        getattr(mod, action)()
-    assert get("game").icon == "changed"
 
 
 def test_inherited_category_combines_decision_files(tmp_path: Path) -> None:
@@ -647,20 +635,6 @@ def test_matrix_modifier_edit_requires_staged_file(layered_content, edit: str) -
     operations[edit]()
     assert mod.save(require_changes=True).written_files
     assert (root / "common/dynamic_modifiers/game.txt").exists()
-
-
-@pytest.mark.parametrize("layered_content", ["dynamic_modifier"], indirect=True)
-@pytest.mark.parametrize("action", ["discard", "save", "reload"])
-def test_matrix_modifier_cache_clears(layered_content, action: str) -> None:
-    _kind, mod, game, _base, _root, _ids, get, _listing, put = layered_content
-    assert get("game").icon == "game"
-    put(game, "game", "game", "changed")
-    if action == "save":
-        with pytest.warns(RuntimeWarning):
-            mod.save(require_changes=False)
-    else:
-        getattr(mod, action)()
-    assert get("game").icon == "changed"
 
 
 @pytest.mark.parametrize("layered_content", ["on_action", "on_action_occurrences"], indirect=True)

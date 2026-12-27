@@ -190,6 +190,8 @@ def _events(root: Block, relative: str) -> Iterator[CorpusOwner]:
 _FOCUS_FIELDS: dict[str, BlockKind] = {
     "completion_reward": "effect",
     "select_effect": "effect",
+    "cancel_effect": "effect",
+    "bypass_effect": "effect",
     "complete_tooltip": "effect",
     "available": "trigger",
     "bypass": "trigger",
@@ -202,10 +204,12 @@ _FOCUS_KEYS = frozenset({"focus", "shared_focus", "joint_focus"})
 
 def _focus(body: Block) -> CorpusOwner:
     focus_id = body.scalar("id") or ""
-    return CorpusOwner(
-        "focus", focus_id, body, "COUNTRY",
-        tuple(_fields("focus", focus_id, body, _FOCUS_FIELDS, definition="focus")),
-    )
+    blocks = _fields("focus", focus_id, body, _FOCUS_FIELDS, definition="focus")
+    for offset in body.blocks("offset", fold=True):
+        trigger = offset.block("trigger", fold=True)
+        if trigger is not None:
+            blocks.append(CorpusBlock(trigger, "trigger", "COUNTRY", "focus", focus_id))
+    return CorpusOwner("focus", focus_id, body, "COUNTRY", tuple(blocks))
 
 
 def _focuses(root: Block, relative: str) -> Iterator[CorpusOwner]:
@@ -286,9 +290,51 @@ _IDEA_FIELDS: dict[str, BlockKind] = {
 }
 
 
+_DIRECT_IDEA_SCALARS = frozenset({"picture", "icon", "desc"})
+_DIRECT_IDEA_BLOCKS = frozenset(
+    {
+        "modifier",
+        "allowed",
+        "allowed_civil_war",
+        "allowed_to_remove",
+        "available",
+        "visible",
+        "cancel",
+        "research_bonus",
+        "equipment_bonus",
+        "targeted_modifier",
+        "rule",
+        "traits",
+        "ai_will_do",
+        "on_add",
+        "on_remove",
+        "do_effect",
+    }
+)
+
+
+def _is_direct_idea_block(block: Block) -> bool:
+    for item in block.assignments():
+        if item.op != "=":
+            continue
+        key = item.key.value
+        if item.block is not None:
+            if key in _DIRECT_IDEA_BLOCKS:
+                return True
+        elif key in _DIRECT_IDEA_SCALARS:
+            return True
+    return False
+
+
 def _ideas(root: Block, relative: str) -> Iterator[CorpusOwner]:
     for _, container in _block_items(root):
-        for _, category in _block_items(container):
+        for cat_key, category in _block_items(container):
+            if _is_direct_idea_block(category):
+                yield CorpusOwner(
+                    "idea", cat_key, category, "COUNTRY",
+                    tuple(_fields("idea", cat_key, category, _IDEA_FIELDS, definition="idea")),
+                )
+                continue
             for key, body in _block_items(category):
                 yield CorpusOwner(
                     "idea", key, body, "COUNTRY",

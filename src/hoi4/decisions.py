@@ -15,6 +15,7 @@ from typing import Any
 
 from .patching import (
     AssignmentSpan,
+    _dedent_block_body,
     append_assignment,
     dedent_block_body,
     replace_assignment,
@@ -45,6 +46,29 @@ _CATEGORY_METADATA_KEYS = frozenset(
         "scripted_gui",
     }
 )
+
+_CATEGORY_FIELD_KINDS: dict[str, str] = {
+    "icon": "atom",
+    "picture": "atom",
+    "priority": "int",
+    "scripted_gui": "atom",
+    "visibility_type": "atom",
+    "allowed": "block",
+    "visible": "block",
+    "on_map_area": "block",
+}
+
+_CATEGORY_RENDER_ORDER: tuple[str, ...] = (
+    "icon",
+    "picture",
+    "priority",
+    "scripted_gui",
+    "visibility_type",
+    "allowed",
+    "visible",
+    "on_map_area",
+)
+assert set(_CATEGORY_RENDER_ORDER) == set(_CATEGORY_FIELD_KINDS)
 
 # Field kinds: "int", "bool", "str" (scalar, quoted when needed), "atom" (bare
 # scalar), "list" (``key = { A B }``), and "block" (raw Paradox script).
@@ -271,22 +295,44 @@ def _block_body(text: str, span: AssignmentSpan) -> str:
     return text[span.body_start : span.body_end]
 
 
-def _extract_category_metadata(body: str) -> dict[str, str]:
+def category_presentation(category: DecisionCategory) -> tuple[Any, ...]:
+    """Return the modeled presentation fields of ``category`` as a comparable tuple."""
+    return tuple(getattr(category, key) for key in _CATEGORY_RENDER_ORDER)
+
+
+def has_category_presentation(category: DecisionCategory) -> bool:
+    """Whether ``category`` carries any modeled presentation field."""
+    return any(
+        getattr(category, key) is not None
+        if kind == "int"
+        else bool(getattr(category, key))
+        for key, kind in _CATEGORY_FIELD_KINDS.items()
+    )
+
+
+def copy_category_presentation(target: DecisionCategory, source: DecisionCategory) -> None:
+    """Copy every modeled presentation field from ``source`` onto ``target``."""
+    for key in _CATEGORY_RENDER_ORDER:
+        setattr(target, key, getattr(source, key))
+
+
+def _extract_category_metadata(body: str) -> dict[str, Any]:
     """Read only direct category fields, never fields inside decisions."""
-    metadata: dict[str, str] = {}
-    for span in top_level_assignments(body):
-        if span.key in metadata:
-            continue
-        if span.key == "icon" and not span.is_block:
-            metadata[span.key] = unquote(body[span.value_start : span.value_end])
-        elif (
-            span.key in {"allowed", "visible"}
-            and span.is_block
-            and span.body_start is not None
-            and span.body_end is not None
-        ):
-            metadata[span.key] = dedent_block_body(body[span.body_start : span.body_end])
-    return metadata
+    spans = _first_spans(body)
+    return {
+        key: _top_level_value(body, spans.get(key), kind)
+        for key, kind in _CATEGORY_FIELD_KINDS.items()
+    }
+
+
+def _merge_category_metadata(category: DecisionCategory, metadata: dict[str, Any]) -> None:
+    """Fill unset presentation fields on ``category`` from ``metadata`` (first value wins)."""
+    for key, kind in _CATEGORY_FIELD_KINDS.items():
+        if kind == "int":
+            if getattr(category, key) is None and metadata[key] is not None:
+                setattr(category, key, metadata[key])
+        elif not getattr(category, key) and metadata[key]:
+            setattr(category, key, metadata[key])
 
 
 def load_decisions_file(path: Path, *, text: str | None = None) -> list[DecisionCategory]:
@@ -311,9 +357,7 @@ def load_decisions_file(path: Path, *, text: str | None = None) -> list[Decision
         if category is None:
             category = DecisionCategory(id=category_id, path=path, paths=[path])
             categories[category_id] = category
-        category.icon = category.icon or metadata.get("icon", "")
-        category.allowed = category.allowed or metadata.get("allowed", "")
-        category.visible = category.visible or metadata.get("visible", "")
+        _merge_category_metadata(category, metadata)
         bodies.setdefault(category_id, []).append(_dedent_body(category_body))
         for decision_span in _decision_spans(category_body):
             category.decisions.append(
@@ -347,9 +391,10 @@ def merge_decision_category(
             category.paths.append(path)
     category.path = later.path or category.path
     if presentation:
-        category.icon = category.icon or later.icon
-        category.allowed = category.allowed or later.allowed
-        category.visible = category.visible or later.visible
+        _merge_category_metadata(
+            category,
+            {key: getattr(later, key) for key in _CATEGORY_FIELD_KINDS},
+        )
     category.raw_block = "\n\n".join(
         body for body in (category.raw_block, later.raw_block) if body
     )
@@ -398,9 +443,14 @@ def load_decision_categories_file(
         categories.append(
             DecisionCategory(
                 id=span.key,
-                icon=metadata.get("icon", ""),
-                allowed=metadata.get("allowed", ""),
-                visible=metadata.get("visible", ""),
+                icon=metadata["icon"],
+                picture=metadata["picture"],
+                priority=metadata["priority"],
+                scripted_gui=metadata["scripted_gui"],
+                visibility_type=metadata["visibility_type"],
+                allowed=metadata["allowed"],
+                visible=metadata["visible"],
+                on_map_area=metadata["on_map_area"],
                 definition_path=path,
                 definition_raw_block=_dedent_body(body),
             )
@@ -560,9 +610,8 @@ def _patch_category_body(
         # ``common/decisions/categories``. When the category itself is edited,
         # presentation keys that sit in the decision-content file move there.
         # An edit to one of its decisions leaves them where they are.
-        body = set_scalar(body, "icon", None)
-        body = set_block(body, "allowed", None)
-        body = set_block(body, "visible", None)
+        for key, kind in _CATEGORY_FIELD_KINDS.items():
+            body = set_block(body, key, None) if kind == "block" else set_scalar(body, key, None)
     placed: list[tuple[AssignmentSpan, Decision | None]] = []
     for span in _decision_spans(body):
         index = next(
@@ -624,15 +673,21 @@ def _serialize_category_definition(category: DecisionCategory) -> str:
             return f"{category.id} = {{\n{indented}\n}}"
         return f"{category.id} = {{\n}}"
     parts = [f"{category.id} = {{"]
-    if category.icon:
-        parts.append(f"\ticon = {quote(category.icon)}")
-    for key in ("allowed", "visible"):
-        body = getattr(category, key)
-        if body:
-            require_well_formed(body, f"'{key}' of decision category '{category.id}'")
-            parts.append(f"\t{key} = {{")
-            parts.extend(f"\t\t{line.strip()}" for line in body.strip().splitlines())
-            parts.append("\t}")
+    for key in _CATEGORY_RENDER_ORDER:
+        kind = _CATEGORY_FIELD_KINDS[key]
+        value = getattr(category, key)
+        if kind == "block":
+            if value:
+                require_well_formed(value, f"'{key}' of decision category '{category.id}'")
+                parts.append(f"\t{key} = {{")
+                indented = _indent(_dedent_block_body(value), 2)
+                if indented:
+                    parts.append(indented)
+                parts.append("\t}")
+            continue
+        rendered = _render_scalar(kind, value)
+        if rendered is not None:
+            parts.append(f"\t{key} = {rendered}")
     parts.append("}")
     return "\n".join(parts)
 
@@ -642,14 +697,18 @@ def _patch_category_definition_body(category: DecisionCategory, body: str) -> st
         return body
     # Patch only fields whose value differs from what the source reads as, so
     # setting a field to its current value (an empty ``visible = { }``
-    # included) changes nothing.
+    # included) or unmodeled spellings (``priority = { ... }``,
+    # ``picture = { ... }``) changes nothing.
     current = _extract_category_metadata(body)
-    if category.icon != current.get("icon", ""):
-        body = set_scalar(body, "icon", quote(category.icon) if category.icon else None)
-    for key in ("allowed", "visible"):
+    for key in _CATEGORY_RENDER_ORDER:
+        kind = _CATEGORY_FIELD_KINDS[key]
         value = getattr(category, key)
-        if value != current.get(key, ""):
+        if value == current[key]:
+            continue
+        if kind == "block":
             body = set_block(body, key, value or None)
+        else:
+            body = set_scalar(body, key, _render_scalar(kind, value))
     return body
 
 

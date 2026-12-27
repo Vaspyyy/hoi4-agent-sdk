@@ -162,7 +162,7 @@ All four classes are importable from `hoi4` (`Hoi4Error` is their base). See
 
 13. Use `create_event(..., overwrite=True)` only when replacing an existing event. Use `update_event()` or `update_event_option()` for targeted edits.
 
-14. Register startup hooks with `create_on_action()`, not manual `common/on_actions` file edits. Use `effects.schedule_country_event(...)` for delayed event firing.
+14. Register startup hooks with `create_on_action()`, not manual `common/on_actions` file edits. Use `effects.schedule_country_event(...)` for delayed event firing, and pass `hidden=True` (or wrap in `hidden_effect = { ... }`) whenever firing a `hidden = yes` event from a focus, decision, event option, or player-visible scripted effect so HOI4 does not render `Gets event ''.` in tooltips.
 
 15. New ideas default to current HOI4 `common/ideas/...` files and `ideas = { country = { ... } }`. Use `create_idea(..., category="political_advisor")` or another explicit category for non-spirit ideas. National spirits and other ideas use `picture = <bare_stem>`, never `icon =` and never `picture = GFX_idea_<stem>`. HOI4 prepends `GFX_idea_` itself, so `picture = generic_political_support` resolves the sprite declaration `GFX_idea_generic_political_support` in `interface/*.gfx`. The compatibility `icon=` API argument accepts either spelling but normalizes to the bare stem. Validate both the assignment shape and sprite resolution before treating the idea as renderable.
 

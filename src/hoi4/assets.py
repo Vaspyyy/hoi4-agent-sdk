@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .errors import Hoi4Error
+from .layers import relative_content_path
 from .patching import (
     AssignmentSpan,
     append_assignment,
@@ -567,16 +568,37 @@ class IconAsset:
     shine_gfx: Path | None = None
 
 
-def render_sprite_type(sprite_name: str, texture_path: str) -> str:
-    """Render one plain ``SpriteType`` entry without a trailing newline."""
+def render_sprite_type(
+    sprite_name: str,
+    texture_path: str,
+    *,
+    no_of_frames: int | None = None,
+) -> str:
+    """Render one plain ``SpriteType`` entry without a trailing newline.
+
+    Raises:
+        ValueError: ``sprite_name`` is invalid or ``no_of_frames`` is not a
+            positive integer.
+    """
 
     name = pdx_string(require_script_id(sprite_name, label="sprite name"))
-    return (
-        "SpriteType = {\n"
-        f"\tname = {name}\n"
-        f"\ttexturefile = {pdx_string(texture_path)}\n"
-        "}"
-    )
+    lines = [
+        "SpriteType = {",
+        f"\tname = {name}",
+        f"\ttexturefile = {pdx_string(texture_path)}",
+    ]
+    if no_of_frames is not None:
+        if (
+            isinstance(no_of_frames, bool)
+            or not isinstance(no_of_frames, int)
+            or no_of_frames < 1
+        ):
+            raise ValueError(
+                f"no_of_frames must be a positive integer, got {no_of_frames!r}"
+            )
+        lines.append(f"\tnoOfFrames = {no_of_frames}")
+    lines.append("}")
+    return "\n".join(lines)
 
 
 def render_focus_shine_sprite(sprite_name: str, texture_path: str) -> str:
@@ -699,9 +721,190 @@ def default_icon_gfx_path(mod_root: str | Path, kind: str) -> str:
     """Return the mod-scoped ``interface/<mod>_<group>.gfx`` path for an icon kind."""
 
     spec = _icon_kind(kind)
+    return _default_mod_gfx_path(mod_root, spec.gfx_suffix)
+
+
+def default_ui_gfx_path(mod_root: str | Path) -> str:
+    """Return the mod-scoped ``interface/<mod>_ui.gfx`` path for general UI sprites."""
+
+    return _default_mod_gfx_path(mod_root, "ui")
+
+
+def _default_mod_gfx_path(mod_root: str | Path, suffix: str) -> str:
     folder = Path(mod_root).expanduser().resolve(strict=False).name.lower()
     slug = re.sub(r"[^a-z0-9_]+", "_", folder).strip("_") or "mod"
-    return f"interface/{slug}_{spec.gfx_suffix}.gfx"
+    return f"interface/{slug}_{suffix}.gfx"
+
+
+def _resolve_gfx_file(root: Path, gfx_file: str | Path | None, default_path: str) -> Path:
+    gfx_relative = Path(gfx_file if gfx_file is not None else default_path)
+    if gfx_relative.suffix.lower() != ".gfx":
+        raise ValueError("Sprite declaration files must use the .gfx extension")
+    gfx = resolve_mod_output_path(root, gfx_relative)
+    if not gfx.is_relative_to(root / "interface"):
+        raise ValueError("Sprite declaration files must live under interface/")
+    return gfx
+
+
+def _plan_gfx_declarations(
+    root: Path,
+    declarations: list[tuple[Path, str, str]],
+    *,
+    read: Callable[[Path], bytes | None],
+    overwrite: bool,
+    declared_gfx: Iterable[Path],
+) -> dict[Path, bytes]:
+    if isinstance(declared_gfx, (bytes, bytearray)):
+        raise TypeError("declared_gfx must be a path or iterable of paths, not bytes")
+    raw_declared: Iterable[str | Path] = (
+        (declared_gfx,) if isinstance(declared_gfx, (str, Path)) else declared_gfx
+    )
+    cached_reads: dict[Path, bytes | None] = {}
+
+    def read_cached(path: Path) -> bytes | None:
+        if path not in cached_reads:
+            cached_reads[path] = read(path)
+        return cached_reads[path]
+
+    candidate_gfx = sorted(
+        {Path(other).resolve(strict=False) for other in raw_declared}
+        | {target for target, _, _ in declarations}
+    )
+    for other_path in candidate_gfx:
+        raw = read_cached(other_path)
+        if raw is None:
+            continue
+        names = _declared_sprite_names(decode_text(raw))
+        for target, declared_name, _ in declarations:
+            if other_path == target:
+                continue
+            if declared_name in names:
+                location = (
+                    other_path.relative_to(root).as_posix()
+                    if other_path.is_relative_to(root)
+                    else str(other_path)
+                )
+                raise ValueError(
+                    f"Sprite {declared_name!r} is already declared in {location}; "
+                    "pass gfx_file= to update that file instead of duplicating it"
+                )
+    files: dict[Path, bytes] = {}
+    for target, declared_name, entry in declarations:
+        raw = read_cached(target)
+        try:
+            current = "" if raw is None else raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Sprite file is not valid UTF-8: {target}") from exc
+        updated = upsert_sprite_type(current, declared_name, entry, overwrite=overwrite)
+        if updated != current:
+            files[target] = updated.encode("utf-8")
+    return files
+
+
+def plan_sprite_registration(
+    mod_root: str | Path,
+    sprite_name: str,
+    texturefile: str | Path,
+    *,
+    read: Callable[[Path], bytes | None],
+    gfx_file: str | Path | None = None,
+    no_of_frames: int | None = None,
+    overwrite: bool = False,
+    declared_gfx: Iterable[Path] = (),
+) -> tuple[str, Path, dict[Path, bytes]]:
+    """Plan one ``SpriteType`` declaration in ``interface/*.gfx`` without writing."""
+
+    root = Path(mod_root).expanduser().resolve(strict=False)
+    resolved_sprite = require_script_id(sprite_name, label="sprite name")
+    normalized_texture = relative_content_path(texturefile).as_posix()
+    gfx = _resolve_gfx_file(root, gfx_file, default_ui_gfx_path(root))
+    entry = render_sprite_type(
+        resolved_sprite, normalized_texture, no_of_frames=no_of_frames
+    )
+    files = _plan_gfx_declarations(
+        root,
+        [(gfx, resolved_sprite, entry)],
+        read=read,
+        overwrite=overwrite,
+        declared_gfx=declared_gfx,
+    )
+    return resolved_sprite, gfx, files
+
+
+def plan_ui_sprite_asset(
+    mod_root: str | Path,
+    sprite_name: str,
+    src_image: str | Path,
+    *,
+    read: Callable[[Path], bytes | None],
+    texture_path: str | Path | None = None,
+    gfx_file: str | Path | None = None,
+    size: tuple[int, int] | None = None,
+    resize_mode: Literal["stretch", "cover", "contain"] = "contain",
+    dds_compression: Literal["DXT1", "DXT3", "DXT5"] = "DXT5",
+    no_of_frames: int | None = None,
+    overwrite: bool = False,
+    declared_gfx: Iterable[Path] = (),
+) -> tuple[str, Path, Path, dict[Path, bytes]]:
+    """Plan one custom UI sprite texture import and ``.gfx`` declaration without writing."""
+
+    root = Path(mod_root).expanduser().resolve(strict=False)
+    resolved_sprite = require_script_id(sprite_name, label="sprite name")
+    resolved_size: tuple[int, int] | None = None
+    if size is not None:
+        width, height = int(size[0]), int(size[1])
+        if width <= 0 or height <= 0:
+            raise ValueError("UI sprite dimensions must be positive")
+        resolved_size = (width, height)
+
+    if texture_path is None:
+        raw_stem = resolved_sprite.removeprefix("GFX_") or resolved_sprite
+        stem = _require_asset_stem(raw_stem, label="UI sprite name")
+        texture = resolve_mod_output_path(root, f"gfx/interface/{stem}.dds")
+    else:
+        texture = resolve_mod_output_path(root, texture_path)
+        if not texture.is_relative_to(root / "gfx"):
+            raise ValueError("UI sprite texture must live under gfx/")
+    suffix = texture.suffix.lower()
+    if suffix not in {".dds", ".tga", ".png"}:
+        raise UnsupportedImageFormatError(
+            f"Unsupported UI sprite texture extension {texture.suffix!r}; "
+            "expected .dds, .tga, or .png"
+        )
+    relative_texture = texture.relative_to(root).as_posix()
+    gfx = _resolve_gfx_file(root, gfx_file, default_ui_gfx_path(root))
+    entry = render_sprite_type(
+        resolved_sprite, relative_texture, no_of_frames=no_of_frames
+    )
+
+    source = _open_raster(src_image)
+    image = (
+        _resize_image(source, resolved_size, resize_mode)
+        if resolved_size is not None
+        else source
+    )
+    output_format = suffix.removeprefix(".").upper()
+    options: dict[str, object] = (
+        {"pixel_format": dds_compression} if output_format == "DDS" else {}
+    )
+    content = _encode_image(_prepare_for_format(image, output_format), output_format, options)
+
+    files: dict[Path, bytes] = {}
+    current_texture = read(texture)
+    if current_texture != content:
+        if current_texture is not None and not overwrite:
+            raise FileExistsError(f"Refusing to overwrite asset: {texture}")
+        files[texture] = content
+
+    gfx_files = _plan_gfx_declarations(
+        root,
+        [(gfx, resolved_sprite, entry)],
+        read=read,
+        overwrite=overwrite,
+        declared_gfx=declared_gfx,
+    )
+    files.update(gfx_files)
+    return resolved_sprite, texture, gfx, files
 
 
 def plan_icon_asset(

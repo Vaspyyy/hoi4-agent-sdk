@@ -61,6 +61,12 @@ class Focus:
     # The block key: ``focus`` inside a ``focus_tree``; a top-level block can
     # also be a ``shared_focus`` or a ``joint_focus``.
     kind: str = "focus"
+    cancel: str = ""
+    cancel_effect: str = ""
+    bypass_effect: str = ""
+    dynamic: bool | None = None
+    # Bodies of the ``offset = { ... }`` blocks, in source order.
+    offsets: list[str] = field(default_factory=list)
 
     def __post_init__(self, requires: str | list[str] | list[list[str]] | None) -> None:
         if requires:
@@ -107,6 +113,8 @@ class FocusTree:
     # file: its ``id`` is the file name without extension, and the game sees no
     # tree with that ID. A file can hold real trees and one container.
     kind: str = "focus_tree"
+    reset_on_civilwar: bool | None = None
+    initial_show_position: str = ""
 
 
 @dataclass
@@ -296,6 +304,9 @@ class Event:
     touched_fields: set[str] = field(default_factory=set)
     conditional_titles: list[EventText] = field(default_factory=list)
     conditional_descriptions: list[EventText] = field(default_factory=list)
+    timeout_days: int | None = None
+    hidden: bool | None = None
+    major: bool | None = None
 
 
 @dataclass
@@ -410,7 +421,7 @@ class Decision:
 
 @dataclass
 class DecisionCategory:
-    """A decision category: its definition (icon, ``allowed``, ``visible``) and its decisions."""
+    """A decision category: its definition (icon, picture, priority, ``allowed``, ``visible``, ...) and its decisions."""
 
     id: str
     icon: str = ""
@@ -429,6 +440,11 @@ class DecisionCategory:
     # Every common/decisions file that holds a block of this category, in
     # load order. The game merges them all into one category.
     paths: list[Path] = field(default_factory=list)
+    picture: str = ""
+    priority: int | None = None
+    scripted_gui: str = ""
+    visibility_type: str = ""
+    on_map_area: str = ""
 
 
 @dataclass
@@ -463,3 +479,10 @@ class Idea:
     touched: bool = False
     touched_fields: set[str] = field(default_factory=set)
     modifier_merge: bool = field(default=False, repr=False, compare=False)
+    available: str = ""
+    cancel: str = ""
+    on_add: str = ""
+    on_remove: str = ""
+    hidden_modifier: dict[str, str | int | float | bool] = field(default_factory=dict)
+    targeted_modifier: list[str] = field(default_factory=list)
+    equipment_bonus: str = ""

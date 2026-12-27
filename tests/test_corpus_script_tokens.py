@@ -69,8 +69,9 @@ KNOWN_GAME_MISTAKES = {
     # THIS is a state in an any_state limit; states have no civilian factory count.
     ("events/BFTB_Turkey.txt", 4880, "unsupported_trigger_scope", "num_of_civilian_factories"),
     # An option's ``name = ...`` pasted into an ``immediate`` block.
-    # (Line 3311 before the game update of 2026-11-27.)
+    # (Line 3311 before 2026-11-27, line 3413 in 1.20.0, line 3617 in 1.20.2.1.)
     ("events/TTBE_Romania.txt", 3413, "unknown_effect_token", "name"),
+    ("events/TTBE_Romania.txt", 3617, "unknown_effect_token", "name"),
 }
 
 

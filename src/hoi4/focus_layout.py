@@ -97,6 +97,12 @@ def _moves(value: str | None) -> bool:
         return True
 
 
+def _block_moves(block: Block) -> bool:
+    """Whether an ``offset`` block moves a focus on either axis."""
+
+    return _moves(block.scalar("x", fold=True)) or _moves(block.scalar("y", fold=True))
+
+
 _COMMENT_RE = re.compile(r'("[^"\n]*")|#[^\n]*')
 _OPERATOR_RE = re.compile(r"\s*([={}<>])\s*")
 _INTEGER_RE = re.compile(r"[+-]?[0-9]+")
@@ -298,11 +304,17 @@ class FocusBranches:
         if cached is None:
             focus = self._by_id.get(focus_id)
             cached = False
-            if focus is not None and "offset" in focus.raw_block.lower():
+            if focus is not None:
                 cached = any(
-                    _moves(block.scalar("x", fold=True)) or _moves(block.scalar("y", fold=True))
-                    for block in parse(focus.raw_block).root.blocks("offset", fold=True)
+                    _block_moves(parse(offset_body).root) for offset_body in focus.offsets
                 )
+                if not cached and "offset" in focus.raw_block.lower():
+                    cached = any(
+                        _block_moves(item.block)
+                        for item in parse(focus.raw_block).root.assignments("offset", fold=True)
+                        if item.block is not None
+                        and not (focus.touched and item.name == "offset")
+                    )
             self._offsets[focus_id] = cached
         return cached
 

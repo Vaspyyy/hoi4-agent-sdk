@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 import copy
 from pathlib import Path
 from typing import Any, Unpack
@@ -55,6 +55,22 @@ def _normalize_event_option(option: EventOption) -> EventOption:
 
 
 _EVENT_TEXT_LISTS = ("conditional_titles", "conditional_descriptions")
+
+
+def _validate_event_scalars(method: str, kwargs: Mapping[str, Any]) -> None:
+    if "timeout_days" in kwargs and kwargs["timeout_days"] is not None:
+        val = kwargs["timeout_days"]
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise TypeError(
+                f"{method}(): timeout_days must be an int or None, got {type(val).__name__}"
+            )
+    for flag in ("hidden", "major"):
+        if flag in kwargs and kwargs[flag] is not None:
+            val = kwargs[flag]
+            if not isinstance(val, bool):
+                raise TypeError(
+                    f"{method}(): {flag} must be a bool or None, got {type(val).__name__}"
+                )
 
 
 def _normalize_conditional_texts(
@@ -278,6 +294,9 @@ class EventsLayer(CoreLayer):
         overwrite: bool = False,
         conditional_titles: list[EventText] | None = None,
         conditional_descriptions: list[EventText] | None = None,
+        timeout_days: int | None = None,
+        hidden: bool | None = None,
+        major: bool | None = None,
     ) -> Event:
         """Create an event; staged until ``save()``.
 
@@ -287,15 +306,20 @@ class EventsLayer(CoreLayer):
         file of its namespace (the id before the last dot).
 
         Args:
-            title: The title's localisation key. Defaults to ``<event_id>.t``.
+            title: The title's localisation key. Defaults to ``<event_id>.t``
+                unless ``hidden=True``.
             description: The description's localisation key. Defaults to
-                ``<event_id>.d``.
+                ``<event_id>.d`` unless ``hidden=True``.
             event_type: ``"country_event"``, ``"news_event"`` or
                 ``"state_event"`` and the like.
             trigger: Body of the ``trigger`` block; ``immediate`` and
                 ``mean_time_to_happen`` likewise.
-            options: Without any, one empty option ``<event_id>.a``.
+            options: Without any, one empty option ``<event_id>.a`` (or no
+                options when ``hidden=True``).
             overwrite: Replace an existing event of this id.
+            timeout_days: Optional ``timeout_days`` scalar (days before auto-closing).
+            hidden: Optional ``hidden = yes/no`` flag.
+            major: Optional ``major = yes/no`` flag (e.g., global ``news_event``).
 
         Returns:
             The new event.
@@ -321,6 +345,10 @@ class EventsLayer(CoreLayer):
                 "immediate": immediate,
                 "mean_time_to_happen": mean_time_to_happen,
             },
+        )
+        _validate_event_scalars(
+            "create_event",
+            {"timeout_days": timeout_days, "hidden": hidden, "major": major},
         )
         if options is not None:
             options = _require_items("create_event", "options", options, (EventOption,))
@@ -355,10 +383,15 @@ class EventsLayer(CoreLayer):
             del self._events[existing_id]
             self._event_namespaces.pop(existing_id, None)
             self._dirty_events.discard(existing_id)
+        resolved_options = (
+            options
+            if options is not None
+            else ([] if hidden is True else [EventOption(name=f"{event_id}.a", effect="")])
+        )
         event = Event(
             id=event_id,
-            title=title or f"{event_id}.t",
-            description=description or f"{event_id}.d",
+            title=title if hidden is True else (title or f"{event_id}.t"),
+            description=description if hidden is True else (description or f"{event_id}.d"),
             event_type=event_type,
             picture=picture,
             is_triggered_only=is_triggered_only,
@@ -368,12 +401,15 @@ class EventsLayer(CoreLayer):
             mean_time_to_happen=normalize_block_body(mean_time_to_happen),
             options=[
                 _normalize_event_option(copy.deepcopy(option))
-                for option in (options or [EventOption(name=f"{event_id}.a", effect="")])
+                for option in resolved_options
             ],
             path=event_path,
             touched=True,
             conditional_titles=titles,
             conditional_descriptions=descriptions,
+            timeout_days=timeout_days,
+            hidden=hidden,
+            major=major,
         )
         self._events[event_id] = event
         self._event_namespaces[event_id] = resolved_namespace
@@ -436,6 +472,7 @@ class EventsLayer(CoreLayer):
             raise ValueError("Event IDs are immutable; create a new event instead")
         _normalize_conditional_texts("update_event", kwargs, _EVENT_TEXT_LISTS)
         _check_fields("update_event", event, kwargs, allow_path=True)
+        _validate_event_scalars("update_event", kwargs)
         old_path = self._event_output_path(canonical_id, event)
         if "path" in kwargs:
             target_path = self._output_path(kwargs["path"])

@@ -52,6 +52,7 @@ from hoi4.characters import (
     NavyLeaderRole,
 )
 from hoi4.dynamic_modifiers import DynamicModifier
+from hoi4.gui import GuiWindow
 from hoi4.ideologies import Ideology
 from hoi4.mod import Mod
 from hoi4.mod._shared import _INTERNAL_FIELDS
@@ -164,6 +165,8 @@ SPECS: tuple[ModelDict | EnsureDict | OptionsDict, ...] = (
               overrides=(("path", PATH_VALUE),)),
     ModelDict("StateFields", ("update_state",), (State,)),
     ModelDict("DynamicModifierFields", ("update_dynamic_modifier",), (DynamicModifier,)),
+    ModelDict("GuiWindowFields", ("update_gui_window",), (GuiWindow,), allow_path=True,
+              refused=frozenset({"name"}), overrides=(("path", PATH_VALUE),)),
     EnsureDict("EnsureDecisionCategoryFields", ("ensure_decision_category",),
                "DecisionCategoryFields", Mod.create_decision_category,
                frozenset({"category_id"})),
@@ -171,6 +174,8 @@ SPECS: tuple[ModelDict | EnsureDict | OptionsDict, ...] = (
                Mod.create_decision, frozenset({"category_id", "decision_id"})),
     EnsureDict("EnsureEventFields", ("ensure_event",), "EventFields", Mod.create_event,
                frozenset({"event_id"})),
+    EnsureDict("EnsureGuiWindowFields", ("ensure_gui_window",), "GuiWindowFields",
+               Mod.create_gui_window, frozenset({"name"})),
     EnsureDict("EnsureIdeaFields", ("ensure_idea",), "IdeaFields", Mod.create_idea,
                frozenset({"idea_id"})),
     EnsureDict("EnsureOnActionFields", ("ensure_on_action",), "OnActionFields",

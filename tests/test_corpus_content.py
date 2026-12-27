@@ -45,17 +45,12 @@ pytestmark = pytest.mark.corpus
 
 FOLDERS = ("events", "common/national_focus", "common/ideas", "common/decisions")
 
-#: Real mistakes in the game's files (HOI4 1.19), as ``(code, file name,
+#: Real mistakes in the game's files (HOI4 1.20.2.1), as ``(code, file name,
 #: text in the message)``. Each is explained in the comment above it.
 KNOWN_GAME_MISTAKES = {
     # A debug event whose description key ``TORPS`` is also the name of one
     # of its options.
     ("event_text_key_clash", "debug_events.txt", "TORPS"),
-    # ``prerequisite = { focus = ROM_reaffirm_the_little_entente focus =
-    # ROM_align_with_germany focus = ROM_cooperate_against_communism }`` on
-    # ROM_cooperate_against_communism itself: the focus lists itself as one of
-    # its own alternatives (since the game update of 2026-11-27).
-    ("focus_cycle", "romania_ttbe.txt", "ROM_cooperate_against_communism"),
     # ``search_filters = { FOCUS_FILTER_INDUSTRIAL }``: no such sprite; every
     # other focus uses FOCUS_FILTER_INDUSTRY.
     ("unknown_focus_search_filter", "paraguay_uruguay_shared_branch.txt", "FOCUS_FILTER_INDUSTRIAL"),
@@ -65,6 +60,13 @@ KNOWN_GAME_MISTAKES = {
     # ``declare_war_on = { target = event_target:communist_china }`` has no
     # wargoal type.
     ("missing_wargoal_type", "WTT_PRC.txt", "declare_war_on"),
+    # Four Missiolini events append ``_north``/``_south`` to their numeric
+    # suffix; HOI4 only avoids colliding them because C++ atoi reads distinct
+    # leading integers (2, 3, 4, 5).
+    ("invalid_event_id_format", "BBA_Italy.txt", "BBA_italy_missiolinis.02_north"),
+    ("invalid_event_id_format", "BBA_Italy.txt", "BBA_italy_missiolinis.03_north"),
+    ("invalid_event_id_format", "BBA_Italy.txt", "BBA_italy_missiolinis.04_south"),
+    ("invalid_event_id_format", "BBA_Italy.txt", "BBA_italy_missiolinis.05_south"),
 }
 
 

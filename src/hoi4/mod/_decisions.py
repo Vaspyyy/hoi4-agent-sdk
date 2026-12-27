@@ -7,7 +7,7 @@ from typing import Any, cast, Unpack
 from collections.abc import Iterable, Mapping, Sequence
 
 from ..fields import DecisionCategoryFields, DecisionFields, EnsureDecisionCategoryFields, EnsureDecisionFields, MissionOptions, TargetedDecisionOptions
-from ..decisions import category_files
+from ..decisions import category_files, category_presentation
 from ..patching import top_level_assignments
 from ..paths import (
     require_script_id,
@@ -238,8 +238,13 @@ class DecisionsLayer(LocalisationLayer):
         category_id: str,
         *,
         icon: str = "",
+        picture: str = "",
+        priority: int | None = None,
+        scripted_gui: str = "",
+        visibility_type: str = "",
         allowed: str = "",
         visible: str = "",
+        on_map_area: str = "",
         path: str | Path | None = None,
         category_path: str | Path | None = None,
         overwrite: bool = False,
@@ -247,12 +252,21 @@ class DecisionsLayer(LocalisationLayer):
         """Create a decision category; staged until ``save()``.
 
         The category's decisions go into ``path``; its definition (icon,
-        ``allowed``, ``visible``) goes into ``common/decisions/categories``.
+        ``picture``, ``priority``, ``scripted_gui``, ``visibility_type``,
+        ``allowed``, ``visible``, ``on_map_area``) goes into
+        ``common/decisions/categories``.
 
         Args:
             icon: The category's icon sprite name.
+            picture: The category's banner picture sprite name.
+            priority: Integer sort priority in the decisions UI; ``None`` omits it.
+            scripted_gui: Name of a ``common/scripted_guis`` entry attached to
+                this category.
+            visibility_type: Visibility mode such as ``"always"`` or
+                ``"map_and_decisions_view"``.
             allowed: Body of the ``allowed`` trigger block.
             visible: Body of the ``visible`` trigger block.
+            on_map_area: Body of the ``on_map_area`` block.
             path: The file for the category's decisions. Without it, the
                 existing category's file or ``common/decisions/mod_decisions.txt``.
             category_path: The definition file. Without it, a name derived
@@ -267,6 +281,8 @@ class DecisionsLayer(LocalisationLayer):
             AlreadyExistsError: The category exists and ``overwrite`` is false.
             RuntimeError: ``overwrite`` is true but the category's decisions
                 are spread over several files.
+            TypeError: ``priority`` is neither an ``int`` nor ``None``, or a
+                non-nullable field is ``None``.
             ValueError: The id is not a valid script id, ``category_path`` is
                 not in ``common/decisions/categories``, or a path is outside
                 the mod.
@@ -275,8 +291,20 @@ class DecisionsLayer(LocalisationLayer):
         _check_model_lists(
             "create_decision_category",
             DecisionCategory,
-            {"icon": icon, "allowed": allowed, "visible": visible},
+            {
+                "icon": icon,
+                "picture": picture,
+                "scripted_gui": scripted_gui,
+                "visibility_type": visibility_type,
+                "allowed": allowed,
+                "visible": visible,
+                "on_map_area": on_map_area,
+            },
         )
+        if priority is not None and (isinstance(priority, bool) or not isinstance(priority, int)):
+            raise TypeError(
+                f"create_decision_category(): priority must be an int or None, got {type(priority).__name__}"
+            )
         existing = self._decision_categories.get(category_id)
         if existing is not None and not overwrite:
             raise AlreadyExistsError(
@@ -339,8 +367,13 @@ class DecisionsLayer(LocalisationLayer):
         category = DecisionCategory(
             id=category_id,
             icon=icon,
+            picture=picture,
+            priority=priority,
+            scripted_gui=scripted_gui,
+            visibility_type=visibility_type,
             allowed=allowed,
             visible=visible,
+            on_map_area=on_map_area,
             path=target,
             definition_path=definition_target,
         )
@@ -407,6 +440,14 @@ class DecisionsLayer(LocalisationLayer):
         _check_fields(
             "update_decision_category", category, kwargs, extra={"path", "category_path"}
         )
+        if "priority" in kwargs:
+            priority_val = kwargs["priority"]
+            if priority_val is not None and (
+                isinstance(priority_val, bool) or not isinstance(priority_val, int)
+            ):
+                raise TypeError(
+                    f"update_decision_category(): priority must be an int or None, got {type(priority_val).__name__}"
+                )
         old_definition_path = category.definition_path
         category_path = kwargs.pop("category_path", None)
         target = (
@@ -526,9 +567,7 @@ class DecisionsLayer(LocalisationLayer):
                 # the other keys the model does not carry), not only from the
                 # fields it shows.
                 inherited = self._inherited_category_definition(category_id)
-                if inherited is not None and (inherited.icon, inherited.allowed, inherited.visible) == (
-                    category.icon, category.allowed, category.visible
-                ):
+                if inherited is not None and category_presentation(inherited) == category_presentation(category):
                     category.definition_raw_block = inherited.definition_raw_block
         if kwargs:
             _set_fields(category, kwargs)

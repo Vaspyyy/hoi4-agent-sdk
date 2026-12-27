@@ -24,6 +24,7 @@ from typing import TypedDict
 
 from .bookmarks import BookmarkCountry
 from .characters import CharacterPortrait
+from .gui import GuiElement
 from .ideologies import SubIdeology
 from .types import Decision, EventOption, EventText, Focus, Leader
 
@@ -41,12 +42,14 @@ __all__ = [
     "EnsureDecisionCategoryFields",
     "EnsureDecisionFields",
     "EnsureEventFields",
+    "EnsureGuiWindowFields",
     "EnsureIdeaFields",
     "EnsureOnActionFields",
     "EventFields",
     "EventOptionFields",
     "FocusFields",
     "FocusTreeFields",
+    "GuiWindowFields",
     "IdeaFields",
     "IdeologyFields",
     "MissionOptions",
@@ -157,6 +160,11 @@ class DecisionCategoryFields(TypedDict, total=False):
     allowed: str
     visible: str
     decisions: list[Decision]
+    picture: str
+    priority: int | None
+    scripted_gui: str
+    visibility_type: str
+    on_map_area: str
     path: str | Path
     category_path: str | Path
 
@@ -216,6 +224,9 @@ class EventFields(TypedDict, total=False):
     path: str | Path
     conditional_titles: list[EventText]
     conditional_descriptions: list[EventText]
+    timeout_days: int | None
+    hidden: bool | None
+    major: bool | None
 
 
 class EventOptionFields(TypedDict, total=False):
@@ -236,6 +247,8 @@ class FocusTreeFields(TypedDict, total=False):
     default: bool | None
     continuous_focus_position: str
     shared_focuses: list[str]
+    reset_on_civilwar: bool | None
+    initial_show_position: str
 
 
 class FocusFields(TypedDict, total=False):
@@ -262,6 +275,11 @@ class FocusFields(TypedDict, total=False):
     will_lead_to_war_with: str
     icon_blocks: list[str]
     kind: str
+    cancel: str
+    cancel_effect: str
+    bypass_effect: str
+    dynamic: bool | None
+    offsets: list[str]
 
 
 class IdeaFields(TypedDict, total=False):
@@ -276,6 +294,13 @@ class IdeaFields(TypedDict, total=False):
     traits: list[str]
     ai_will_do: str
     removal_cost: str | int | float | None
+    available: str
+    cancel: str
+    on_add: str
+    on_remove: str
+    hidden_modifier: dict[str, str | int | float | bool]
+    targeted_modifier: list[str]
+    equipment_bonus: str
 
 
 class IdeologyFields(TypedDict, total=False):
@@ -337,6 +362,26 @@ class DynamicModifierFields(TypedDict, total=False):
     modifier: dict[str, str | int | float | bool]
 
 
+class GuiWindowFields(TypedDict, total=False):
+    """The fields ``Mod.update_gui_window()`` can set."""
+
+    kind: str
+    position: tuple[int | str, int | str] | None
+    size: tuple[int | str, int | str] | None
+    orientation: str
+    origo: str
+    moveable: bool | None
+    clipping: bool | None
+    fade_time: int | float | None
+    fade_type: str
+    click_to_front: bool | None
+    show_sound: str
+    hide_sound: str
+    elements: list[GuiElement]
+    extra: dict[str, str | int | float | bool]
+    path: str | Path
+
+
 class EnsureDecisionCategoryFields(TypedDict, total=False):
     """The fields ``Mod.ensure_decision_category()`` takes: the ones both
     ``Mod.update_decision_category()`` and ``Mod.create_decision_category()`` accept, so
@@ -346,6 +391,11 @@ class EnsureDecisionCategoryFields(TypedDict, total=False):
     icon: str
     allowed: str
     visible: str
+    picture: str
+    priority: int | None
+    scripted_gui: str
+    visibility_type: str
+    on_map_area: str
     path: str | Path
     category_path: str | Path
 
@@ -409,6 +459,32 @@ class EnsureEventFields(TypedDict, total=False):
     options: list[EventOption]
     conditional_titles: list[EventText]
     conditional_descriptions: list[EventText]
+    timeout_days: int | None
+    hidden: bool | None
+    major: bool | None
+
+
+class EnsureGuiWindowFields(TypedDict, total=False):
+    """The fields ``Mod.ensure_gui_window()`` takes: the ones both
+    ``Mod.update_gui_window()`` and ``Mod.create_gui_window()`` accept, so the call
+    works whether the object exists or not.
+    """
+
+    kind: str
+    position: tuple[int | str, int | str] | None
+    size: tuple[int | str, int | str] | None
+    orientation: str
+    origo: str
+    moveable: bool | None
+    clipping: bool | None
+    fade_time: int | float | None
+    fade_type: str
+    click_to_front: bool | None
+    show_sound: str
+    hide_sound: str
+    elements: list[GuiElement]
+    extra: dict[str, str | int | float | bool]
+    path: str | Path
 
 
 class EnsureIdeaFields(TypedDict, total=False):
@@ -421,6 +497,13 @@ class EnsureIdeaFields(TypedDict, total=False):
     path: str | Path
     category: str
     removal_cost: str | int | float | None
+    available: str
+    cancel: str
+    on_add: str
+    on_remove: str
+    hidden_modifier: dict[str, str | int | float | bool]
+    targeted_modifier: list[str]
+    equipment_bonus: str
 
 
 class EnsureOnActionFields(TypedDict, total=False):

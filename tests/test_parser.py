@@ -162,7 +162,9 @@ class TestSerializeRoundTrip:
 
 
 class TestStrictness:
-    @pytest.mark.parametrize("text", ["a = {", "a = 1 }", "a =", "= 1", 'a = "open'])
+    @pytest.mark.parametrize(
+        "text", ["}", "a = {", "a = { b = yes", "a = 1 }", "a =", "= 1", 'a = "open']
+    )
     def test_strict_rejects_malformed(self, text):
         with pytest.raises(ParseError):
             parse_pdx(text)

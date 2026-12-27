@@ -122,6 +122,7 @@ def mod(tmp_path: Path) -> Mod:
     mod.create_event("zz.1", options=[EventOption(name="zz.1.a")])
     mod.create_focus_tree("zz_tree", "ABC")
     mod.add_focus("zz_tree", Focus(id="ABC_f"))
+    mod.create_gui_window("zz_gui")
     mod.create_idea("zz_idea")
     mod.create_ideology("zz_ideo")
     mod.create_on_action("on_startup", effect="add_political_power = 1")
@@ -144,6 +145,7 @@ UPDATES: dict[str, Callable[..., object]] = {
     "update_focus_tree": lambda mod, **f: mod.update_focus_tree("zz_tree", **f),
     "ensure_focus_tree": lambda mod, **f: mod.ensure_focus_tree("zz_tree", "ABC", **f),
     "update_focus": lambda mod, **f: mod.update_focus("zz_tree", "ABC_f", **f),
+    "update_gui_window": lambda mod, **f: mod.update_gui_window("zz_gui", **f),
     "update_idea": lambda mod, **f: mod.update_idea("zz_idea", **f),
     "update_ideology": lambda mod, **f: mod.update_ideology("zz_ideo", **f),
     "update_on_action": lambda mod, **f: mod.update_on_action("on_startup", **f),
@@ -164,6 +166,10 @@ ENSURES: dict[str, tuple[Callable[..., object], Callable[..., object]]] = {
     "ensure_event": (
         lambda mod, **f: mod.ensure_event("zz.1", **f),
         lambda mod, **f: mod.ensure_event("zz.2", **f),
+    ),
+    "ensure_gui_window": (
+        lambda mod, **f: mod.ensure_gui_window("zz_gui", **f),
+        lambda mod, **f: mod.ensure_gui_window("zz_gui_new", **f),
     ),
     "ensure_idea": (
         lambda mod, **f: mod.ensure_idea("zz_idea", **f),

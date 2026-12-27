@@ -32,7 +32,15 @@ from ._shared import (
 )
 
 # Tree-level fields of a real ``focus_tree``; a file container has none.
-_TREE_ONLY_FIELDS = frozenset({"default", "continuous_focus_position", "shared_focuses"})
+_TREE_ONLY_FIELDS = frozenset(
+    {
+        "default",
+        "reset_on_civilwar",
+        "continuous_focus_position",
+        "initial_show_position",
+        "shared_focuses",
+    }
+)
 
 # Absolute coordinates placed by ``auto_layout_branch()``, keyed by object id
 # with a weakref so ``Focus.__dict__`` stays untouched and entries clear on GC.

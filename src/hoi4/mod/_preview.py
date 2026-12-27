@@ -10,6 +10,7 @@ from ..characters import (
 from ..dynamic_modifiers import load_dynamic_modifiers_text
 from ..events import load_events_file
 from ..focus import load_focus_tree, load_focus_trees
+from ..gui import load_gui_windows_text
 from ..ideas import read_ideas_text
 from ..ideologies import load_ideologies_text
 from ..script_references import event_key
@@ -115,8 +116,31 @@ class PreviewLayer(CoreLayer):
                         f"bookmark file {self._display_path(path)}: {count} bookmark(s)"
                     )
         if "bookmark_dates" in self._dirty and self._bookmark_date_defines is not None:
-            _, start_date, end_date = self._bookmark_date_defines
-            lines.append(f"bookmark date range: {start_date} through {end_date}")
+            _, start_date, end_date, tension_start_date = self._bookmark_date_defines
+            if tension_start_date is not None:
+                lines.append(
+                    f"bookmark date range: {start_date} through {end_date} "
+                    f"(tension start {tension_start_date})"
+                )
+            else:
+                lines.append(f"bookmark date range: {start_date} through {end_date}")
+        if "defines" in self._dirty:
+            for namespace, key in sorted(self._dirty_defines):
+                entry = self._defines.get((namespace, key))
+                if entry is not None:
+                    lines.append(f"define {namespace}.{key}: set")
+                else:
+                    lines.append(f"define {namespace}.{key}: delete")
+        if "gui" in self._dirty:
+            deleted_gui_windows = self._deleted_gui_window_names()
+            for window_name in sorted(self._dirty_gui_windows):
+                if window_name in self._gui_windows:
+                    window = self._gui_windows[window_name]
+                    lines.append(
+                        f"GUI window {window_name}: {len(window.elements)} element(s)"
+                    )
+                elif window_name in deleted_gui_windows:
+                    lines.append(f"GUI window {window_name}: deleted")
         if "events" in self._dirty:
             for eid in sorted(self._dirty_events):
                 event = self._events.get(eid)
@@ -297,6 +321,21 @@ class PreviewLayer(CoreLayer):
             for modifier in modifiers:
                 if modifier.id not in self._dynamic_modifiers:
                     deleted.add(modifier.id)
+        return deleted
+
+    def _deleted_gui_window_names(self) -> set[str]:
+        deleted: set[str] = set()
+        for path in self._dirty_gui_files:
+            original = self._original_files.get(path, "")
+            if not original:
+                continue
+            try:
+                windows = load_gui_windows_text(original, path)
+            except Exception:
+                continue
+            for window in windows:
+                if window.name not in self._gui_windows:
+                    deleted.add(window.name)
         return deleted
 
     def _effect_semantic_lines(self, script: str, owner: str) -> list[str]:

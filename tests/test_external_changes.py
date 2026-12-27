@@ -33,7 +33,7 @@ FILES = {
         "graphical_culture = western_european_gfx\ncolor = { 10 20 30 }\n"
     ),
     "common/countries/colors.txt": (
-        "MOD = {\n\tcolor = rgb { 10 20 30 }\n\tcolor_ui = rgb { 10 20 30 }\n}\n"
+        "# old table\nMOD = {\n\tcolor = rgb { 10 20 30 }\n\tcolor_ui = rgb { 10 20 30 }\n}\n"
     ),
     "history/countries/MOD - Modland.txt": (
         "capital = 2\nset_politics = { ruling_party = neutrality }\n"
@@ -65,7 +65,7 @@ FILES = {
     "common/characters/MOD.txt": "characters = {\n\tMOD_guy = { name = MOD_guy }\n}\n",
     "history/units/MOD_1936.txt": (
         'division_template = {\n\tname = "Inf"\n\tregiments = { infantry = { x = 0 y = 0 } }\n}\n'
-        "units = { }\n"
+        'units = { division = { division_template = "Inf" location = 20 } }\n'
     ),
 }
 
@@ -215,8 +215,14 @@ READ_FIRST = pytest.mark.parametrize("read_first", [True, False], ids=["read", "
 EVERY_CASE = pytest.mark.parametrize("case", sorted(CASES))
 
 
-@pytest.mark.parametrize("when", ["before the read", "after the read", "after the edit"])
-@READ_FIRST
+# Without an explicit read, the edit itself is the first read.
+@pytest.mark.parametrize(("read_first", "when"), [
+    (True, "before the read"),
+    (True, "before the edit"),
+    (True, "after the edit"),
+    (False, "before the edit"),
+    (False, "after the edit"),
+])
 @EVERY_CASE
 def test_a_touch_never_blocks_a_save(old_mod: Path, case: str, read_first: bool, when: str) -> None:
     relative, read, edit = CASES[case]
@@ -225,13 +231,15 @@ def test_a_touch_never_blocks_a_save(old_mod: Path, case: str, read_first: bool,
         os.utime(old_mod / relative, None)
     if read_first:
         read(mod)
-    if when == "after the read":
+    if when == "before the edit":
         os.utime(old_mod / relative, None)
 
     edit(mod)
     if when == "after the edit":
         os.utime(old_mod / relative, None)
-    mod.save()
+    path = old_mod / relative
+    assert path in mod.save(require_changes=True).written_files
+    assert path.read_text(encoding="utf-8") != FILES[relative]
 
 
 @TIMES
@@ -251,7 +259,7 @@ def test_a_change_before_the_first_read_is_built_on(
         read(mod)
 
     edit(mod)
-    mod.save()
+    assert path in mod.save(require_changes=True).written_files
     assert marker.strip() in path.read_text(encoding="utf-8")
 
 
@@ -344,7 +352,7 @@ def test_an_edit_that_replaces_a_file_saves_after_a_touch(
     edit(mod, source)
     os.utime(root / relative, None)
 
-    mod.save()
+    assert root / relative in mod.save(require_changes=True).written_files
 
 
 @TIMES
