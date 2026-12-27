@@ -861,6 +861,66 @@ def test_run_hoi4_smoke_with_mock_runner_covers_pass_errors_crash_and_hang(
     assert hung_non_handsoff.success is False
 
 
+def test_smoke_detects_unowned_engine_failures_and_excludes_previous_log(tmp_path: Path) -> None:
+    install = _make_fake_install(tmp_path / "hoi4")
+    mod = tmp_path / "mod"
+    _write_text(mod / "descriptor.mod", 'name="test"\n')
+    profile = tmp_path / "profile"
+    log = _write_text(
+        profile / "logs/error.log",
+        "[11:59:59][2022.1.1.1]: Tried to trigger nonexistent event: old.1\n",
+    )
+
+    def append(*args: object) -> ProcessExecutionResult:
+        with log.open("a", encoding="utf-8") as out:
+            out.write(
+                "[12:00:00][no_game_date]: unrelated startup entry\n"
+                "[12:00:01][2020.02.12.19]: common/unit_leader/traits.txt:87: has_idea: X is not A valid Idea\n"
+                "[12:00:02][2021.05.30.01]: *Tried to trigger non-existant event: occupied_countries.1\n"
+                "[12:00:03][no_game_date][map.cpp:7]: MAP_ERROR: bad adjacency\n"
+            )
+        return ProcessExecutionResult(returncode=0, duration_seconds=2.0)
+
+    report = run_hoi4_smoke(mod, install, user_dir=profile, process_runner=append)
+    assert report.status == "engine_errors"
+    assert not report.success and not report.attributed_errors
+    assert report.game_log is not None
+    assert [e.error_class for e in report.game_log.unattributed_failures] == [
+        "invalid_idea", "missing_event", "map_error"
+    ]
+    assert report.game_log.ignored_entry_count == 1
+    assert report.game_log.to_dict()["unattributed_failure_count"] == 3
+    assert "occupied_countries.1" in format_smoke_run_report(report)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process group cleanup")
+@pytest.mark.parametrize("during_grace", [False, True])
+def test_interrupt_reaps_game_before_profile_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_grace: bool,
+) -> None:
+    install = _make_fake_install(
+        tmp_path / "hoi4", exe_script=f"#!{sys.executable}\nimport time\ntime.sleep(30)\n"
+    )
+    mod = tmp_path / "mod"
+    _write_text(mod / "descriptor.mod", 'name="test"\n')
+    processes = []
+
+    def interrupt(proc, *args, **kwargs):
+        processes.append(proc)
+        if during_grace and len(processes) == 1:
+            raise subprocess.TimeoutExpired(proc.args, 0)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        run_hoi4_smoke(mod, install, terminate_grace_seconds=0.25)
+    child = processes[-1]
+    assert child.returncode is not None
+    with pytest.raises(ProcessLookupError):
+        os.killpg(child.pid, 0)
+    assert not Path(next(a.split("=", 1)[1] for a in child.args if a.startswith("-userdir="))).exists()
+
+
 def test_real_subprocess_timeout_graceful_sigterm_and_sigkill(tmp_path: Path) -> None:
     mod_root = tmp_path / "mod"
     _write_text(mod_root / "descriptor.mod", 'name="Subproc Mod"\n')

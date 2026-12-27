@@ -1432,7 +1432,7 @@ class ValidationLayer(CountryPackageLayer, ScriptValidationLayer, DefinitionsLay
         incremental: bool = False,
         require_fresh: bool = False,
     ) -> list[ValidationIssue]:
-        """Return HOI4 engine errors attributable to files in this mod.
+        """Return mod errors plus map and dated dependency failures from the log.
 
         ``incremental=True`` retains the trailing record until the next header.
         Use ``parse_hoi4_error_log`` to obtain a report with a resume offset;

@@ -1243,7 +1243,7 @@ raises `ValueError` when two focuses share a position.
 | `validate(*, validate_icons=False, strict_localization=False, stage="package", script_token_allowlist=(), liveness_flag_allowlist=(), liveness_localization_allowlist=(), progress=None, cancelled=None, advice=False, suppress=()) -> list[ValidationIssue]` | Run every check and return the findings. Raises `ValueError` for an unknown `stage` or an unknown code in `suppress`, and `OperationCancelled` when `cancelled()` returns true. |
 | `validate_effect(script, *, script_token_allowlist=(), scope="COUNTRY", advice=True, suppress=()) -> list[ValidationIssue]` | Check one effect script as if it were an event option's effect starting in `scope`. |
 | `validate_script_vocabulary(*, allowlist=()) -> list[ValidationIssue]` | Only the effect, trigger and modifier name and scope checks |
-| `validate_game_log(log_path, *, since=None, start_offset=0, incremental=False, require_fresh=False) -> list[ValidationIssue]` | The engine errors of a game log that point at files of this mod (see [Release gate](#release-gate)) |
+| `validate_game_log(log_path, *, since=None, start_offset=0, incremental=False, require_fresh=False) -> list[ValidationIssue]` | Mod errors and serious unowned game log failures (see [Release gate](#release-gate)) |
 | `analyze_content_liveness(*, flag_allowlist=(), localization_allowlist=()) -> ContentLivenessReport` | Which focuses, events, ideas, flags and texts nothing reaches |
 | `game_script_vocabulary() -> GameScriptVocabulary` | Every effect, trigger and modifier name the game and the mod know, with usage counts and scopes |
 
@@ -1736,6 +1736,13 @@ final = parse_hoi4_error_log(log_path, mod_root, start_offset=report.next_offset
 for entry in report.entries + final.entries:
     print(entry.relative_path, entry.line, entry.message)
 ```
+
+The parser keeps errors pointing to mod files in `entries`. Map failures and
+dated missing events or invalid ideas can also occur in inherited scripts.
+When no mod file owns those records, they appear in `unattributed_failures`.
+The validator points these findings at the log. The smoke runner reports
+`engine_errors` when these alone fail a run. Check both collections, or use
+`report.validation_errors` for the combined gate.
 
 `Mod.validate_game_log(..., incremental=True)` applies the same buffering when
 returning validation errors. Use the public parser when you need the report's

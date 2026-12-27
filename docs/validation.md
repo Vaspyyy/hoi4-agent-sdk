@@ -208,7 +208,7 @@ without it. See [internals/disk_cache.md](internals/disk_cache.md).
 | `empty_land_oob` | error | An assigned land OOB has no template or no starting division. |
 | `equipment_variant_chassis_not_unlocked` | error | Country history creates an equipment variant before its chassis technology. |
 | `focus_cycle` | error | A focus tree contains a prerequisite cycle. |
-| `game_log_error` | error | HOI4 reported an engine error for a file owned by this mod. |
+| `game_log_error` | error | HOI4 reported a mod error, map failure or dated dependency failure. |
 | `invalid_bookmark_available` | error | A bookmark availability block is malformed. |
 | `invalid_bookmark_country_tag` | error | A bookmark country tag is invalid. |
 | `invalid_bookmark_date` | error | A bookmark date is invalid. |

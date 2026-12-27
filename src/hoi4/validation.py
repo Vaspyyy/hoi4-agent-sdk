@@ -103,7 +103,7 @@ VALIDATION_CODES: dict[str, str] = {
     "invalid_set_politics_field": (
         "The set_politics effect contains a field unsupported by the installed game grammar."
     ),
-    "game_log_error": "HOI4 reported an engine error for a file owned by this mod.",
+    "game_log_error": "HOI4 reported a mod error, map failure or dated dependency failure.",
     "stale_game_log": "The supplied HOI4 error log predates the audited mod files.",
     "country_colors_shadow_vanilla": (
         "A mod colors.txt shadows vanilla country color entries that it does not repeat."

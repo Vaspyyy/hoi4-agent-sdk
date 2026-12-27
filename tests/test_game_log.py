@@ -395,7 +395,12 @@ def test_game_log_parses_two_bracket_hoi4_120_records(tmp_path: Path) -> None:
     assert report.entries[0].source == ""
     assert report.entries[0].relative_path == "common/on_actions/mod_on_actions.txt"
     assert report.entries[0].line == 4
-    assert report.ignored_entry_count == 2
+    assert report.ignored_entry_count == 1
+    assert [entry.error_class for entry in report.unattributed_failures] == ["map_error"]
+    owned, unowned = report.validation_errors
+    assert owned.file_path == str(on_action)
+    assert unowned.file_path == str(log_path)
+    assert "unattributed" in unowned.message
     assert report.unscoped_entry_count == 1
 
     inc = parse_hoi4_error_log(log_path, mod_root, incremental=True)

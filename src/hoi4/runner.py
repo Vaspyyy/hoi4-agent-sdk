@@ -801,17 +801,35 @@ def _default_process_runner(
     terminated_gracefully = False
     killed = False
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_seconds)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _signal_process(proc, signal.SIGTERM, use_process_group=use_pg)
         try:
-            stdout, stderr = proc.communicate(timeout=terminate_grace_seconds)
-            terminated_gracefully = True
+            stdout, stderr = proc.communicate(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
-            killed = True
-            _signal_process(proc, getattr(signal, "SIGKILL", signal.SIGTERM), use_process_group=use_pg)
-            stdout, stderr = proc.communicate()
+            timed_out = True
+            _signal_process(proc, signal.SIGTERM, use_process_group=use_pg)
+            try:
+                stdout, stderr = proc.communicate(timeout=terminate_grace_seconds)
+                terminated_gracefully = True
+            except subprocess.TimeoutExpired:
+                killed = True
+                _signal_process(proc, getattr(signal, "SIGKILL", signal.SIGTERM), use_process_group=use_pg)
+                stdout, stderr = proc.communicate()
+    except BaseException:
+        # A separate session does not get the caller's Ctrl-C. Reap it
+        # before the caller removes its user directory, even during timeout.
+        try:
+            _signal_process(proc, signal.SIGTERM, use_process_group=use_pg)
+            proc.wait(timeout=terminate_grace_seconds)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            # Descendants may outlive their launcher (e.g. xvfb-run).
+            if use_pg or proc.poll() is None:
+                _signal_process(proc, getattr(signal, "SIGKILL", signal.SIGTERM), use_process_group=use_pg)
+            proc.wait()
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        raise
     duration = time.monotonic() - started
     return ProcessExecutionResult(
         returncode=proc.returncode,
@@ -1064,8 +1082,17 @@ def run_hoi4_smoke(
             if post_error_log_fp is not None and post_error_log_fp != pre_error_log_fp
             else None
         )
+        # Reused profiles sometimes append instead of truncating the log.
+        # Exclude an unchanged prefix only when it is demonstrably the old log.
+        start_offset = 0
+        if error_log_path and pre_error_log_fp and post_error_log_fp:
+            _, old_size, _, _, old_digest = pre_error_log_fp
+            if (old_size < post_error_log_fp[1] and pre_error_log_fp[0] == post_error_log_fp[0]):
+                with error_log_path.open("rb") as stream:
+                    if hashlib.sha256(stream.read(old_size)).digest() == old_digest:
+                        start_offset = old_size
         game_log: GameLogReport | None = (
-            parse_hoi4_error_log(error_log_path, resolved_mod)
+            parse_hoi4_error_log(error_log_path, resolved_mod, start_offset=start_offset)
             if error_log_path is not None
             else None
         )
@@ -1104,6 +1131,8 @@ def run_hoi4_smoke(
             status = "hung"
         elif attributed_count > 0:
             status = "mod_errors"
+        elif game_log is not None and game_log.unattributed_failures:
+            status = "engine_errors"
         elif not exec_result.timed_out and exec_result.returncode not in (0, None):
             status = "failed"
         else:

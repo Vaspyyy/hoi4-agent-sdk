@@ -36,7 +36,7 @@ def main() -> int:
     else:
         print(format_game_log_report(report))
         print(f"next offset: {report.next_offset}")
-    return 0 if report.is_fresh and not report.entries else 1
+    return 1 if report.validation_errors else 0
 
 
 if __name__ == "__main__":

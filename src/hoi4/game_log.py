@@ -45,6 +45,7 @@ class GameLogEntry:
     line: int | None
     error_class: str
     raw: str
+    game_date: str | None = None
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,7 @@ class GameLogReport:
     next_offset: int
     log_mtime: datetime
     fresh_after: datetime | None = None
+    unattributed_failures: tuple[GameLogEntry, ...] = ()
 
     @property
     def is_fresh(self) -> bool:
@@ -102,6 +104,15 @@ class GameLogReport:
                     line=entry.line,
                 )
             )
+        for entry in self.unattributed_failures:
+            issues.append(
+                ValidationIssue(
+                    message=f"HOI4 [{entry.error_class}] (unattributed) {entry.message}",
+                    severity="error",
+                    code="game_log_error",
+                    file_path=str(self.log_path),
+                )
+            )
         return tuple(issues)
 
     def to_dict(self) -> dict[str, object]:
@@ -111,6 +122,12 @@ class GameLogReport:
             "mod_root": str(self.mod_root),
             "owned_errors": len(self.entries),
             "ignored_entries": self.ignored_entry_count,
+            "unattributed_failure_count": len(self.unattributed_failures),
+            "unattributed_failures": [
+                {"game_date": e.game_date, "message": e.message, "error_class": e.error_class,
+                 "relative_path": e.relative_path, "line": e.line}
+                for e in self.unattributed_failures
+            ],
             "unscoped_entries": self.unscoped_entry_count,
             "groups": self.groups,
             "start_offset": self.start_offset,
@@ -128,6 +145,7 @@ class GameLogReport:
                         else None
                     ),
                     "source": entry.source,
+                    "game_date": entry.game_date,
                     "message": entry.message,
                     "relative_path": entry.relative_path,
                     "line": entry.line,
@@ -141,6 +159,12 @@ class GameLogReport:
 def _classify(message: str) -> str:
     lowered = message.casefold()
     patterns = (
+        ("missing_event", "tried to trigger non-existant event"),
+        ("missing_event", "tried to trigger non-existent event"),
+        ("missing_event", "tried to trigger nonexistent event"),
+        ("invalid_idea", "is not a valid idea"),
+        ("map_error", "map_error:"),
+        ("map_error", "failed to load the map"),
         (
             "runtime_recruit_character",
             "recruit_character should only happen in game/history files",
@@ -219,14 +243,14 @@ def _infer_name_generation_path(
 def _parse_records(text: str, log_mtime: datetime) -> list[GameLogEntry]:
     records: list[GameLogEntry] = []
     current: list[str] = []
-    metadata: tuple[datetime, str, str] | None = None
+    metadata: tuple[datetime, str, str, str] | None = None
 
     def flush() -> None:
         nonlocal current, metadata
         if metadata is None:
             current = []
             return
-        timestamp, source, first_message = metadata
+        timestamp, source, game_date, first_message = metadata
         message = "\n".join([first_message, *current]).strip()
         relative_path = _extract_relative_path(message)
         line_match = _LINE_RE.search(message)
@@ -246,6 +270,7 @@ def _parse_records(text: str, log_mtime: datetime) -> list[GameLogEntry]:
                 ),
                 error_class=_classify(message),
                 raw=message,
+                game_date=game_date,
             )
         )
         current = []
@@ -261,6 +286,7 @@ def _parse_records(text: str, log_mtime: datetime) -> list[GameLogEntry]:
         metadata = (
             _entry_timestamp(match.group("time"), log_mtime),
             match.group("source") or "",
+            match.group("game_date"),
             match.group("message"),
         )
     flush()
@@ -276,7 +302,7 @@ def parse_hoi4_error_log(
     fresh_after: datetime | None = None,
     incremental: bool = False,
 ) -> GameLogReport:
-    """Return engine errors whose referenced relative path exists in ``mod_root``.
+    """Report owned errors and separate map or dated runtime failures without an owner.
 
     With ``incremental=True``, retain the last record until another complete
     header establishes its boundary. Resume with the returned byte
@@ -336,8 +362,20 @@ def parse_hoi4_error_log(
                     _normalize_country_name(match.group(1)), []
                 ).append(country_path.relative_to(root).as_posix())
     entries: list[GameLogEntry] = []
+    failures: list[GameLogEntry] = []
     ignored = 0
     unscoped = 0
+
+    def record_unowned(entry: GameLogEntry) -> None:
+        nonlocal ignored
+        if entry.error_class == "map_error" or (
+            entry.error_class in {"missing_event", "invalid_idea"}
+            and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,3}", entry.game_date or "")
+        ):
+            failures.append(entry)
+        else:
+            ignored += 1
+
     for entry in records:
         if (
             normalized_since is not None
@@ -353,7 +391,7 @@ def parse_hoi4_error_log(
                 else None
             )
             if inferred is None:
-                ignored += 1
+                record_unowned(entry)
                 unscoped += 1
                 continue
             entry = GameLogEntry(
@@ -364,6 +402,7 @@ def parse_hoi4_error_log(
                 line=entry.line,
                 error_class=entry.error_class,
                 raw=entry.raw,
+                game_date=entry.game_date,
             )
         relative_path = entry.relative_path
         assert relative_path is not None
@@ -374,7 +413,7 @@ def parse_hoi4_error_log(
             ignored += 1
             continue
         if not target.is_file():
-            ignored += 1
+            record_unowned(entry)
             continue
         entries.append(entry)
 
@@ -382,6 +421,7 @@ def parse_hoi4_error_log(
         log_path=path,
         mod_root=root,
         entries=tuple(entries),
+        unattributed_failures=tuple(failures),
         ignored_entry_count=ignored,
         unscoped_entry_count=unscoped,
         start_offset=start_offset,
@@ -395,15 +435,16 @@ def format_game_log_report(report: GameLogReport) -> str:
     """Render a concise, grouped report for agents and build logs."""
 
     lines = [
-        f"HOI4 mod log: {'PASS' if report.is_fresh and not report.entries else 'FAIL'}",
+        f"HOI4 mod log: {'FAIL' if not report.is_fresh or report.entries or report.unattributed_failures else 'PASS'}",
         f"log: {report.log_path}",
         f"mod: {report.mod_root}",
         f"fresh: {'yes' if report.is_fresh else 'no'}",
         f"mod-owned errors: {len(report.entries)}",
+        f"unattributed failures: {len(report.unattributed_failures)}",
         f"ignored other/unscoped entries: {report.ignored_entry_count}",
     ]
     lines.extend(f"  {name}: {count}" for name, count in report.groups.items())
-    for entry in report.entries:
+    for entry in (*report.entries, *report.unattributed_failures):
         location = entry.relative_path or "<unscoped>"
         if entry.line is not None:
             location += f":{entry.line}"

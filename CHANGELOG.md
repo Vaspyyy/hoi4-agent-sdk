@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+Interrupting a smoke run now stops its process group before removing the
+isolated profile. The runner, log CLI and validation gate now report map
+errors and dated missing events or invalid ideas from inherited scripts.
+The report keeps these separate from mod-owned errors.
+
 Found by three models that each built the same mod with 0.7.0.
 
 ### Added
