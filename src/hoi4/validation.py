@@ -281,8 +281,8 @@ VALIDATION_CODES: dict[str, str] = {
         "A scripted flag is read but never written by the mod or the game. Release stage only."
     ),
     "hidden_event_outside_hidden_effect": (
-        "A player-visible effect fires a hidden = yes event outside hidden_effect = { ... }, "
-        "causing HOI4 to display \"Gets event ''.\" in tooltips."
+        "A visible effect calls a hidden event outside hidden_effect. "
+        "HOI4 can show a tooltip with a blank name when the event lacks a title."
     ),
     "unused_localization": (
         "A localization key is not referenced by modeled content. Release stage only."
