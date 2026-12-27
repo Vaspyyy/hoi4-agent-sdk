@@ -407,12 +407,7 @@ def parse_hoi4_error_log(
         relative_path = entry.relative_path
         assert relative_path is not None
         target = (root / relative_path).resolve(strict=False)
-        try:
-            target.relative_to(root)
-        except ValueError:
-            ignored += 1
-            continue
-        if not target.is_file():
+        if not target.is_relative_to(root) or not target.is_file():
             record_unowned(entry)
             continue
         entries.append(entry)
