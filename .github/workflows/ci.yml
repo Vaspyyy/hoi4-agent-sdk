@@ -34,6 +34,10 @@ jobs:
             pyproject.toml
             requirements/*.txt
       - run: python -m pip install pip -c requirements/ci.txt
+      - name: Install build dependencies for the upstream Pillow patch
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libjpeg-dev zlib1g-dev
       # No published wheel includes the upstream ImageMath fix yet.
       # Use the pinned patch in this job until the first fixed release.
       - run: python -m pip install -e '.[dev,assets,map]' -c requirements/ci.txt -r requirements/pillow-fixed.txt
