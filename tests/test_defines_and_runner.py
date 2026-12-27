@@ -401,11 +401,37 @@ def test_mod_set_define_validates_target_path_and_detects_external_edits(tmp_pat
         mod.set_define("NGame", "FOO", 1, path="events/bad.lua")
     with pytest.raises(ValueError, match=r"common/defines"):
         mod.set_define("NGame", "FOO", 1, path="common/defines/bad.txt")
+    with pytest.raises(ValueError, match=r"common/defines"):
+        mod.set_define("NGame", "FOO", 1, path="common/defines/bad.LUA")
 
     mod.set_define("NGame", "LAG_DAYS_FOR_PAUSE", 40)
     target.write_text("NDefines.NGame.LAG_DAYS_FOR_PAUSE = 99\n", encoding="utf-8")
     with pytest.raises(ExternalModificationError, match=r"common/defines/01_test\.lua"):
         mod.save()
+
+
+def test_computed_override_blocks_unsafe_edits_across_files(tmp_path: Path) -> None:
+    root = tmp_path / "mod"
+    first = _write_text(root / "common/defines/a.lua", "NDefines.NGame.SPEED = 1\n")
+    expression = "NDefines.NGame.SPEED = 1 + 1\nNDefines.NGame.END_DATE = end_date()\n"
+    last = _write_text(root / "common/defines/z.lua", expression)
+    game = tmp_path / "game"
+    _write_text(game / "common/defines/00.lua", "NDefines.NGame.SPEED = 0\n")
+    mod = Mod(root, hoi4_install=game)
+    with pytest.raises(ValueError, match=r"NGame\.SPEED.*z\.lua"):
+        mod.set_define("NGame", "SPEED", 3)
+    with pytest.raises(ValueError, match=r"NGame\.SPEED.*z\.lua"):
+        mod.delete_define("NGame", "SPEED")
+    assert mod.get_define("NGame", "SPEED", None) is None
+    assert ("NGame", "SPEED") not in mod.list_defines(include_vanilla=True)
+    with pytest.raises(ValueError, match=r"NGame\.END_DATE.*z\.lua"):
+        mod.set_bookmark_date_range("2020.1.1", "2030.12.31")
+    assert mod.get_define("NGame", "START_DATE", None) is None
+    mod.set_define("NGame", "OTHER", 42, path="common/defines/a.lua")
+    mod.save(require_changes=True)
+    assert "NDefines.NGame.SPEED = 1" in first.read_text(encoding="utf-8")
+    assert last.read_text(encoding="utf-8") == expression
+    assert Mod(root).get_define("NGame", "OTHER") == 42
 
 
 def test_mod_set_define_moving_three_file_override_cleans_all_shadowing_copies(
@@ -1159,6 +1185,12 @@ def test_set_define_explicit_root_change_updates_existing_dotted_and_table_defin
 
     # Changing value AND root updates the root token in place, preserving comments.
     mod = Mod(mod_root)
+    with pytest.raises(ValueError, match="CustomRoot"):
+        mod.set_define("NInterface", "TEST", 2, root="CustomRoot")
+    with pytest.raises(ValueError, match="CustomRoot"):
+        key = ("NInterface", "TEST")
+        patch_defines_text("", {key: 2}, roots={key: "CustomRoot"})
+    assert mod.get_define("NInterface", "TEST") == 1
     mod.set_define("NInterface", "TEST", 2, root="NDefines_Graphics")
     mod.save(require_changes=True)
 

@@ -1664,7 +1664,13 @@ when old generated content still contains it.
 | `list_defines(include_vanilla=False, *, namespace=None) -> list[tuple[str, str]]` | Sorted `(namespace, key)` pairs of the mod's Lua defines, optionally including inherited vanilla defines or filtering by namespace. |
 | `get_define(namespace, key, default=..., *, include_vanilla=True) -> DefineValue` | Gets the literal value of `NDefines.<namespace>.<key>` from the mod or inherited game files. |
 | `set_define(namespace, key, value, *, path=None, root=None) -> None` | Stages a source-preserving literal Lua define override in `common/defines/*.lua` for strings, ints, floats, booleans, or flat scalar arrays. |
-| `delete_define(namespace, key) -> None` | Stages deletion of a mod-authored Lua define while keeping comments and unrelated Lua statements; raises `ReadOnlyError` for vanilla-only defines. |
+| `delete_define(namespace, key) -> None` | Stages deletion of a mod-authored Lua define while keeping comments and unrelated Lua statements. Raises `ReadOnlyError` for vanilla-only defines. |
+
+Use `NDefines` or a root beginning with `NDefines_` and a lowercase `.lua`
+extension so the SDK can read back the assignment. The SDK does not evaluate
+computed expressions. If the last assignment is computed, lookups treat the
+value as missing. If any mod file computes the key, setting or deleting it
+raises `ValueError` with that file's path before changes are staged.
 
 ## Release gate
 

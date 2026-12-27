@@ -11,9 +11,10 @@ from ..defines import (
     DefineValue,
     DefineValueInput,
     LuaDefine,
+    _define_assignments,
+    _require_define_root,
     default_root_for_namespace,
     normalize_define_value,
-    parse_defines_text,
     require_define_identifier,
 )
 from ..errors import ReadOnlyError, not_found
@@ -52,14 +53,27 @@ class DefinesLayer(CoreLayer):
                     entries = cached_file_result(
                         "lua_defines",
                         source,
-                        functools.partial(parse_defines_text, path=source),
+                        functools.partial(_define_assignments, path=source),
                     )
                 except Exception:
                     continue
-                for entry in entries:
-                    result[(entry.namespace, entry.key)] = entry
+                for pair, entry in entries:
+                    if entry is None:
+                        result.pop(pair, None)
+                    else:
+                        result[pair] = entry
         self._inherited_found[cache_key] = result
         return result
+
+    def _require_editable_define(self, pair: tuple[str, str]) -> None:
+        # Moving or deleting a literal can expose a computed assignment in
+        # another file, even when the last assignment is itself a literal.
+        source = self._computed_define_sources.get(pair)
+        if source is not None:
+            raise ValueError(
+                f"Unsupported Lua expression for {pair[0]}.{pair[1]} in "
+                f"{source.relative_to(self.mod_root)}"
+            )
 
     def _define_file_has_staged_content(self, target: Path) -> bool:
         if any(source == target for source in self._define_sources.values()):
@@ -90,7 +104,7 @@ class DefinesLayer(CoreLayer):
         )
         keys: set[tuple[str, str]] = set(self._defines)
         if include_vanilla:
-            keys |= set(self._inherited_defines())
+            keys |= self._inherited_defines().keys() - self._computed_define_sources.keys()
         if selected_ns is not None:
             keys = {pair for pair in keys if pair[0] == selected_ns}
         return sorted(keys)
@@ -107,6 +121,8 @@ class DefinesLayer(CoreLayer):
 
         The mod's own define (including staged edits) wins; otherwise inherited
         game/base-mod defines are consulted when ``include_vanilla`` is true.
+        An effective computed expression hides earlier literals and is treated
+        as missing because the SDK does not evaluate Lua.
 
         Args:
             namespace: Lua defines namespace, such as ``"NGame"`` or ``"NDiplomacy"``.
@@ -127,15 +143,13 @@ class DefinesLayer(CoreLayer):
         own = self._defines.get(pair)
         if own is not None:
             return _copy_define_value(own.value)
-        if include_vanilla:
+        if include_vanilla and pair not in self._computed_define_sources:
             inherited = self._inherited_defines().get(pair)
             if inherited is not None:
                 return _copy_define_value(inherited.value)
         if default is not MISSING:
             return default
-        known = {f"{n}.{k}" for n, k in self._defines}
-        if include_vanilla:
-            known |= {f"{n}.{k}" for n, k in self._inherited_defines()}
+        known = {f"{n}.{k}" for n, k in self.list_defines(include_vanilla)}
         raise not_found("define", f"{ns}.{name}", known)
 
     def set_define(
@@ -159,33 +173,31 @@ class DefinesLayer(CoreLayer):
             path: Target ``.lua`` file inside ``common/defines/``. Without it,
                 updates the define's current mod file or writes to
                 ``common/defines/zz_mod_defines.lua``.
-            root: Optional top-level Lua table name (defaults to existing root,
+            root: Optional top-level Lua table name, either ``NDefines`` or
+                a name starting with ``NDefines_`` (defaults to existing root,
                 ``"NDefines_Graphics"`` for graphics namespaces,
                 ``"NDefines_CareerProfile"`` for career-profile namespaces, or
                 ``"NDefines"``).
 
         Raises:
             TypeError: An argument or array element has an unsupported type.
-            ValueError: An identifier, value, or ``path`` is invalid.
+            ValueError: An identifier, value, or ``path`` is invalid, or the mod
+                assigns a computed expression to this key.
         """
 
         ns = require_define_identifier(namespace, label="define namespace")
         name = require_define_identifier(key, label="define key")
         normalized_value = normalize_define_value(value)
-        resolved_root = (
-            require_define_identifier(root, label="define root")
-            if root is not None
-            else None
-        )
+        resolved_root = _require_define_root(root) if root is not None else None
         pair = (ns, name)
-        # Ensure the defines section is loaded before inspecting existing entries.
+        self._require_editable_define(pair)
         existing = self._defines.get(pair)
         old_source = self._define_sources.get(pair)
 
         defines_dir = self.mod_root / "common" / "defines"
         if path is not None:
             target = self._output_path(path)
-            if target.parent != defines_dir or target.suffix.lower() != ".lua":
+            if target.parent != defines_dir or target.suffix != ".lua":
                 raise ValueError(
                     "set_define() supports only .lua files directly under common/defines/"
                 )
@@ -251,7 +263,8 @@ class DefinesLayer(CoreLayer):
 
         Raises:
             TypeError: ``namespace`` or ``key`` is not a string.
-            ValueError: ``namespace`` or ``key`` is not a valid Lua identifier.
+            ValueError: An identifier is invalid or the mod assigns a computed
+                expression to this key.
             ReadOnlyError: Only the game or a base mod defines this key;
                 override it with ``set_define()`` instead.
             NotFoundError: No define exists for ``namespace``/``key``.
@@ -260,6 +273,7 @@ class DefinesLayer(CoreLayer):
         ns = require_define_identifier(namespace, label="define namespace")
         name = require_define_identifier(key, label="define key")
         pair = (ns, name)
+        self._require_editable_define(pair)
         if pair not in self._defines:
             if pair in self._inherited_defines():
                 raise ReadOnlyError(

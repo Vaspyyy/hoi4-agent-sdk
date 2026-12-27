@@ -14,6 +14,11 @@ The runner, log CLI and validation gate now report map
 errors and dated missing events or invalid ideas from inherited scripts.
 The report keeps these separate from mod-owned errors.
 
+Computed Lua assignments now hide earlier literal values in define lookups.
+Editing or deleting a key with a computed assignment in any mod file
+raises an error naming the file before the SDK stages changes. Define
+writers also reject roots and filename extensions the loader cannot read.
+
 Found by three models that each built the same mod with 0.7.0.
 
 ### Added

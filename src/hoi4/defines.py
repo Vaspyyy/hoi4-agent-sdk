@@ -556,6 +556,13 @@ def _is_define_root(name: str) -> bool:
     return name in DEFINE_ROOTS or name.startswith("NDefines_")
 
 
+def _require_define_root(value: str) -> str:
+    root = require_define_identifier(value, label="define root")
+    if not _is_define_root(root):
+        raise ValueError(f"Unsupported define root {root!r}. Expected NDefines or NDefines_*")
+    return root
+
+
 def _scan_table_defines(
     tokens: list[_LuaToken],
     source: str,
@@ -777,6 +784,19 @@ def _scan_defines(source: str) -> list[_DefineOccurrence]:
     return occurrences
 
 
+def _define_assignments(
+    text: str, *, path: Path | None,
+) -> list[tuple[tuple[str, str], LuaDefine | None]]:
+    """Keep non-literal assignments in source order so they mask earlier values."""
+    assignments: list[tuple[tuple[str, str], LuaDefine | None]] = []
+    for occ in _scan_defines(text):
+        entry = None
+        if occ.value is not None:
+            entry = LuaDefine(occ.namespace, occ.key, occ.value, occ.root, path)
+        assignments.append(((occ.namespace, occ.key), entry))
+    return assignments
+
+
 def parse_defines_text(text: str, *, path: Path | None = None) -> list[LuaDefine]:
     """Parse all literal HOI4 Lua defines from ``text`` in source order.
 
@@ -785,21 +805,7 @@ def parse_defines_text(text: str, *, path: Path | None = None) -> list[LuaDefine
     tables. Computed or non-literal Lua expressions are skipped.
     """
 
-    result: list[LuaDefine] = []
-    for occ in _scan_defines(text):
-        if occ.value is None:
-            continue
-        value = list(occ.value) if isinstance(occ.value, list) else occ.value
-        result.append(
-            LuaDefine(
-                namespace=occ.namespace,
-                key=occ.key,
-                value=value,
-                root=occ.root,
-                path=path,
-            )
-        )
-    return result
+    return [entry for _, entry in _define_assignments(text, path=path) if entry is not None]
 
 
 def load_defines_file(path: str | Path, *, text: str | None = None) -> list[LuaDefine]:
@@ -904,7 +910,7 @@ def patch_defines_text(
     for (namespace, key), root_name in (roots or {}).items():
         ns = require_define_identifier(namespace, label="define namespace")
         k = require_define_identifier(key, label="define key")
-        normalized_roots[(ns, k)] = require_define_identifier(root_name, label="define root")
+        normalized_roots[(ns, k)] = _require_define_root(root_name)
 
     string_only = set(require_string_keys)
     targeted = set(normalized_updates) | normalized_deletions

@@ -364,6 +364,7 @@ SECTIONS = SectionRegistry((
         data=(
             ("_defines", dict),
             ("_define_sources", dict),
+            ("_computed_define_sources", dict),
             ("_define_files", dict),
         ),
         pending=(
@@ -589,6 +590,7 @@ class CoreLayer:
     _bookmarks: list[Bookmark]
     _defines: dict[tuple[str, str], LuaDefine]
     _define_sources: dict[tuple[str, str], Path]
+    _computed_define_sources: dict[tuple[str, str], Path]
     _define_files: dict[tuple[str, str], list[Path]]
     _gui_windows: dict[str, GuiWindow]
     _gui_window_sources: dict[str, Path]

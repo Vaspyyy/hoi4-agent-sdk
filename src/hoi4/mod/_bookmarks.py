@@ -349,8 +349,8 @@ class BookmarksLayer(DefinesLayer):
         Raises:
             ValueError: A date is not a valid ``Y.M.D[.H]`` date, both
                 ``tension_start_date`` and ``sync_tension_start_date=True`` are
-                given, or ``path`` is not a ``.lua`` file under
-                ``common/defines/``.
+                given, ``path`` is not a ``.lua`` file under ``common/defines/``,
+                or a targeted date uses a computed Lua expression.
         """
 
         start = require_bookmark_date(start_date, label="bookmark start date")
@@ -369,14 +369,13 @@ class BookmarksLayer(DefinesLayer):
             )
         )
         target = resolve_mod_output_path(self.mod_root, path)
-        self.set_define("NGame", "START_DATE", start, path=path)
-        self.set_define("NGame", "END_DATE", end, path=path)
+        dates = {("NGame", "START_DATE"): start, ("NGame", "END_DATE"): end}
         if resolved_tension is not None:
-            self.set_define(
-                "NDiplomacy",
-                "TENSION_TIME_SCALE_START_DATE",
-                resolved_tension,
-                path=path,
-            )
+            dates[("NDiplomacy", "TENSION_TIME_SCALE_START_DATE")] = resolved_tension
+        # Check the whole range before staging any part of it.
+        for pair in dates:
+            self._require_editable_define(pair)
+        for (namespace, key), value in dates.items():
+            self.set_define(namespace, key, value, path=path)
         self._bookmark_date_defines = (target, start, end, resolved_tension)
         self._dirty.add("bookmark_dates")

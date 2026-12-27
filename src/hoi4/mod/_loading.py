@@ -24,7 +24,7 @@ from ..decisions import (
     load_decisions_file,
     merge_decision_category,
 )
-from ..defines import parse_defines_text
+from ..defines import _define_assignments
 from ..dynamic_modifiers import (
     load_dynamic_modifiers_text,
 )
@@ -709,8 +709,12 @@ class LoadingLayer(CountriesLayer):
             try:
                 text = self._read_source(path)
                 self._original_files[path] = text
-                for entry in parse_defines_text(text, path=path):
-                    pair = (entry.namespace, entry.key)
+                for pair, entry in _define_assignments(text, path=path):
+                    if entry is None:
+                        self._computed_define_sources[pair] = path
+                        self._defines.pop(pair, None)
+                        self._define_sources.pop(pair, None)
+                        continue
                     self._defines[pair] = entry
                     self._define_sources[pair] = path
                     tracked = self._define_files.setdefault(pair, [])
